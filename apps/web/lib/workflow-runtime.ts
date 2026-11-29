@@ -20,7 +20,15 @@ import {
   type JevJudge,
   createTmdbMetadataProvider,
   TMDB_DIRECT_BASE_URL,
+  TmdbEnrichmentCoordinator,
+  LocalTmdbImageCache,
+  resolveLocalImageCacheMaxBytes,
+  resolveLocalImageCacheRootDir,
+  warmLibraryTmdbEnrichment,
+  isVirtualEmbyEnabled,
   type TmdbAccess,
+  type TmdbEnrichmentTarget,
+  type ConnectedStorage,
   episodeCode,
   FakeResourceProvider,
   FakeStorageExecutor,
@@ -1467,6 +1475,43 @@ export async function getAssrtToken(
  *  for a tokenless user. The workers.dev URL still serves older releases. */
 export const DEFAULT_TMDB_PROXY_BASE_URL = "https://tmdb-proxy.mediaryscout.app";
 
+/** Default TMDB image proxy base URL for Virtual Emby artwork (posters + backdrops).
+ *  Routes through the author-hosted `workers/tmdb-proxy` `/img/t/p` binary passthrough so
+ *  mainland Emby players (Infuse / 网易爆米花 / Yamby / AfuseKt) load posters reliably
+ *  without hitting GFW-blocked `image.tmdb.org`. Override via `TMDB_IMAGE_BASE_URL` (full
+ *  image base) or `TMDB_PROXY_BASE_URL` (self-hosted worker origin). */
+export function getVirtualEmbyTmdbImageBaseUrl(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const explicit = env.TMDB_IMAGE_BASE_URL?.trim();
+  if (explicit) {
+    return explicit.replace(/\/+$/, "");
+  }
+  const proxyBase = (env.TMDB_PROXY_BASE_URL?.trim() || DEFAULT_TMDB_PROXY_BASE_URL).replace(/\/+$/, "");
+  return `${proxyBase}/img/t/p`;
+}
+
+const globalForImageCache = globalThis as typeof globalThis & {
+  __mediaryLocalTmdbImageCache?: LocalTmdbImageCache;
+};
+
+/** Shared singleton persistent-volume TMDB image cache used by `/api/tmdb-image` and
+ *  Virtual Emby `/Items/{id}/Images/{type}` (direct-first with 10-min GFW cooldown,
+ *  falling back to `tmdb-proxy` once and storing permanently in `/app/data/image-cache/`). */
+export function getLocalTmdbImageCache(env: NodeJS.ProcessEnv = process.env): LocalTmdbImageCache {
+  if (!globalForImageCache.__mediaryLocalTmdbImageCache) {
+    const explicit = env.TMDB_IMAGE_BASE_URL?.trim();
+    const proxyBase = (env.TMDB_PROXY_BASE_URL?.trim() || DEFAULT_TMDB_PROXY_BASE_URL).replace(/\/+$/, "");
+    globalForImageCache.__mediaryLocalTmdbImageCache = new LocalTmdbImageCache({
+      rootDir: resolveLocalImageCacheRootDir(env),
+      maxBytes: resolveLocalImageCacheMaxBytes(env),
+      proxyBaseOrigin: proxyBase,
+      ...(explicit ? { explicitImageBaseUrl: explicit } : {}),
+    });
+  }
+  return globalForImageCache.__mediaryLocalTmdbImageCache;
+}
+
 /** Ordered TMDB access channels: user's own key (direct) → env token (direct) →
  *  the proxy Worker (always last, no token — the Worker injects the author's).
  *  Each HTTP call tries them in order; a dead user key falls through to the proxy. */
@@ -2174,6 +2219,72 @@ export async function runAutoUpdateIfDue(): Promise<void> {
   else console.warn(`[auto-update] ${tag} not started: ${result.reason}`);
 }
 
+const tmdbEnrichmentCoordinator = new TmdbEnrichmentCoordinator();
+const TMDB_WARM_IDLE_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes when library is caught up
+const TMDB_WARM_BACKFILL_INTERVAL_MS = 2 * 60 * 1000; // 2 minutes while progressive backfill has more items
+const TMDB_WARM_BATCH_SIZE = 6;
+let nextTmdbWarmAtMs = 0;
+let tmdbWarmInFlight = false;
+
+/** Lazily warm TMDB cinema metadata (ratings, genres, cast, studios, runtimes, season posters,
+ *  episode titles/overviews/stills) for a small set of focused Virtual Emby targets within a
+ *  tight latency budget. No-op in demo mode. */
+export async function ensureVirtualEmbyTmdbEnrichment(
+  targets: readonly TmdbEnrichmentTarget[],
+): Promise<void> {
+  if (isDemoMode() || targets.length === 0) return;
+  const repository = getWorkflowRepository();
+  await tmdbEnrichmentCoordinator.ensureTargetsWithinBudget({
+    repository,
+    getProvider: async () => {
+      const accesses = await getTmdbAccesses(repository);
+      return accesses.length > 0 ? createTmdbMetadataProvider(accesses) : null;
+    },
+    targets,
+  });
+}
+
+/** Background progressive warmer for Virtual Emby TMDB enrichment cache.
+ *  Self-throttled (2 min while unattempted eligible backlog remains, 30 min once caught up);
+ *  guarded against overlap and returns immediately when Virtual Emby is disabled, during an
+ *  update hold, or in demo mode. */
+export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
+  if (isDemoMode() || tmdbWarmInFlight) return;
+  const nowMs = Date.now();
+  if (nowMs < nextTmdbWarmAtMs || isUpdateHoldActive(nowMs)) return;
+  tmdbWarmInFlight = true;
+  try {
+    const repository = getWorkflowRepository();
+    if (!(await isVirtualEmbyEnabled(repository))) {
+      nextTmdbWarmAtMs = nowMs + TMDB_WARM_BACKFILL_INTERVAL_MS;
+      return;
+    }
+    // Reserve next window before running so concurrent checks never pile up.
+    nextTmdbWarmAtMs = nowMs + TMDB_WARM_IDLE_INTERVAL_MS;
+    const res = await warmLibraryTmdbEnrichment({
+      repository,
+      coordinator: tmdbEnrichmentCoordinator,
+      maxFetches: TMDB_WARM_BATCH_SIZE,
+      nowMs,
+      getProvider: async () => {
+        const accesses = await getTmdbAccesses(repository);
+        return accesses.length > 0 ? createTmdbMetadataProvider(accesses) : null;
+      },
+    });
+    if (res.hasMore) {
+      // Unattempted eligible backlog remains — schedule next polite batch in 2 minutes.
+      nextTmdbWarmAtMs = Date.now() + TMDB_WARM_BACKFILL_INTERVAL_MS;
+    }
+    if (res.fetched > 0) {
+      console.log(
+        `[virtual-emby] warmed TMDB cinema metadata for ${res.fetched} item(s) (checked=${res.checkedTargets}, failed=${res.failed}, hasMore=${res.hasMore})`,
+      );
+    }
+  } finally {
+    tmdbWarmInFlight = false;
+  }
+}
+
 /**
  * 每日巡检（per-slot 认领 + 合并补跑）。任何触发源（worker tick / cron / 手动）都
  * 打这里：每次找出「已到点且今天未认领」的时间点，一次性全部认领并只跑一次 sweep
@@ -2626,6 +2737,52 @@ function extractStorageCredential(
   return { cookie, credential: null };
 }
 
+/** Build a fresh StorageExecutor for interactive playback URL resolution (`getDownloadUrl`).
+ *  Reuses the canonical credential extraction and token-refresh persister (Guangya / Tianyi)
+ *  while zeroing 115's acquisition pacing delay so clicking Play starts instantaneously. */
+export function createPlaybackExecutorForStorage(storage: ConnectedStorage): StorageExecutor {
+  const { cookie, credential } = extractStorageCredential(storage.provider, storage.payload);
+  const scopeCids = [storage.rootCid, storage.moviesCid, storage.tvCid, storage.animeCid].filter(
+    (cid): cid is string => Boolean(cid),
+  );
+  const brand = isRegisteredStorageProvider(storage.provider) ? getStorageBrand(storage.provider) : null;
+  return createExecutorForBrand({
+    provider: storage.provider,
+    cookie,
+    ...(credential !== null ? { credential } : {}),
+    scopeCids,
+    env: { ...process.env, MEDIA_TRACK_115_MIN_DELAY_MS: "1" },
+    ...(brand?.authKind === "token"
+      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
+      : {}),
+  });
+}
+
+/** Build a gently-paced StorageExecutor for bulk read-only library indexing (e.g.
+ *  backfilling legacy `tracked_seasons.storageDirectoryId` into `episode_copies`).
+ *  Uses safe 115 pacing (500ms) and a generous read-only API call ceiling (2000). */
+export function createScanExecutorForStorage(storage: ConnectedStorage): StorageExecutor {
+  const { cookie, credential } = extractStorageCredential(storage.provider, storage.payload);
+  const scopeCids = [storage.rootCid, storage.moviesCid, storage.tvCid, storage.animeCid].filter(
+    (cid): cid is string => Boolean(cid),
+  );
+  const brand = isRegisteredStorageProvider(storage.provider) ? getStorageBrand(storage.provider) : null;
+  return createExecutorForBrand({
+    provider: storage.provider,
+    cookie,
+    ...(credential !== null ? { credential } : {}),
+    scopeCids,
+    env: {
+      ...process.env,
+      MEDIA_TRACK_115_MIN_DELAY_MS: process.env.MEDIA_TRACK_115_MIN_DELAY_MS ?? "500",
+      MEDIA_TRACK_115_MAX_API_CALLS: "2000",
+    },
+    ...(brand?.authKind === "token"
+      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
+      : {}),
+  });
+}
+
 /**
  * Provision a drive's media tree (Mediary Scout/{Movies,TV,Anime}) under the
  * account root and return the CIDs. Uses an UNRESTRICTED bootstrap executor — a
@@ -2972,6 +3129,7 @@ async function probeStorageConnection(
   if (provider === "tianyi") {
     const blob = (credential ?? {}) as {
       sessionKey?: string;
+      sessionSecret?: string;
       accessToken?: string;
       refreshToken?: string;
       familySessionKey?: string;
@@ -2983,6 +3141,7 @@ async function probeStorageConnection(
     // failing throws TianyiAuthError (caller freezes). rootCid unused.
     await new TianyiClient({
       sessionKey: blob.sessionKey ?? "",
+      ...(blob.sessionSecret === undefined ? {} : { sessionSecret: blob.sessionSecret }),
       accessToken: blob.accessToken ?? "",
       refreshToken: blob.refreshToken ?? "",
       ...(blob.familySessionKey === undefined ? {} : { familySessionKey: blob.familySessionKey }),
@@ -4106,6 +4265,7 @@ async function bindTianyiConnectedStorage(session: TianyiSession): Promise<{ pro
   // top-level blob on every renewal). familySessionKey rides along only when present.
   const credentialBlob: Record<string, unknown> = {
     sessionKey: session.sessionKey,
+    ...(session.sessionSecret ? { sessionSecret: session.sessionSecret } : {}),
     accessToken: session.accessToken,
     refreshToken: session.refreshToken,
     ...(session.familySessionKey ? { familySessionKey: session.familySessionKey } : {}),
