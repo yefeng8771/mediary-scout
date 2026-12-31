@@ -1,4 +1,5 @@
-import { NextResponse, type NextRequest } from "next/server";
+import { managedFor, mediaDenial } from "../../../../../lib/sync/v2-access";
+import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   isAllowedTmdbImageSize,
   isSafeTmdbImageFileName,
@@ -7,13 +8,14 @@ import {
 import { isDemoMode } from "../../../../../lib/demo-mode";
 import {
   DEFAULT_TMDB_PROXY_BASE_URL,
-  getLocalTmdbImageCache,
+  getLocalTmdbImageCache, getWorkflowRepository,
 } from "../../../../../lib/workflow-runtime";
 
 async function handle(
   request: NextRequest,
   context: { params: Promise<{ size: string; file: string }> },
 ): Promise<Response> {
+  await connection();
   const { size, file } = await context.params;
   if (!isAllowedTmdbImageSize(size) || !isSafeTmdbImageFileName(file)) {
     return new Response("Not Found", {
@@ -34,10 +36,22 @@ async function handle(
     });
   }
 
+  const repo = getWorkflowRepository();
+  const denied = await mediaDenial(repo);
+  if (denied) return denied;
+  const managed = managedFor(repo);
+  const signal = managed?.signal;
+  const scope = managed?.mediaScope;
+  const requested = request.nextUrl.searchParams.get("v");
+  const changed = () => new Response(null, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+  if (requested !== null && requested !== scope) return changed();
+  const cacheControl = managed?.attached ? "private, no-store" : "public, max-age=31536000, immutable";
   const cache = getLocalTmdbImageCache();
   const isHead = request.method.toUpperCase() === "HEAD";
   if (isHead) {
     const head = await cache.headMeta(size, file);
+    const lost = await mediaDenial(repo);
+    if (lost || signal?.aborted || managed?.mediaScope !== scope) return lost ?? changed();
     if (head.kind === "invalid" || head.kind === "not_found") {
       return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
     }
@@ -49,7 +63,7 @@ async function handle(
       headers: {
         "Content-Type": head.contentType,
         ...(head.contentLength !== null ? { "Content-Length": String(head.contentLength) } : {}),
-        "Cache-Control": "public, max-age=31536000, immutable",
+        "Cache-Control": cacheControl,
         "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": "sandbox",
         "X-Image-Cache": head.source === "disk" ? "DISK-HIT" : `${head.source.toUpperCase()}-HEAD`,
@@ -58,6 +72,8 @@ async function handle(
   }
 
   const result = await cache.getOrFetch(size, file);
+  const lost = await mediaDenial(repo);
+  if (lost || signal?.aborted || managed?.mediaScope !== scope) return lost ?? changed();
   if (result.kind === "invalid" || result.kind === "not_found") {
     return new Response("Not Found", {
       status: 404,
@@ -76,7 +92,7 @@ async function handle(
     headers: {
       "Content-Type": result.contentType,
       "Content-Length": String(result.data.byteLength),
-      "Cache-Control": "public, max-age=31536000, immutable",
+      "Cache-Control": cacheControl,
       "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": "sandbox",
       "X-Image-Cache": result.source === "disk" ? "DISK-HIT" : `${result.source.toUpperCase()}-MISS`,

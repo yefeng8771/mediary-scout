@@ -1,13 +1,18 @@
 import type { ResourceSnapshot } from "../domain.js";
-import type { ResourceProvider } from "../ports.js";
-import { resourceFingerprintMatches } from "../user-requests.js";
+import type { MetadataProvider, ResourceProvider, WebResourceAccess, WebResourceQuery } from "../ports.js";
+import type { VerifiedMediaContext } from "../connector-protocol.js";
+import {
+  describeRejectedFingerprintRisk,
+  isExactRejectedLink,
+  type RejectedResourceRef,
+} from "../user-requests.js";
 import type { CandidateRegistry } from "./candidate-registry.js";
 import { deadLinkKey, type DeadLinkStore } from "./dead-links.js";
 import { brandOfUrl, candidateDriveLabel, resourceLinkKey } from "./resource-link.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js";
 
 /**
- * Phase 6 — the real PanSou provider as a ResourceProviderV2. It runs the real
+ * Phase 6 — the real connector provider as a ResourceProviderV2. It runs the real
  * search, records each candidate's full payload in the shared registry (so the
  * storage adapter can transfer by id), and hands the agent only the V2 view:
  * id, title, postedAt (YYYY-MM-DD) when the payload date is real, and
@@ -15,7 +20,7 @@ import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js"
  * url or provider index.
  *
  * The ids the agent sees are short run-local aliases (snapshot `s2`, candidate
- * `s2-14`), not the provider's `pansou_<runId>_<hash>_candidate_14`: the long form
+ * `s2-14`), not the provider's `<provider>_<runId>_<hash>_candidate_14`: the long form
  * was longer than the titles themselves and every search result re-sent it for
  * every row. Persisted snapshots and transfer attempts keep the real ids — the
  * registry resolves an alias back to the real candidate.
@@ -25,16 +30,19 @@ export interface RealResourceProviderV2Options {
   registry: CandidateRegistry;
   /** Run-scopes content-addressed snapshot ids so re-acquisitions don't collide. */
   workflowRunId: string;
+  mediaContext?: VerifiedMediaContext;
+  episode?: number;
+  metadataProvider?: MetadataProvider;
   /** When set, candidates whose link is known-dead are dropped BEFORE the agent
    *  sees them (and never recorded/persisted), so it never re-transfers a dead
    *  resource (#15). A failing read fails the search: it never fails open. */
   deadLinkStore?: DeadLinkStore;
   /** The work's rejected resources (user said "not this one"), re-read on every search
-   *  so a rejection made earlier in THIS run applies at once. Matching candidates are
-   *  dropped like dead links. A failing read filters nothing — unless `strict` (a user
-   *  replace run), where it fails the search instead. */
+   *  so a rejection made earlier in THIS run applies at once. Exact `linkKey` matches are
+   *  dropped; fuzzy fingerprint matches stay and get a V2 warning suffix. A failing read
+   *  filters nothing — unless `strict` (a user replace run), where it fails the search. */
   rejectedResources?: {
-    list: () => Promise<Array<{ linkKey: string | null; label: string; sizeBytes: number | null }>>;
+    list: () => Promise<RejectedResourceRef[]>;
     strict?: boolean;
   };
   /** resourceLinkKey → the note for that link. Absent = no history this run. */
@@ -42,9 +50,14 @@ export interface RealResourceProviderV2Options {
 }
 
 export class RealResourceProviderV2 implements ResourceProviderV2 {
+  readonly web?: WebResourceAccess;
   private readonly provider: ResourceProvider;
   private readonly registry: CandidateRegistry;
   private readonly workflowRunId: string;
+  private readonly mediaContext: VerifiedMediaContext | undefined;
+  private readonly episode: number | undefined;
+  private readonly metadataProvider: MetadataProvider | undefined;
+  private contextPromise?: Promise<VerifiedMediaContext | undefined>;
   private readonly deadLinkStore: DeadLinkStore | undefined;
   private readonly rejectedResources: RealResourceProviderV2Options["rejectedResources"];
   private readonly linkHistory: ReadonlyMap<string, string> | undefined;
@@ -55,8 +68,12 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
 
   constructor(options: RealResourceProviderV2Options) {
     this.provider = options.provider;
+    if (options.provider.web) this.web = options.provider.web;
     this.registry = options.registry;
     this.workflowRunId = options.workflowRunId;
+    this.mediaContext = options.mediaContext;
+    this.episode = options.episode;
+    this.metadataProvider = options.metadataProvider;
     this.deadLinkStore = options.deadLinkStore;
     this.rejectedResources = options.rejectedResources;
     this.linkHistory = options.linkHistory;
@@ -68,16 +85,35 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     return [...this.observedSnapshots.values()];
   }
 
-  async search(keyword: string): Promise<ResourceSnapshotV2> {
-    const snapshot = await this.provider.search({ keyword, workflowRunId: this.workflowRunId });
+  /** One best-effort TMDB lookup per run, shared by all searches and subtitles. */
+  getMediaContext(): Promise<VerifiedMediaContext | undefined> {
+    this.contextPromise ??= this.resolveMediaContext();
+    return this.contextPromise;
+  }
+
+  private async resolveMediaContext(): Promise<VerifiedMediaContext | undefined> {
+    const context = this.mediaContext;
+    if (!context || context.imdbId || !this.metadataProvider?.getExternalIds) return context;
+    try {
+      const { imdbId } = await this.metadataProvider.getExternalIds(context.mediaType === "anime" ? "tv" : context.mediaType, context.tmdbId);
+      if (imdbId && /^tt[0-9]{7,12}$/.test(imdbId)) return { ...context, imdbId };
+    } catch {
+      // TMDB failure does not prevent keyword or TMDB-ID discovery.
+    }
+    return context;
+  }
+
+  async search(keyword: string, web?: WebResourceQuery): Promise<ResourceSnapshotV2> {
+    const mediaContext = await this.getMediaContext();
+    const snapshot = await this.provider.search({ keyword, workflowRunId: this.workflowRunId, ...(web ? { web } : {}), ...(mediaContext ? { mediaContext } : {}),
+      ...(mediaContext && this.episode !== undefined ? { episode: this.episode } : {}) });
     // A dead-link read error fails the search. Filtering nothing instead would show
     // every link already proven dead — and let the agent transfer it again. Only the
     // rejected list below fails open (best effort by design).
     const deadKeys = this.deadLinkStore ? new Set(await this.deadLinkStore.listDeadLinkKeys()) : new Set<string>();
     const rejected = await this.readRejected();
-    const rejectedKeys = new Set(rejected.map((r) => r.linkKey).filter((k): k is string => k !== null));
     let deadDropped = 0;
-    let rejectedDropped = 0;
+    let rejectedExactDropped = 0;
     const kept = snapshot.candidates.filter((candidate) => {
       const url = String(candidate.providerPayload?.["url"] ?? "");
       const identity = deadLinkKey(url);
@@ -85,22 +121,31 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
         deadDropped++;
         return false;
       }
-      // A rejection follows every drive's share links, not only the ones dead-link tracking keys.
+      // Exact share/magnet identity is the ONLY hard filter; fuzzy look-alikes stay
+      // in the snapshot and receive an explicit V2 risk suffix for the agent to judge.
       const linkKey = resourceLinkKey(url);
-      if (
-        (linkKey !== null && rejectedKeys.has(linkKey)) ||
-        rejected.some((r) => resourceFingerprintMatches(candidate.title, r))
-      ) {
-        rejectedDropped++;
+      if (isExactRejectedLink(linkKey, rejected)) {
+        rejectedExactDropped++;
         return false;
       }
       return true;
     });
+    const riskByCandidateId = new Map<string, string>();
+    for (const candidate of kept) {
+      const risk = describeRejectedFingerprintRisk(candidate.title, rejected);
+      if (risk !== null) {
+        riskByCandidateId.set(candidate.id, risk);
+      }
+    }
+    const fingerprintFlagged = riskByCandidateId.size;
     if (deadDropped > 0) {
       console.log(`[dead-link] filtered ${deadDropped} known-dead candidate(s) from search ${JSON.stringify(keyword)}`);
     }
-    if (rejectedDropped > 0) {
-      console.log(`[user-message] filtered ${rejectedDropped} user-rejected candidate(s) from search ${JSON.stringify(keyword)}`);
+    if (rejectedExactDropped > 0) {
+      console.log(`[user-message] rejected exact dropped: ${rejectedExactDropped} candidate(s) from search ${JSON.stringify(keyword)}`);
+    }
+    if (fingerprintFlagged > 0) {
+      console.log(`[user-message] fingerprint flagged: ${fingerprintFlagged} candidate(s) in search ${JSON.stringify(keyword)}`);
     }
     // Persist the UNION of every candidate ever observed under this snapshot id,
     // not just this call's filtered view: a candidate the agent already transferred
@@ -126,21 +171,21 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     for (const candidate of kept) {
       this.registry.record(candidate, aliasOf.get(candidate.id));
     }
-    // Only tag candidates with their drive/channel when the snapshot mixes multiple
-    // distinct channels (unified multi-drive mode). Single-brand snapshots stay
-    // byte-identical to the legacy representation.
+    // A public page title may say nothing about the link type. Even one
+    // magnet needs a visible channel so the agent can pick the right tool.
     const resolvedBrands = kept.map((candidate) => {
       const rawUrl = candidate.providerPayload?.["url"];
       return (typeof rawUrl === "string" ? brandOfUrl(rawUrl) : null) ?? (candidate.type !== "manual" ? candidate.type : null);
     });
     const distinctBrandCount = new Set(resolvedBrands.filter((b): b is NonNullable<typeof b> => b !== null)).size;
-    const includeDriveTags = distinctBrandCount > 1;
+    const includeDriveTags = distinctBrandCount > 1 || snapshot.provider === "exa";
 
     return {
       id: snapshotAlias,
       keyword: snapshot.keyword,
       candidates: kept.map((candidate, idx) => {
-        const postedAt = postedAtFromDatetime(candidate.providerPayload?.["datetime"]);
+        const postedAt = postedAtFromDatetime(candidate.providerPayload?.["postedAt"]) ??
+          postedAtFromDatetime(candidate.providerPayload?.["datetime"]);
         const rawUrl = candidate.providerPayload?.["url"];
         const linkKey = typeof rawUrl === "string" ? resourceLinkKey(rawUrl) : null;
         const linkHistory = linkKey ? this.linkHistory?.get(linkKey) : undefined;
@@ -150,9 +195,10 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
         const sizeBytes = includeDriveTags && typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize > 0
           ? rawSize
           : undefined;
+        const risk = riskByCandidateId.get(candidate.id);
         return {
           id: aliasOf.get(candidate.id)!,
-          title: candidate.title,
+          title: risk ? `${candidate.title}［${risk}］` : candidate.title,
           ...(drive ? { drive } : {}),
           ...(driveLabel ? { driveLabel } : {}),
           ...(sizeBytes !== undefined ? { sizeBytes } : {}),
@@ -196,7 +242,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
   }
 }
 
-/** YYYY-MM-DD when `datetime` is a real calendar date. PanSou sends
+/** YYYY-MM-DD when `datetime` is a real calendar date. A search source can send
  *  `0001-01-01T00:00:00Z` for unknown, and a year before 2000 is not a post date. */
 function postedAtFromDatetime(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;

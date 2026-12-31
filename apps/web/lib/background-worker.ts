@@ -21,6 +21,8 @@ export interface DrainDeps {
   runNext: (claim?: QueueClaimOptions) => Promise<{ status: string }>;
   /** The daily 巡检 — self-gated to run at most once per day after the set time. */
   runScheduled: () => Promise<unknown>;
+  /** Mediary Sync pull/push; production ticks self-throttle. */
+  sync?: (() => Promise<void>) | undefined;
   /** Safety cap on runs per tick so a never-idle queue can't spin forever. */
   maxDrains?: number;
   /** Whether any drive is connected. When provided and false (a fresh instance
@@ -33,6 +35,8 @@ export interface DrainDeps {
   autoUpdate?: (() => Promise<void>) | undefined;
   /** Progressive Virtual Emby TMDB enrichment cache warmer — self-throttled, non-blocking. */
   warmEnrichment?: (() => Promise<void>) | undefined;
+  /** Proactive `/feed` Cue edition cache refresher — runs after sweep when state fingerprint is dirty. */
+  refreshCueEdition?: (() => Promise<void>) | undefined;
   /** How many queued runs may go at once (the 同时处理 setting, shared with the patrol).
    *  Absent ⇒ 1: one after another. */
   concurrency?: (() => Promise<number>) | undefined;
@@ -40,6 +44,14 @@ export interface DrainDeps {
   pollMs?: number | undefined;
   /** Injectable wait (tests). */
   sleep?: ((ms: number) => Promise<void>) | undefined;
+}
+
+async function checkSync(deps: DrainDeps): Promise<void> {
+  try {
+    await deps.sync?.();
+  } catch {
+    console.warn("[background-worker] Mediary Sync tick failed; will retry");
+  }
 }
 
 async function checkAutoUpdate(deps: DrainDeps): Promise<void> {
@@ -64,6 +76,17 @@ async function runWarmEnrichment(deps: DrainDeps): Promise<void> {
   }
 }
 
+async function runCueEditionRefresh(deps: DrainDeps): Promise<void> {
+  if (!deps.refreshCueEdition) return;
+  try {
+    await deps.refreshCueEdition();
+  } catch (error) {
+    console.error(
+      `[background-worker] cue edition refresh failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 /**
  * One drain tick: claim+run queued workflows (several at once on different drives,
  * see drainQueue) until nothing is going and nothing more can start (or the safety
@@ -73,6 +96,8 @@ async function runWarmEnrichment(deps: DrainDeps): Promise<void> {
  * sweep never starves the auto-update check either.
  */
 export async function drainQueueOnce(deps: DrainDeps): Promise<number> {
+  // A fresh follower may get its first drive from this pull.
+  await checkSync(deps);
   // Fresh instance, no 网盘 connected yet → nothing the worker can do. Skip QUIETLY
   // (don't call runNext/runScheduled, which would build a drive client and throw
   // every poll). Resumes automatically once the user connects a drive.
@@ -81,6 +106,7 @@ export async function drainQueueOnce(deps: DrainDeps): Promise<number> {
     return 0;
   }
   const drained = await drainQueue(deps);
+  if (drained > 0) await checkSync(deps);
   try {
     await deps.runScheduled();
   } catch (error) {
@@ -89,6 +115,7 @@ export async function drainQueueOnce(deps: DrainDeps): Promise<number> {
     );
   }
   await checkAutoUpdate(deps);
+  await runCueEditionRefresh(deps);
   // Fire-and-forget: TMDB enrichment warming is self-throttled and guarded against overlap,
   // and must never delay queued acquisitions or daily patrols if TMDB is slow.
   void runWarmEnrichment(deps);
@@ -184,6 +211,8 @@ async function drainQueue(deps: DrainDeps): Promise<number> {
     }
     if (running.size === 0) break;
     await Promise.race([...running, sleep(pollMs)]);
+    // Long-running acquisitions still need their sync tickets renewed.
+    if (running.size > 0) await checkSync(deps);
   }
   return started;
 }
@@ -199,6 +228,7 @@ export interface WorkerRuntime {
   runNext: (claim?: QueueClaimOptions) => Promise<{ status: string }>;
   /** Self-gated daily 巡检. */
   runScheduled: () => Promise<unknown>;
+  sync?: (() => Promise<void>) | undefined;
   /** Requeue orphaned "running" runs left by a dead worker; returns the count. */
   recover: () => Promise<number>;
   /** Whether any drive is connected (gates the tick — see DrainDeps). Optional so
@@ -208,6 +238,8 @@ export interface WorkerRuntime {
   autoUpdate?: () => Promise<void>;
   /** Progressive Virtual Emby TMDB enrichment cache warmer (see DrainDeps). */
   warmEnrichment?: () => Promise<void>;
+  /** Proactive `/feed` Cue edition cache refresher (see DrainDeps). */
+  refreshCueEdition?: () => Promise<void>;
   /** How many queued runs may go at once (see DrainDeps). Optional so test runtimes can omit it. */
   concurrency?: () => Promise<number>;
 }
@@ -232,8 +264,28 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
     runNext: (claim) => runNextQueuedWorkflow(claim),
     concurrency: () => getWorkerConcurrency(),
     runScheduled: () => runScheduledType3(),
+    sync: async () => (await import("./sync")).runMediarySyncTickIfDue(),
     autoUpdate: () => runAutoUpdateIfDue(),
     warmEnrichment: () => runTmdbEnrichmentWarmIfDue(),
+    refreshCueEdition: async () => {
+      const wf = (await import("./workflow-runtime")) as {
+        getWorkflowRepository?: () => import("@media-track/workflow").WorkflowRepository;
+      };
+      if (typeof wf.getWorkflowRepository !== "function") return;
+      const { regenerateCueEditionIfDirty } = await import("./feed/edition");
+      const repo = wf.getWorkflowRepository();
+      const accounts =
+        typeof repo.listAccounts === "function"
+          ? await repo.listAccounts().catch(() => [])
+          : [];
+      const accountIds =
+        accounts.length > 0
+          ? [...new Set(["acct_default", ...accounts.map((a) => a.id)])]
+          : ["acct_default"];
+      for (const accountId of accountIds) {
+        await regenerateCueEditionIfDirty(repo, accountId);
+      }
+    },
     recover: () => recoverOrphanedRuns(),
     isDriveConfigured: () => workerHasConfiguredDrive(),
   };
@@ -281,9 +333,11 @@ export function startBackgroundWorker(options?: { pollMs?: number; runtime?: Wor
         const drained = await drainQueueOnce({
           runNext: runtime.runNext,
           runScheduled: runtime.runScheduled,
+          sync: runtime.sync,
           isDriveConfigured: runtime.isDriveConfigured,
           autoUpdate: runtime.autoUpdate,
           warmEnrichment: runtime.warmEnrichment,
+          refreshCueEdition: runtime.refreshCueEdition,
           concurrency: runtime.concurrency,
           pollMs,
         });

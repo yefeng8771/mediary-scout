@@ -71,6 +71,20 @@ describe("drainQueueOnce — the in-process queue drainer (one tick)", () => {
     expect(runScheduled).not.toHaveBeenCalled(); // never tried → no "daily sweep failed" throw
   });
 
+  it("pulls before checking for a drive and syncs again after a queued run", async () => {
+    const calls: string[] = [];
+    let configured = false;
+    const drained = await drainQueueOnce({
+      sync: async () => { calls.push("sync"); configured = true; },
+      isDriveConfigured: async () => { calls.push("drive-check"); return configured; },
+      runNext: async () => { calls.push("run"); return { status: "ran" }; },
+      runScheduled: async () => { calls.push("patrol"); },
+      maxDrains: 1,
+    });
+    expect(drained).toBe(1);
+    expect(calls).toEqual(["sync", "drive-check", "run", "sync", "patrol"]);
+  });
+
   it("drains + sweeps normally when a drive IS configured", async () => {
     const runNext = vi.fn(async () => ({ status: "idle" as const }));
     const runScheduled = vi.fn(async () => ({ outcomes: [] }));
@@ -131,6 +145,27 @@ describe("drainQueueOnce — the in-process queue drainer (one tick)", () => {
     expect(runNext).not.toHaveBeenCalled();
     expect(runScheduled).not.toHaveBeenCalled();
     expect(autoUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs refreshCueEdition after the daily sweep and survives its failure without blocking", async () => {
+    const calls: string[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const drained = await drainQueueOnce({
+        runNext: async () => ({ status: "idle" }),
+        runScheduled: async () => void calls.push("sweep"),
+        autoUpdate: async () => void calls.push("auto"),
+        refreshCueEdition: async () => {
+          calls.push("edition");
+          throw new Error("edition boom");
+        },
+      });
+      expect(drained).toBe(0);
+      expect(calls).toEqual(["sweep", "auto", "edition"]);
+      expect(error).toHaveBeenCalledWith(expect.stringContaining("cue edition refresh failed: edition boom"));
+    } finally {
+      error.mockRestore();
+    }
   });
 });
 
@@ -284,6 +319,7 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
   // 已删除——这里锁死它不复活。
   afterEach(() => {
     vi.doUnmock("./workflow-runtime");
+    vi.doUnmock("./feed/edition");
     vi.resetModules();
   });
 
@@ -363,6 +399,31 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
       delete process.env.MEDIA_TRACK_PATROL_IGNORE_TIME_GATE;
     }
   });
+
+  it("refreshCueEdition → regenerateCueEditionIfDirty across active accounts", async () => {
+    const editionSpy = vi.fn(async () => undefined);
+    const fakeRepo = {
+      listAccounts: vi.fn(async () => [{ id: "acct_default" }]),
+    };
+    vi.resetModules();
+    vi.doMock("./workflow-runtime", () => ({
+      runNextQueuedWorkflow: vi.fn(async () => ({ status: "idle" })),
+      runScheduledType3: vi.fn(async () => ({ outcomes: [] })),
+      runAutoUpdateIfDue: vi.fn(async () => undefined),
+      runTmdbEnrichmentWarmIfDue: vi.fn(async () => undefined),
+      recoverOrphanedRuns: vi.fn(async () => 0),
+      workerHasConfiguredDrive: vi.fn(async () => true),
+      getWorkerConcurrency: vi.fn(async () => 1),
+      getWorkflowRepository: () => fakeRepo,
+    }));
+    vi.doMock("./feed/edition", () => ({
+      regenerateCueEditionIfDirty: editionSpy,
+    }));
+    const { defaultRuntime } = await import("./background-worker");
+    const runtime = await defaultRuntime();
+    await runtime.refreshCueEdition?.();
+    expect(editionSpy).toHaveBeenCalledWith(fakeRepo, "acct_default");
+  });
 });
 
 /**
@@ -406,6 +467,20 @@ async function settle(): Promise<void> {
 }
 
 describe("drainQueueOnce — several queued runs at once (the 同时处理 setting)", () => {
+  it("ticks sync while a claimed run is still draining", async () => {
+    const q = fakeQueue([{ id: "long", drive: "cs_115" }]);
+    const sync = vi.fn(async () => { q.events.push("sync"); });
+    const drain = drainQueueOnce({ runNext: q.runNext, sync, runScheduled: async () => undefined, sleep: poll });
+    try {
+      await until(() => sync.mock.calls.length >= 2);
+      expect(q.events.slice(0, 3)).toEqual(["sync", "start long", "sync"]);
+      expect(q.events).not.toContain("finish long");
+    } finally {
+      q.finish("long");
+      await drain;
+    }
+  });
+
   it("runs queued runs on different drives side by side, up to the setting", async () => {
     const q = fakeQueue([
       { id: "a", drive: "cs_115" },

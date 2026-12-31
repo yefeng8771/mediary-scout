@@ -1,7 +1,8 @@
 import { parseFiniteMetric } from "./domain.js";
-import { fetchWithTimeout } from "./fetch-with-timeout.js";
-import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
-import { assertSafeExternalHttpUrl } from "./safe-external-url.js";
+import { fetchWithTimeout, throwIfAborted } from "./fetch-with-timeout.js";
+import { base64UrlDecodeToUtf8, randomUuid } from "./portable-bytes.js";
+import { confirmsFileAbsence, DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
+import { assertSafeExternalHttpUrl } from "./safe-url.js";
 
 /**
  * 光鸭云盘 (GuangYaPan) HTTP client — the brand-3 analogue of Pan115CookieClient
@@ -79,14 +80,17 @@ export interface GuangYaTokens {
   deviceId: string;
 }
 
-export type GuangYaFetch = (url: string, init: RequestInit) => Promise<Response>;
+export type GuangYaFetch = (url: string, init: RequestInit) => Promise<Pick<Response, "ok" | "status" | "json">>;
 
 export interface GuangYaClientOptions {
   accessToken: string;
   refreshToken: string;
   /** Stable per-install device id sent as the `Did` header. Auto-generated (32 hex) if empty. */
   deviceId?: string;
-  /** Called after a successful refresh so the caller can persist the new tokens. */
+  /** Read a newer synced pair before consuming the single-use refresh token. */
+  beforeRefresh?: () => Promise<{ accessToken: string; refreshToken: string } | null>;
+  allowTokenRefresh?: boolean;
+  /** Persist the new pair before it is used for the retry. */
   onTokensRefreshed?: (tokens: GuangYaTokens) => void | Promise<void>;
   /** Injectable for tests; defaults to global fetch. */
   fetchImpl?: GuangYaFetch;
@@ -120,7 +124,7 @@ export function parseGuangYaUid(accessToken: string): string | null {
     return null;
   }
   try {
-    const payloadJson = Buffer.from(payloadSegment, "base64url").toString("utf8");
+    const payloadJson = base64UrlDecodeToUtf8(payloadSegment);
     const payload = JSON.parse(payloadJson) as unknown;
     const sub = recordValue(payload, "sub");
     return typeof sub === "string" && sub.length > 0 ? sub : null;
@@ -147,11 +151,16 @@ export function parseGuangYaShareUrl(url: string): { shareId: string; code: stri
   return { shareId: m[1], code: params.get("pwd") ?? params.get("code") ?? params.get("password") ?? "" };
 }
 
+type GuangYaAttempt = "initial" | "peer" | "rotated";
+
 export class GuangYaClient {
   private accessToken: string;
   private refreshToken: string;
   private readonly deviceId: string;
-  private readonly onTokensRefreshed: ((tokens: GuangYaTokens) => void | Promise<void>) | undefined;
+  private readonly onTokensRefreshed: GuangYaClientOptions["onTokensRefreshed"];
+  private readonly beforeRefresh: GuangYaClientOptions["beforeRefresh"];
+  private readonly allowTokenRefresh: boolean;
+  private pendingTokens: GuangYaTokens | undefined;
   private readonly fetchImpl: GuangYaFetch;
 
   constructor(options: GuangYaClientOptions) {
@@ -163,31 +172,49 @@ export class GuangYaClient {
     this.refreshToken = options.refreshToken.trim();
     this.deviceId = options.deviceId?.trim() || generateGuangYaDeviceId();
     this.onTokensRefreshed = options.onTokensRefreshed;
+    this.beforeRefresh = options.beforeRefresh;
+    this.allowTokenRefresh = options.allowTokenRefresh ?? true;
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetchWithTimeout(url, init, DEFAULT_HTTP_TIMEOUT_MS));
   }
 
   /** GET account/v1/user/me (Bearer); refresh+retry once on 401. Returns `sub`. */
   async validateToken(): Promise<string> {
-    const sub = await this.getMeSub(false);
+    const sub = await this.getMeSub("initial");
     if (!sub) {
       throw new GuangYaAuthError("GUANGYA_VALIDATE_FAILED: response missing sub");
     }
     return sub;
   }
 
-  private async getMeSub(retried: boolean): Promise<string> {
+  /** Explicitly rotate the token pair via peer check + `/v1/auth/token`. */
+  async refreshAccessToken(): Promise<GuangYaTokens> {
+    await this.refreshTokens(true);
+    return { accessToken: this.accessToken, refreshToken: this.refreshToken, deviceId: this.deviceId };
+  }
+
+  private async getMeSub(attempt: GuangYaAttempt): Promise<string> {
     const response = await this.fetchImpl(`${AUTH_HOST}/v1/user/me`, {
       method: "GET",
       headers: this.authHeaders(),
     });
     if (response.status === 401) {
-      if (retried) {
-        throw new GuangYaAuthError("GUANGYA_VALIDATE_FAILED: 401 after refresh");
-      }
-      await this.refreshTokens();
-      return this.getMeSub(true);
+      if (attempt === "rotated") throw new GuangYaAuthError("GUANGYA_VALIDATE_FAILED: 401 after refresh");
+      return this.getMeSub(await this.refreshTokens(attempt === "initial"));
     }
-    const body = (await response.json()) as unknown;
+    if (response.status === 429 || response.status >= 500) {
+      throw new Error(`GUANGYA_HTTP_FAILED: /v1/user/me status=${response.status}`);
+    }
+    let parseFailed = false;
+    const body = (await response.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) { parseFailed = true; return null; }
+      throw error;
+    })) as unknown;
+    if (!response.ok) {
+      throw new Error(`GUANGYA_HTTP_FAILED: /v1/user/me status=${response.status}`);
+    }
+    if (parseFailed || !isRecord(body)) {
+      throw new Error("GUANGYA_HTTP_FAILED: /v1/user/me invalid JSON response");
+    }
     const sub = recordValue(body, "sub");
     return typeof sub === "string" ? sub : "";
   }
@@ -279,7 +306,7 @@ export class GuangYaClient {
    *  which postAPI already turns into a loud GUANGYA_API_FAILED carrying the msg. */
   async getShareAccessToken(shareId: string, code: string): Promise<string> {
     const envelope: { top?: unknown } = {};
-    const data = await this.postAPI("/userres/v1/get_share_access_token", { shareId, code }, false, envelope);
+    const data = await this.postAPI("/userres/v1/get_share_access_token", { shareId, code }, "initial", envelope);
     // Real responses carry data.accessToken (probe 2026-09-24); guangyaclient-go also
     // models a top-level access_token, so accept either rather than call a live share dead.
     const token = stringValue(recordValue(data, "accessToken")) || stringValue(recordValue(envelope.top, "access_token"));
@@ -363,31 +390,8 @@ export class GuangYaClient {
 
   /** Resolve a direct CDN download URL for a 光鸭 file id (`POST /nd.bizuserres.s/v1/get_res_download_url`).
    *  Rides `postAPI`, so expired access tokens auto-refresh once and persist via `onTokensRefreshed`. */
-  async getDownloadUrl(input: { fileId: string }): Promise<DriveDownloadLink> {
-    let data: unknown;
-    try {
-      data = await this.postAPI("/nd.bizuserres.s/v1/get_res_download_url", { fileId: input.fileId });
-    } catch (error) {
-      if (isGuangYaAuthError(error)) {
-        throw error;
-      }
-      if (
-        error instanceof Error &&
-        /文件不存在|不存在|已删除|not\s*found|deleted|\bcode=(?:143|203|204|404)\b/i.test(error.message)
-      ) {
-        throw new DriveFileNotFoundError("guangya", input.fileId, error.message);
-      }
-      throw error;
-    }
-    const rawUrl =
-      stringValue(recordValue(data, "signedURL")) ||
-      stringValue(recordValue(data, "signedUrl")) ||
-      stringValue(recordValue(data, "downloadUrl")) ||
-      stringValue(recordValue(data, "url"));
-    if (!rawUrl) {
-      throw new Error("GUANGYA_DOWNLOAD_FAILED: response missing signedURL/downloadUrl");
-    }
-    const url = assertSafeExternalHttpUrl(rawUrl, "GUANGYA_DOWNLOAD_FAILED");
+  async getDownloadUrl(input: { fileId: string; signal?: AbortSignal }): Promise<DriveDownloadLink> {
+    const { url, data } = await this.resolveSignedDownload(input.fileId, input.signal);
     const fileName = stringValue(recordValue(data, "fileName"));
     const fileSize = numberValue(recordValue(data, "fileSize"));
     const urlDurationSec = numberValue(recordValue(data, "urlDuration"));
@@ -405,47 +409,107 @@ export class GuangYaClient {
     };
   }
 
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown"> {
+    throwIfAborted(input.signal);
+    const fileId = input.fileId.trim();
+    if (!fileId) return "unknown";
+    try {
+      await this.resolveSignedDownload(fileId, input.signal);
+      return "present";
+    } catch (error) {
+      if (input.signal?.aborted || isGuangYaAuthError(error)) throw error;
+      if (error instanceof DriveFileNotFoundError) return "missing";
+      if (error instanceof GuangYaApiError && !/频繁|rate\s*limit|too\s*many|throttl|busy|系统繁忙/i.test(error.apiMessage)) return "unknown";
+      if (error instanceof Error && error.message.startsWith("GUANGYA_DOWNLOAD_FAILED:")) return "unknown";
+      throw error;
+    }
+  }
+
+  private async resolveSignedDownload(fileId: string, signal?: AbortSignal): Promise<{ url: string; data: Record<string, unknown> }> {
+    throwIfAborted(signal);
+    const data = await this.postAPI("/nd.bizuserres.s/v1/get_res_download_url", { fileId }, "initial", undefined, signal).catch((error: unknown) => {
+      if (!isGuangYaAuthError(error) && isGuangYaFileNotFoundError(error)) throw new DriveFileNotFoundError("guangya", fileId, error.message);
+      throw error;
+    });
+    if (!isRecord(data) || recordValue(data, "resType") === 2) throw new Error("GUANGYA_DOWNLOAD_FAILED: unexpected non-file data payload");
+    const returnedId = stringValue(recordValue(data, "fileId"));
+    if (returnedId && returnedId !== fileId) throw new Error("GUANGYA_DOWNLOAD_FAILED: response fileId mismatch");
+    const rawUrl = stringValue(recordValue(data, "signedURL")) || stringValue(recordValue(data, "signedUrl")) || stringValue(recordValue(data, "downloadUrl")) || stringValue(recordValue(data, "url"));
+    if (!rawUrl) throw new Error("GUANGYA_DOWNLOAD_FAILED: response missing signedURL/downloadUrl");
+    return { url: assertSafeExternalHttpUrl(rawUrl, "GUANGYA_DOWNLOAD_FAILED"), data };
+  }
+
   /**
    * POST to the api host with Bearer + Did + Dt:4. On 401 or HTTP 200 with
    * business auth code 110/117/118 (once) refresh and retry. Success =
    * `msg===""||msg==="success"`; otherwise throw (GuangYaAuthError on auth
    * failure, plain Error otherwise) carrying the server msg.
    */
-  private async postAPI(path: string, body: unknown, retried = false, envelope?: { top?: unknown }): Promise<unknown> {
+  private async postAPI(path: string, body: unknown, attempt: GuangYaAttempt = "initial", envelope?: { top?: unknown }, signal?: AbortSignal): Promise<unknown> {
+    throwIfAborted(signal);
     const response = await this.fetchImpl(`${API_HOST}${path}`, {
       method: "POST",
       headers: this.apiHeaders(),
       body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
     });
-    const json = (await response.json().catch(() => ({}))) as unknown;
+    throwIfAborted(signal);
+    let parseFailed = false;
+    const json = (await response.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) { parseFailed = true; return {}; }
+      throw error;
+    })) as unknown;
+    throwIfAborted(signal);
     if (envelope) envelope.top = json;
     const numericCode = parseEnvelopeCode(recordValue(json, "code"));
     const authExpired =
       response.status === 401 ||
       (response.ok && numericCode !== null && GUANGYA_AUTH_EXPIRED_CODES.has(numericCode));
     if (authExpired) {
-      if (retried) {
+      if (attempt === "rotated") {
         throw new GuangYaAuthError(
           `GUANGYA_AUTH_FAILED: ${response.status === 401 ? "401" : `code=${numericCode}`} after refresh (${path})`,
         );
       }
-      await this.refreshTokens();
-      return this.postAPI(path, body, true, envelope);
+      const nextAttempt = await this.refreshTokens(attempt === "initial");
+      throwIfAborted(signal);
+      return this.postAPI(path, body, nextAttempt, envelope, signal);
     }
     const msg = stringValue(recordValue(json, "msg"));
+    const codeSuffix = numericCode !== null && numericCode !== 0 ? ` code=${numericCode}` : "";
+    if (parseFailed || !isRecord(json) || Array.isArray(json) || (!("code" in json) && !("msg" in json) && !("data" in json))) {
+      throw new Error(`GUANGYA_HTTP_FAILED: ${path} status=${response.status} non-JSON or empty envelope`);
+    }
+    if (response.status === 404 || response.status === 429 || response.status >= 500) {
+      throw new Error(`GUANGYA_HTTP_FAILED: ${path} status=${response.status}${codeSuffix} msg=${msg}`);
+    }
     if (response.ok && (numericCode === null || numericCode === 0) && (msg === "" || msg.toLowerCase() === "success")) {
       return recordValue(json, "data");
     }
-    const codeSuffix = numericCode !== null && numericCode !== 0 ? ` code=${numericCode}` : "";
-    throw new Error(`GUANGYA_API_FAILED: ${path} status=${response.status}${codeSuffix} msg=${msg}`);
+    throw new GuangYaApiError(path, response.status, numericCode, msg);
   }
 
   /**
    * Exchange the refresh_token for a fresh access (and possibly refresh) token.
-   * Updates in-memory tokens and notifies onTokensRefreshed. Throws
-   * GuangYaAuthError on failure (refresh token dead).
+   * Publishes tokens only after persistence. Throws GuangYaAuthError on rejection.
    */
-  private async refreshTokens(): Promise<void> {
+  private async refreshTokens(consultPeer: boolean): Promise<Exclude<GuangYaAttempt, "initial">> {
+    const peer = consultPeer ? await this.beforeRefresh?.() : null;
+    const peerAccess = peer?.accessToken.trim();
+    const peerRefresh = peer?.refreshToken.trim();
+    if (peerAccess && peerRefresh) {
+      if (peerAccess !== this.accessToken || peerRefresh !== this.refreshToken) this.pendingTokens = undefined;
+      this.refreshToken = peerRefresh;
+      if (peerAccess !== this.accessToken) {
+        this.accessToken = peerAccess;
+        return "peer";
+      }
+    }
+    if (this.pendingTokens) {
+      await this.acceptRotatedTokens(this.pendingTokens);
+      return "rotated";
+    }
+    if (!this.allowTokenRefresh) throw new GuangYaAuthError("GUANGYA_REFRESH_FAILED: no durable credential writer");
     const response = await this.fetchImpl(`${AUTH_HOST}/v1/auth/token`, {
       method: "POST",
       headers: {
@@ -457,27 +521,44 @@ export class GuangYaClient {
         refresh_token: this.refreshToken,
       }),
     });
-    const json = (await response.json()) as unknown;
-    const accessToken = stringValue(recordValue(json, "access_token"));
+    if (response.status === 429 || response.status >= 500) {
+      throw new Error(`GUANGYA_REFRESH_TRANSIENT: status=${response.status}`);
+    }
+    let parseFailed = false;
+    const json = (await response.json().catch((error: unknown) => {
+      if (error instanceof SyntaxError) { parseFailed = true; return {}; }
+      throw error;
+    })) as unknown;
+    if (parseFailed && !response.ok && response.status !== 400 && response.status !== 401) {
+      throw new Error(`GUANGYA_REFRESH_TRANSIENT: status=${response.status} non-JSON response`);
+    }
+    if (parseFailed && response.ok) {
+      throw new Error("GUANGYA_REFRESH_TRANSIENT: invalid JSON response");
+    }
+    const accessToken = stringValue(recordValue(json, "access_token")).trim();
     if (!response.ok || !accessToken) {
       const error = stringValue(recordValue(json, "error"));
       const description = stringValue(recordValue(json, "error_description"));
+      if (response.status !== 400 && response.status !== 401 && response.status !== 200) {
+        throw new Error(`GUANGYA_REFRESH_TRANSIENT: ${error || response.status} ${description}`.trim());
+      }
       throw new GuangYaAuthError(
         `GUANGYA_REFRESH_FAILED: ${error || response.status} ${description}`.trim(),
       );
     }
-    this.accessToken = accessToken.trim();
-    const refreshToken = stringValue(recordValue(json, "refresh_token"));
-    if (refreshToken) {
-      this.refreshToken = refreshToken.trim();
+    const refreshToken = stringValue(recordValue(json, "refresh_token")).trim() || this.refreshToken;
+    if (accessToken !== this.accessToken || refreshToken !== this.refreshToken) {
+      await this.acceptRotatedTokens({ accessToken, refreshToken, deviceId: this.deviceId });
     }
-    if (this.onTokensRefreshed) {
-      await this.onTokensRefreshed({
-        accessToken: this.accessToken,
-        refreshToken: this.refreshToken,
-        deviceId: this.deviceId,
-      });
-    }
+    return "rotated";
+  }
+
+  private async acceptRotatedTokens(tokens: GuangYaTokens): Promise<void> {
+    this.pendingTokens = tokens;
+    await this.onTokensRefreshed?.(tokens);
+    this.accessToken = tokens.accessToken;
+    this.refreshToken = tokens.refreshToken;
+    this.pendingTokens = undefined;
   }
 
   private authHeaders(): Record<string, string> {
@@ -504,7 +585,7 @@ export class GuangYaClient {
  * client's internal default (when no deviceId is supplied) calls this same helper.
  */
 export function generateGuangYaDeviceId(): string {
-  return globalThis.crypto.randomUUID().replace(/-/g, "");
+  return randomUuid().replace(/-/g, "");
 }
 
 function toItem(raw: Record<string, unknown>): GuangYaItem {
@@ -619,6 +700,18 @@ function numberValue(value: unknown): number {
     return Number.isFinite(parsed) ? parsed : 0;
   }
   return 0;
+}
+
+class GuangYaApiError extends Error {
+  constructor(path: string, readonly status: number, readonly code: number | null, readonly apiMessage: string) {
+    super(`GUANGYA_API_FAILED: ${path} status=${status}${code !== null && code !== 0 ? ` code=${code}` : ""} msg=${apiMessage}`);
+    this.name = "GuangYaApiError";
+  }
+}
+
+function isGuangYaFileNotFoundError(error: unknown): error is GuangYaApiError {
+  if (!(error instanceof GuangYaApiError) || error.status < 200 || error.status >= 300) return false;
+  return error.code === 143 && (!error.apiMessage || confirmsFileAbsence(error.apiMessage));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

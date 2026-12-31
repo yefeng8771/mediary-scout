@@ -8,6 +8,7 @@ import {
   type SearchPageView,
 } from "@media-track/workflow";
 import { demoMediaSearchProvider } from "./demo-candidates";
+import { managedFor } from "./sync/v2-access";
 import { InMemoryJsonCache, PostgresMediaSearchCache, SearchInterpretationCacheAdapter } from "./tmdb-cache";
 import {
   ensureDemoSeeded,
@@ -29,9 +30,58 @@ let sqliteSearchCache: InMemoryMediaSearchCache | null = null;
 // Description → title memory (see SearchInterpretationCache): the search page
 // re-renders every 5s while an acquisition runs, so this must outlive one render.
 let interpretationCache: SearchInterpretationCache | null = null;
+// Description searches can contain private information. Keep their caches
+// scoped to the authorization lifetime, separate from the original profile.
+const cinemaSearch = new WeakMap<AbortSignal, { media: InMemoryMediaSearchCache; meanings: SearchInterpretationCache }>();
+async function scopedCache(repo: ReturnType<typeof getWorkflowRepository>) {
+  const service = managedFor(repo);
+  if (!service) return null;
+  await service.currentRepository();
+  if (!service.attached) return null;
+  const signal = service.signal;
+  const cached = cinemaSearch.get(signal);
+  if (cached) return cached;
+  const next = { media: new InMemoryMediaSearchCache(), meanings: new SearchInterpretationCacheAdapter(new InMemoryJsonCache()) };
+  cinemaSearch.set(signal, next);
+  signal.addEventListener("abort", () => cinemaSearch.delete(signal), { once: true });
+  return next;
+}
+
+export async function getSearchViewForAccount(
+  query: string,
+  accountId: string,
+  storageId?: string,
+): Promise<SearchPageView> {
+  const repository = getWorkflowRepository();
+  const scoped = await scopedCache(repository);
+  await ensureDemoSeeded(repository);
+  const scope = { accountId, connectedStorageId: storageId ?? null };
+  const liveTmdb = process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb";
+  const settings = liveTmdb ? getAccountScopedSettings(accountId) : null;
+  const searchModel = settings ? await getAgentModelForSearch(settings) : null;
+  const provider: MediaSearchProvider = liveTmdb
+    ? createTmdbSearchProvider(await getTmdbAccesses(getAccountScopedSettings(accountId)))
+    : demoMediaSearchProvider;
+  return getSearchPageView({
+    query,
+    provider,
+    cache: scoped?.media ?? getSearchCache(),
+    repository,
+    scope,
+    ...(liveTmdb
+      ? {
+          interpretations: scoped?.meanings ?? getInterpretationCache(),
+          ...(searchModel && settings
+            ? { resolveTitles: (descriptive: string) => resolveSearchTitlesWithModel(descriptive, searchModel, settings) }
+            : {}),
+        }
+      : {}),
+  });
+}
 
 export async function getSearchView(query: string, storageId?: string): Promise<SearchPageView> {
   const repository = getWorkflowRepository();
+  const scoped = await scopedCache(repository);
   await ensureDemoSeeded(repository);
   // Tree model: scope a movie's 已获取/获取 state to the active drive — obtained on
   // one drive must stay acquirable on another's workspace.
@@ -42,7 +92,7 @@ export async function getSearchView(query: string, storageId?: string): Promise<
   return getSearchPageView({
     query,
     provider: await getMediaSearchProvider(),
-    cache: getSearchCache(),
+    cache: scoped?.media ?? getSearchCache(),
     repository,
     scope,
     // Only pass resolveTitles when the account actually has a BYO model
@@ -50,7 +100,7 @@ export async function getSearchView(query: string, storageId?: string): Promise<
     // and block resolution even after the user configures a model.
     ...(liveTmdb
       ? {
-          interpretations: getInterpretationCache(),
+          interpretations: scoped?.meanings ?? getInterpretationCache(),
           ...(searchModel && settings
             ? { resolveTitles: (descriptive: string) => resolveSearchTitlesWithModel(descriptive, searchModel, settings) }
             : {}),

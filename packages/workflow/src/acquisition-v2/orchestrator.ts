@@ -2,15 +2,16 @@ import { memoryTitleKey, type AgentMemory, type AgentMemoryStore } from "../agen
 import { buildReflectionDigest, runMemoryReflection } from "./agent-loop.js";
 import { getStorageBrand, isRegisteredStorageProvider, shortDriveLabel } from "../storage-brands.js";
 import type { LanguageModel } from "ai";
-import type { AgentDecision, AuditEvent, ResourceSnapshot, TransferAttempt } from "../domain.js";
-import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "../ports.js";
+import { episodePartsFromCode, type AgentDecision, type AuditEvent, type ResourceSnapshot, type TransferAttempt } from "../domain.js";
+import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "../ports.js";
+import { VerifiedMediaContextSchema, type VerifiedMediaContext } from "../connector-protocol.js";
 import type { AcquisitionAgentResult } from "./agent-loop.js";
 import type { AgentToolEvent } from "./activity.js";
 import { CandidateRegistry } from "./candidate-registry.js";
 import type { DeadLinkStore } from "./dead-links.js";
 import { linkHistoryByKey } from "./link-history.js";
 import { resourceLinkKey } from "./resource-link.js";
-import { resourceFingerprintMatches, type LinkHistoryRow } from "../user-requests.js";
+import { isExactRejectedLink, type LinkHistoryRow } from "../user-requests.js";
 import type { UserRequestPromptInput } from "./user-request-block.js";
 import { RealResourceProviderV2 } from "./real-provider-adapter.js";
 import type { StorageV2 } from "./storage-115-simulator.js";
@@ -35,7 +36,12 @@ import {
 import { budgetSoftThreshold } from "./agent-loop-guards.js";
 import { TaskSandbox } from "./sandbox.js";
 import { JANITOR_LIST_DEPTH } from "../staging-depth.js";
-import { AssrtSubtitleProvider, type AssrtProviderPort } from "../subtitle-provider.js";
+import type { AssrtProviderPort } from "../subtitle-provider.js";
+import {
+  createSubtitleProviderFromConfig,
+  hasAnySubtitleSource,
+  type SubtitleProviderConfig,
+} from "../multi-subtitle-provider.js";
 import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
 import { JevPrefilterProvider } from "../jev-prefilter-provider.js";
 import type { JevJudge, JevJudgeTarget } from "../jev-judge.js";
@@ -68,6 +74,9 @@ export interface RunAcquisitionV2Request {
   model: LanguageModel;
   workflowRunId: string;
   target: AcquisitionV2Target;
+  mediaContext?: VerifiedMediaContext;
+  mediaType?: VerifiedMediaContext["mediaType"];
+  metadataProvider?: MetadataProvider;
   /** The scoped staging dir (under the show dir / storage parent — NEVER inside the Season dir). */
   stagingDirectoryId: string;
   /** TV: season number -> scoped Season directory. A multi-season pack's files are
@@ -83,7 +92,7 @@ export interface RunAcquisitionV2Request {
   /** TMDB origin_country of the title — when it includes CN the movie prompt skips
    *  the 中文 subtitle floor (国产片 natively Chinese-spoken). */
   originCountries?: string[];
-  /** This title's per-media-type PanSou keyword recipe, injected into the prompt. */
+  /** This title's per-media-type search keyword recipe, injected into the prompt. */
   searchHints?: string;
   /** Rendered quality-preference guidance (召回后选片优先级), injected into the prompt. */
   qualityGuidance?: string;
@@ -97,14 +106,17 @@ export interface RunAcquisitionV2Request {
   /** Filters known-dead candidates from search results before the agent sees them,
    *  and records newly-proven-dead links from failed transfers (#15). */
   deadLinkStore?: DeadLinkStore;
+  repairBlocked?: ReadonlySet<string>;
   /** assrt token (Settings → 字幕来源). When set AND origin is non-CN AND a
    *  localSubtitlePort is configured, the orchestrator pre-warms a subtitle
    *  snapshot and the agent gets viewSubtitleSnapshot/transferSubtitle tools
    *  across ALL 6 drives (zero cloud drive API calls). Undefined/empty = no
    *  subtitle flow (the agent never sees those tools). */
   assrtToken?: string;
-  /** Injectable assrt provider (tests pass a spy). When absent, the orchestrator
-   *  builds a real AssrtSubtitleProvider from assrtToken. */
+  /** Multi-source subtitle config (assrt.net + SubDL). */
+  subtitleConfig?: SubtitleProviderConfig;
+  /** Injectable subtitle provider (tests pass a spy). When absent, the orchestrator
+   *  builds a provider from subtitleConfig / assrtToken. */
   assrtProvider?: AssrtProviderPort;
   /** Local persistent-volume subtitle landing port (shared across all 6 drives). */
   localSubtitlePort?: LocalSubtitleLandingPort;
@@ -158,6 +170,8 @@ export interface RunAcquisitionV2Request {
   userRequest?: {
     /** Episodes the user named or that are still pending (movie: ["MOVIE"]). Added to the need. */
     requestedEpisodes: string[];
+    /** Present on an explicit episode job. Other gaps stay with the normal patrol. */
+    episodeFiles?: ReadonlyMap<string, readonly string[]>;
     prompt: UserRequestPromptInput;
     /** Episode → link key of the copy an earlier replace run put in place (the
      *  episode_sources rows). A rejection of that episode carries the link, so the same
@@ -291,10 +305,28 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   const searchProvider = request.jevJudge
     ? new JevPrefilterProvider({ inner: request.provider, target: jevTargetOf(request.target), judge: request.jevJudge })
     : request.provider;
+  const target = request.target;
+  const season = target.kind === "tv" && target.seasons.length === 1 ? target.seasons[0] : undefined;
+  const single = target.kind === "tv" && season !== undefined && target.missingEpisodes.length === 1
+    ? episodePartsFromCode(target.missingEpisodes[0]!) : undefined;
+  const supplied = request.mediaContext;
+  const mediaType = target.kind === "movie" ? "movie" : request.mediaType === "anime" ? "anime" : "tv";
+  const matchingContext = supplied?.tmdbId === (target.tmdbId ?? supplied?.tmdbId) && supplied?.mediaType === mediaType ? supplied : undefined;
+  const year = target.year || matchingContext?.year;
+  const parsedContext = VerifiedMediaContextSchema.safeParse({
+    tmdbId: target.tmdbId ?? matchingContext?.tmdbId,
+    mediaType,
+    ...(year !== undefined ? { year } : {}),
+    ...(matchingContext?.imdbId ? { imdbId: matchingContext.imdbId } : {}),
+    ...(season !== undefined ? { season } : {}),
+  });
   const provider = new RealResourceProviderV2({
     provider: searchProvider,
     registry,
     workflowRunId: request.workflowRunId,
+    ...(parsedContext.success ? { mediaContext: parsedContext.data } : {}),
+    ...(single && single.seasonNumber === season && single.episodeNumber > 0 ? { episode: single.episodeNumber } : {}),
+    ...(request.metadataProvider ? { metadataProvider: request.metadataProvider } : {}),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
     // Re-read on every search (closure over the collectors declared below; first
     // called only once the agent searches).
@@ -317,8 +349,8 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
       );
     }
   }
-  const need = request.target.kind === "tv" ? needForTvTarget(request.target) : needForMovie();
   const userRequest = request.userRequest;
+  const need = userRequest?.episodeFiles ? [] : request.target.kind === "tv" ? needForTvTarget(request.target) : needForMovie();
   const protectExisting =
     request.protectExisting && (request.protectExisting.episodes === "unknown" || request.protectExisting.episodes.length > 0)
       ? request.protectExisting
@@ -386,7 +418,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   const sandbox = new TaskSandbox({
     provider,
     storage,
-    // The agent names aliases, never urls. Two PanSou titles of one share only
+    // The agent names aliases, never urls. Two titles of one share only
     // meet here, via the registry the provider recorded them under.
     linkOf: (id) => resourceLinkKey(String(registry.get(id)?.providerPayload?.["url"] ?? "")),
     // Movie-only 中文字幕软兜底: 8+2 budget + last-resort raw landing (the prompt's
@@ -411,6 +443,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(request.localSubtitlePort ? { localSubtitlePort: request.localSubtitlePort } : {}),
     ...(memoryBinding ? { memory: memoryBinding } : {}),
     ...(protectExisting ? { protectExistingFiles: true } : {}),
+    ...(request.repairBlocked && { repairBlocked: request.repairBlocked }),
     ...(request.stagingRecovery ? { stagingListDepth: JANITOR_LIST_DEPTH } : {}),
     ...(rejectedSource
       ? {
@@ -420,9 +453,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
             try {
               const rows = await listRejected();
               const key = resourceLinkKey(String(registry.get(candidate.id)?.providerPayload?.["url"] ?? ""));
-              return rows.some(
-                (r) => (key !== null && r.linkKey === key) || resourceFingerprintMatches(candidate.title, r),
-              );
+              return isExactRejectedLink(key, rows);
             } catch (error) {
               // Replace run: fail closed — refuse the transfer (the agent sees why and can
               // retry) rather than risk landing the very source the user rejected.
@@ -441,6 +472,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
       ? {
           replace: {
             requestedEpisodes: userRequest.requestedEpisodes,
+            ...(userRequest.episodeFiles ? { episodeFiles: userRequest.episodeFiles } : {}),
             // A message is words to read episodes from (an untagged TV message requests
             // none up front); a pending-only re-check has only its 待换 episodes.
             hasMessages: userRequest.prompt.messages.length > 0,
@@ -617,30 +649,46 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     }
   }
 
-  // Pre-warm the assrt subtitle snapshot when all three gates pass: token
+  // Pre-warm the subtitle snapshot when all three gates pass: source
   // configured, KNOWN non-CN origin, and a localSubtitlePort is wired.
   // Works identically across ALL 6 drives (115 / 夸克 / UC / 光鸭 / 123 / 天翼)
   // because subtitles download straight into the server's local persistent volume
   // with zero cloud drive API calls or offline quota consumption.
   const origins = request.originCountries ?? [];
+  const effectiveSubtitleConfig: SubtitleProviderConfig = {
+    ...(request.subtitleConfig ?? {}),
+    deriveConnectorMediaContext: false,
+    ...(single && single.seasonNumber === season && single.episodeNumber > 0 ? { episodeNumber: single.episodeNumber } : {}),
+    ...(request.assrtToken?.trim() ? { assrtToken: request.assrtToken.trim() } : {}),
+    ...(request.target.tmdbId ? { tmdbId: request.target.tmdbId } : {}),
+    ...(request.target.kind === "tv" && request.target.seasons.length === 1 && request.target.seasons[0]
+      ? { seasonNumber: request.target.seasons[0] }
+      : {}),
+    mediaType,
+  };
   const subtitleActive =
     !request.stagingRecovery &&
-    request.assrtToken !== undefined &&
-    request.assrtToken.trim() !== "" &&
+    hasAnySubtitleSource(effectiveSubtitleConfig) &&
     origins.length > 0 &&
     origins.every((c) => c !== "CN") &&
     Boolean(request.localSubtitlePort);
-  let subtitleCandidateCount: number | undefined;
+  let subtitleCandidateCount = 0;
   if (subtitleActive) {
-    const subtitleProvider: AssrtProviderPort =
-      request.assrtProvider ?? new AssrtSubtitleProvider({ token: request.assrtToken! });
     try {
-      await sandbox.primeSubtitleSnapshot(request.target.title, subtitleProvider);
-      // Feed the prompt pointer line (the 活期文档 twin of prefetchedCandidateCount).
-      subtitleCandidateCount = sandbox.viewSubtitleSnapshot().candidateCount;
+      if (effectiveSubtitleConfig.connectors?.length) {
+        const verifiedMediaContext = await provider.getMediaContext();
+        effectiveSubtitleConfig.connectors = effectiveSubtitleConfig.connectors.map(({ mediaContext: _staleContext, ...connector }) => ({
+          ...connector,
+          ...(verifiedMediaContext ? { mediaContext: verifiedMediaContext } : {}),
+        }));
+      }
+      const subtitleProvider = request.assrtProvider ?? createSubtitleProviderFromConfig(effectiveSubtitleConfig);
+      if (subtitleProvider) {
+        await sandbox.primeSubtitleSnapshot(request.target.title, subtitleProvider, request.preferredLanguage);
+        subtitleCandidateCount = sandbox.viewSubtitleSnapshot().candidateCount;
+      }
     } catch {
-      // assrt unavailable → empty snapshot; the subtitle tools still register
-      // (viewSubtitleSnapshot will show "no snapshot"), agent decides from there.
+      // Subtitle source setup is optional. Never abort the video task.
     }
   }
 
@@ -659,7 +707,9 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(request.maxSteps === undefined ? {} : { maxSteps: request.maxSteps }),
     ...(request.preferredLanguage === undefined ? {} : { preferredLanguage: request.preferredLanguage }),
     ...(request.originCountries === undefined ? {} : { originCountries: request.originCountries }),
-    ...(request.searchHints === undefined ? {} : { searchHints: request.searchHints }),
+    ...(request.repairBlocked ? { searchHints: (request.searchHints ?? "") +
+      "\n本轮补齐盘内失效文件。必须重新搜索、转存，按缺失季集核实新视频，使用 markObtained 的 episodes 和 videoFileIds 绑定。既有文件、单报集号均不算入库。找不到新版本请如实报告。" }
+      : request.searchHints === undefined ? {} : { searchHints: request.searchHints }),
     // A user-authored preference supersedes the built-in quality guidance: sending both
     // would give the model two competing ranking rules. Enforced HERE (the single choke
     // point) so no caller can reintroduce the conflict. Staging recovery reads/sorts only.
@@ -672,8 +722,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(request.storageProvider === undefined ? {} : { storageProvider: request.storageProvider }),
     ...(request.drives && request.drives.length > 0 ? { drives: request.drives } : {}),
     ...(request.memory?.drive ? { primaryStorageId: request.memory.drive } : {}),
-    ...(subtitleActive ? { subtitle: true } : {}),
-    ...(subtitleCandidateCount ? { subtitleCandidateCount } : {}),
+    ...(subtitleCandidateCount ? { subtitle: true, subtitleCandidateCount } : {}),
     ...(request.onProgress ? { onProgress: request.onProgress } : {}),
     // Real 115 exposes its cumulative call count → drives the budget soft-warning
     // in the agent loop; fakes/sim omit apiCallCount → no nudge.
@@ -707,7 +756,10 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   try {
     result =
       request.target.kind === "tv"
-        ? await runTvAnimeTaskAgent({ ...common, target: stripKind(request.target) })
+        ? await runTvAnimeTaskAgent({ ...common, target: {
+            ...stripKind(request.target),
+            ...(userRequest?.episodeFiles ? { missingEpisodes: [] } : {}),
+          } })
         : await runMovieTaskAgent({ ...common, target: stripKind(request.target) });
   } catch (error) {
     didThrow = true;

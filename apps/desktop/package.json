@@ -1,18 +1,15 @@
 {
   "name": "@media-track/desktop",
   "private": true,
-  "version": "1.4.1",
-  "type": "commonjs",
+  "version": "2026.1228.0",
   "main": "dist/main.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node scripts/verify-cinema.cjs && tsc -p tsconfig.json",
     "start": "electron .",
-    "dist": "electron-builder --config electron-builder.yml"
-  },
-  "dependencies": {
-    "better-sqlite3": "^12.11.1"
+    "dist": "node scripts/verify-cinema.cjs && node scripts/prepare-mpv.cjs && electron-builder --config electron-builder.yml"
   },
   "devDependencies": {
+    "better-sqlite3": "^12.11.1",
     "electron": "^33.0.0",
     "electron-builder": "^25.0.0",
     "@electron/rebuild": "^3.6.0",

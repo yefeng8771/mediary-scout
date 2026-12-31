@@ -1,56 +1,27 @@
 import { NextResponse, type NextRequest } from "next/server";
-import type { LocalSubtitle, MediaType } from "@media-track/workflow";
+import { DEFAULT_ACCOUNT_ID, type LocalSubtitle, type MediaType, type WorkflowRepository } from "@media-track/workflow";
+import { verifyAgentApiToken } from "./agent-api/auth";
+import { SyncHttpError } from "@media-track/workflow/sync";
+import { subtitleCapabilities, subtitleError, subtitleMessages, subtitleTracks, type SubtitleAvailability, type SubtitleOrigin } from "./subtitle-service";
+import type { SubtitleCommand } from "./sync/subtitle-delegation";
+import { CinemaError, managedFor, mediaDenial } from "./sync/v2-access";
 import { isDemoMode } from "./demo-mode";
-import { resolveRequestOriginOrNull } from "./request-origin";
+import { isSameOriginMutation } from "./request-origin";
+export { isSameOriginMutation };
 import { getCurrentAccountId } from "./workflow-runtime";
 
 export const SUBTITLE_NO_STORE = { "Cache-Control": "no-store" } as const;
 
-export class BodyTooLargeError extends Error {
-  constructor(maxBytes: number) {
-    super(`Request body exceeded ${maxBytes} bytes limit`);
-    this.name = "BodyTooLargeError";
-  }
-}
-
-export async function readBoundedBodyBytes(
-  request: NextRequest,
-  maxBytes: number,
-): Promise<Uint8Array> {
-  const declaredLen = Number(request.headers.get("content-length") ?? "");
-  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-    throw new BodyTooLargeError(maxBytes);
-  }
-  if (!request.body) return new Uint8Array(0);
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new BodyTooLargeError(maxBytes);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged;
-}
+export { BodyTooLargeError, readBoundedBodyBytes } from "./bounded-body";
 
 export interface LocalSubtitleClientItem {
   id: string;
+  cinemaPreferred?: true;
+  versionLabel?: string;
+  origin?: SubtitleOrigin;
+  syncPending?: boolean;
+  availability?: SubtitleAvailability;
+  deletable?: boolean;
   tmdbId: number;
   mediaType: MediaType;
   seasonNumber: number;
@@ -66,9 +37,15 @@ export interface LocalSubtitleClientItem {
   createdAt: string;
 }
 
-export function serializeLocalSubtitle(sub: LocalSubtitle): LocalSubtitleClientItem {
+export function serializeLocalSubtitle(sub: LocalSubtitle & Pick<LocalSubtitleClientItem, "origin" | "syncPending" | "availability" | "deletable" | "cinemaPreferred" | "versionLabel">): LocalSubtitleClientItem {
   return {
     id: sub.id,
+    ...(sub.cinemaPreferred ? { cinemaPreferred: true } : {}),
+    ...(sub.versionLabel ? { versionLabel: sub.versionLabel } : {}),
+    ...(sub.origin ? { origin: sub.origin } : {}),
+    ...(sub.syncPending ? { syncPending: true } : {}),
+    ...(sub.availability ? { availability: sub.availability } : {}),
+    ...(sub.deletable !== undefined ? { deletable: sub.deletable } : {}),
     tmdbId: sub.tmdbId,
     mediaType: sub.mediaType,
     seasonNumber: sub.seasonNumber,
@@ -127,32 +104,9 @@ export function parseAllowedSeasons(
   return { ok: false };
 }
 
-function isSameOriginMutation(request: NextRequest): boolean {
-  const fetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
-  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
-    return false;
-  }
-  const expected = resolveRequestOriginOrNull(request.headers)?.replace(/\/+$/, "").toLowerCase();
-  const reqOrigin = request.headers.get("origin")?.trim();
-  if (reqOrigin) {
-    if (!expected) return false;
-    return reqOrigin.replace(/\/+$/, "").toLowerCase() === expected;
-  }
-  const referer = request.headers.get("referer")?.trim();
-  if (referer && expected) {
-    try {
-      return new URL(referer).origin.toLowerCase() === expected;
-    } catch {
-      return false;
-    }
-  }
-  // Fail closed when neither Origin nor Referer proves same-origin (require explicit same-origin Fetch Metadata).
-  return fetchSite === "same-origin";
-}
-
 export async function requireSubtitleApiAuth(
   request: NextRequest,
-  options?: { mutating?: boolean },
+  options?: { mutating?: boolean; allowBearerRead?: boolean },
 ): Promise<{ ok: true; accountId: string } | { ok: false; response: NextResponse }> {
   if (isDemoMode()) {
     return {
@@ -173,14 +127,114 @@ export async function requireSubtitleApiAuth(
     };
   }
   const accountId = await getCurrentAccountId();
-  if (!accountId || accountId === "acct_unauthenticated") {
-    return {
-      ok: false,
-      response: NextResponse.json(
-        { error: "未登录" },
-        { status: 401, headers: SUBTITLE_NO_STORE },
-      ),
-    };
+  if (accountId && accountId !== "acct_unauthenticated") {
+    return { ok: true, accountId };
   }
-  return { ok: true, accountId };
+  if (options?.allowBearerRead && !options.mutating) {
+    const agentOk = await verifyAgentApiToken(request.headers.get("authorization"));
+    if (agentOk) {
+      return { ok: true, accountId: DEFAULT_ACCOUNT_ID };
+    }
+  }
+  return {
+    ok: false,
+    response: NextResponse.json(
+      { error: "未登录" },
+      { status: 401, headers: SUBTITLE_NO_STORE },
+    ),
+  };
+}
+
+export async function subtitleDenial(repo: WorkflowRepository, request: Request) {
+  const denial = await mediaDenial(repo);
+  if (denial) return denial;
+  const expected = request.headers.get("X-Mediary-View");
+  if (expected && expected !== managedFor(repo)?.mediaScope) return subtitleError("partition_changed");
+  return null;
+}
+
+export function subtitleRequestFailure(error: unknown): keyof typeof subtitleMessages {
+  // Next instrumentation owns the shared ManagedCinema. Route handlers can
+  // have a different copy of the same error constructor.
+  if (!(error instanceof Error)) return "unavailable";
+  if ((error instanceof CinemaError || error.name === "CinemaError") && "code" in error &&
+      typeof error.code === "string" && Object.hasOwn(subtitleMessages, error.code)) {
+    return error.code as keyof typeof subtitleMessages;
+  }
+  if ((error instanceof SyncHttpError || error.name === "SyncHttpError") &&
+      "status" in error && typeof error.status === "number") {
+    if (error.status === 429) return "rate_limited";
+    if (error.status === 507) return "quota";
+    if (error.status === 404) return "unsupported";
+    if (error.status >= 500 || error.status === 408) return "offline";
+    return "restricted";
+  }
+  return error.name === "TimeoutError" ? "timeout" : "unavailable";
+}
+
+export async function delegatedSubtitleResponse(repo: WorkflowRepository, accountId: string, command: SubtitleCommand,
+  signal: AbortSignal) {
+  const service = managedFor(repo);
+  if (!service?.attached || signal.aborted) return subtitleError("partition_changed");
+  const result = await service.requestSubtitle(accountId, command, signal);
+  if (signal.aborted || await mediaDenial(repo)) return subtitleError("partition_changed");
+  if (result.status === "error") return subtitleError(result.code);
+  const capabilities = await subtitleCapabilities(repo, accountId, command.mediaType);
+  if (signal.aborted) return subtitleError("partition_changed");
+  if (result.status === "candidates") {
+    return Response.json({ capabilities, candidates: result.candidates, expiresAt: result.expiresAt,
+      ...(result.partial ? { warning: "部分字幕来源未能完成查询。" } : {}) }, { headers: { "Cache-Control": "no-store" } });
+  }
+  const { tmdbId, mediaType, episodeCode, seasonNumber } = command;
+  const title = { accountId, tmdbId, mediaType };
+  const rows = await subtitleTracks(repo, title, capabilities);
+  const selected = rows.find(s => s.origin === "cinema" && s.episodeCode === episodeCode && s.seasonNumber === seasonNumber &&
+    s.sha256 === result.hashes[0]);
+  if (signal.aborted || !selected) return subtitleError("partition_changed");
+  // Hydrate only the explicitly chosen track. Other devices retain the lazy
+  // index and download it on first play, as before.
+  let ready = selected.availability === "available";
+  if (selected.availability === "needs_network") {
+    const bytes = await service.ensureLocalSubtitleFile(selected).catch(() => null);
+    if (signal.aborted || await mediaDenial(repo)) return subtitleError("partition_changed");
+    if (bytes) {
+      selected.availability = "available";
+      ready = true;
+    }
+  }
+  if (!ready) {
+    if (command.op === "upload") {
+      try {
+        const saved = await service.subtitleSession.attach(
+          repo, accountId, command, command.fileName, Buffer.from(command.data), signal,
+        );
+        if (signal.aborted || await mediaDenial(repo)) return subtitleError("partition_changed");
+        const sessionTrack = saved.savedSubtitles[0];
+        if (saved.status === "succeeded" && sessionTrack) {
+          const refreshed = await subtitleTracks(repo, title, capabilities).catch(() => rows);
+          if (signal.aborted || await mediaDenial(repo)) return subtitleError("partition_changed");
+          return Response.json({
+            ok: true, scope: "cinema", hydrationPending: true,
+            notice: "已加入影院，本机暂时无法下载，已先挂载临时副本播放。",
+            landedCount: result.hashes.length, skippedCount: result.skippedCount,
+            deduplicatedCount: result.deduplicatedCount, episodes: [episodeCode],
+            selectedId: sessionTrack.id,
+            subtitles: refreshed.map(serializeLocalSubtitle), capabilities,
+          }, { headers: { "Cache-Control": "no-store" } });
+        }
+      } catch {
+        if (signal.aborted || await mediaDenial(repo)) return subtitleError("partition_changed");
+      }
+    }
+    return Response.json({
+      ok: true, scope: "cinema", hydrationPending: true,
+      notice: "已加入影院，本机暂未下载完成，联网后即可使用。",
+      landedCount: result.hashes.length, skippedCount: result.skippedCount,
+      deduplicatedCount: result.deduplicatedCount, episodes: [episodeCode],
+      subtitles: rows.map(serializeLocalSubtitle), capabilities,
+    }, { headers: { "Cache-Control": "no-store" } });
+  }
+  return Response.json({ ok: true, scope: "cinema", landedCount: result.hashes.length, skippedCount: result.skippedCount,
+    deduplicatedCount: result.deduplicatedCount, episodes: [episodeCode], selectedId: selected.id,
+    subtitles: rows.map(serializeLocalSubtitle), capabilities }, { headers: { "Cache-Control": "no-store" } });
 }

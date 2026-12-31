@@ -1,5 +1,6 @@
 import { createTmdbSearchProvider, type MediaSearchProvider } from "@media-track/workflow";
-import { getTmdbAccesses, getAccountScopedSettings, queueCandidateTracking } from "../workflow-runtime";
+import { getTmdbAccesses, getAccountScopedSettings, queueCandidateTracking, type DiscoveryEligibilityFailureCode } from "../workflow-runtime";
+import { describeAcquisitionReceipt, isRemoteAcquisitionReceipt, type AcquisitionUnavailableCode, type RemoteAcquisitionReceipt } from "../sync/acquisition-router";
 
 export interface AcquireInput {
   query: string;
@@ -10,21 +11,29 @@ export interface AcquireInput {
 }
 
 export interface AcquireResult {
-  status: "requested" | "already_tracked" | "reserved" | "ambiguous" | "not_found" | "unsupported";
+  status: "requested" | "already_tracked" | "reserved" | "ambiguous" | "not_found" | "unsupported" | RemoteAcquisitionReceipt["status"];
+  executor?: { deviceId: string; label: string };
   matched?: { tmdbId: number; title: string; year: number | null; type: "tv" | "movie" };
-  candidates?: Array<{ tmdbId: number; title: string; year: number | null; type: "tv" | "movie"; score: number }>;
+  candidates?: Array<{ tmdbId: number; title: string; year: number | null; type: "tv" | "movie"; score?: number }>;
   message: string;
   workflowRunId?: string | null;
   trackedSeasonId?: string;
+  code?: DiscoveryEligibilityFailureCode | AcquisitionUnavailableCode | "llm_not_configured";
+}
+
+function normalizeExactTitle(value: string | null | undefined): string {
+  if (!value) return "";
+  return value.replace(/[\s\u3000]+/g, " ").trim().toLowerCase();
 }
 
 /**
- * Agent "帮我找 XX" entrypoint: query → TMDB search → score candidates →
- * single best match → queue, or multiple high scores → 409 candidates.
+ * Agent "帮我找 XX" entrypoint: query → TMDB search → unique exact title/originalTitle
+ * match → queue, otherwise return top 5 TMDB candidates as `ambiguous` so the calling
+ * agent chooses explicitly by `tmdbId`.
  */
 export async function acquireMedia(input: AcquireInput, accountId: string): Promise<AcquireResult> {
   if (input.tmdbId) {
-    return queueByTmdbId(input.tmdbId, input.type ?? "tv", input.season, input.storageId);
+    return queueByTmdbId(accountId, input.tmdbId, input.type ?? "tv", input.season, input.storageId);
   }
 
   const provider = await getTmdbSearchProvider(accountId);
@@ -42,51 +51,37 @@ export async function acquireMedia(input: AcquireInput, accountId: string): Prom
     };
   }
 
-  const queryNorm = input.query.trim().toLowerCase();
-  const currentYear = new Date().getFullYear();
-  const scored = filtered.map((result, index) => {
-    // TMDB returns popularity-ordered results; earlier rank = higher base score.
-    let score = Math.max(0, 50 - index * 10);
-    const titleNorm = result.title.toLowerCase();
-    const originalNorm = result.originalTitle?.toLowerCase() ?? "";
-    if (titleNorm === queryNorm || originalNorm === queryNorm) {
-      score += 100;
-    } else if (titleNorm.includes(queryNorm) || queryNorm.includes(titleNorm)) {
-      score += 50;
-    }
-    if (result.year && result.year >= currentYear - 2) {
-      score += 10;
-    }
-    return { candidate: result, score };
-  });
+  const queryNorm = normalizeExactTitle(input.query);
+  const exactMatches = queryNorm
+    ? filtered.filter(
+        (result) =>
+          normalizeExactTitle(result.title) === queryNorm ||
+          normalizeExactTitle(result.originalTitle) === queryNorm,
+      )
+    : [];
 
-  scored.sort((a, b) => b.score - a.score);
-  const top = scored[0]!;
-  const second = scored[1];
-
-  const isAmbiguous = second !== undefined && top.score > 0 && second.score / top.score > 0.7;
-
-  if (isAmbiguous) {
-    return {
-      status: "ambiguous",
-      message: `「${input.query}」有多个高分匹配，请让用户选择后带 tmdbId 重发请求。`,
-      candidates: scored.slice(0, 5).map(({ candidate, score }) => ({
-        tmdbId: candidate.tmdbId,
-        title: candidate.title,
-        year: candidate.year,
-        type: candidate.mediaType,
-        score: Math.round(score),
-      })),
-    };
+  if (exactMatches.length === 1) {
+    const exact = exactMatches[0]!;
+    return queueByTmdbId(accountId, exact.tmdbId, exact.mediaType, input.season, input.storageId, {
+      title: exact.title,
+      year: exact.year,
+    });
   }
 
-  return queueByTmdbId(top.candidate.tmdbId, top.candidate.mediaType, input.season, input.storageId, {
-    title: top.candidate.title,
-    year: top.candidate.year,
-  });
+  return {
+    status: "ambiguous",
+    message: `「${input.query}」存在多个候选或无唯一精确同名匹配，请确认目标后带 tmdbId 重发请求。`,
+    candidates: filtered.slice(0, 5).map((candidate) => ({
+      tmdbId: candidate.tmdbId,
+      title: candidate.title,
+      year: candidate.year,
+      type: candidate.mediaType,
+    })),
+  };
 }
 
 async function queueByTmdbId(
+  accountId: string,
   tmdbId: number,
   type: "tv" | "movie",
   season: number | null | undefined,
@@ -99,7 +94,8 @@ async function queueByTmdbId(
   const candidateId =
     type === "movie" ? `tmdb_movie_${tmdbId}` : `tmdb_tv_${tmdbId}_s${season ?? 1}`;
 
-  const result = await queueCandidateTracking(candidateId, storageId ?? undefined);
+  const result = matchedTitle ? await queueCandidateTracking(candidateId, storageId ?? undefined, accountId, { title: matchedTitle.title })
+    : await queueCandidateTracking(candidateId, storageId ?? undefined, accountId);
 
   const matched = {
     tmdbId,
@@ -108,8 +104,13 @@ async function queueByTmdbId(
     type,
   };
 
+  if (isRemoteAcquisitionReceipt(result)) return { status: result.status, message: describeAcquisitionReceipt(result),
+    ...("peer" in result ? { executor: result.peer } : {}) };
   if (result.status === "unsupported") {
-    return { status: "unsupported", message: result.message ?? "不支持的获取目标。", matched };
+    return {
+      status: "unsupported", message: result.message, matched,
+      ...(result.code ? { code: result.code } : {}),
+    };
   }
   if (result.status === "already_tracked") {
     return { status: "already_tracked", message: "已在追踪，后台会继续按缺集状态检查。", matched };

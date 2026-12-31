@@ -42,7 +42,7 @@ describe("buildSettingsAttentionItems", () => {
         severity: "blocker",
         title: "夸克网盘 已失效",
         actionLabel: "去处理",
-        href: "/settings",
+        href: "/settings#drive-cs_q",
       }),
     ]);
   });
@@ -58,12 +58,10 @@ describe("buildSettingsAttentionItems", () => {
     });
     expect(items.map((i) => i.kind)).toEqual(["missing_llm"]);
     expect(items[0]?.severity).toBe("warning");
-    expect(items[0]?.href).toBe("/settings?tab=services");
+    expect(items[0]?.href).toBe("/settings?tab=cue#llm");
   });
 
-  /** 事故复盘:自建源挂了 6 天,产品从头到尾只说「暂未找到可用资源」。
-   *  Task 5 让检索退到官方源续命,但那恰恰让故障更隐蔽 —— 必须在设置页说出来。 */
-  it("warns when the custom search source is unreachable", () => {
+  it("warns when an enabled connector reported a fault", () => {
     const items = buildSettingsAttentionItems({
       demo: false,
       isOwner: true,
@@ -71,16 +69,16 @@ describe("buildSettingsAttentionItems", () => {
       brandLabel,
       llmConfigured: true,
       availableUpdate: null,
-      searchSource: { custom: true, reachable: false },
+      faultedConnectors: [{ id: "connector-a", name: "家庭索引" }],
     });
     expect(items.map((i) => i.kind)).toEqual(["search_source_unreachable"]);
     expect(items[0]?.severity).toBe("warning");
-    expect(items[0]?.href).toBe("/settings?tab=services");
-    // 正文必须交代「还在靠官方源撑着」,否则用户无从判断这条有多急。
-    expect(items[0]?.body).toContain("官方");
+    expect(items[0]?.href).toBe("/settings#sources");
+    expect(items[0]?.title).toBe("家庭索引 连接异常");
+    expect(items[0]?.body).toBe("最近一次请求失败，请检查连接器服务状态、地址或访问密钥。");
   });
 
-  it("stays quiet when the custom search source is reachable", () => {
+  it("stays quiet when no enabled connector reported a fault", () => {
     const items = buildSettingsAttentionItems({
       demo: false,
       isOwner: true,
@@ -88,27 +86,24 @@ describe("buildSettingsAttentionItems", () => {
       brandLabel,
       llmConfigured: true,
       availableUpdate: null,
-      searchSource: { custom: true, reachable: true },
+      faultedConnectors: [],
     });
     expect(items).toEqual([]);
   });
 
-  it("stays quiet when there is no custom search source (nothing for the user to fix)", () => {
+  it("dismisses a fault only for its own connector", () => {
+    const idA = "connector_fault:connector-a";
+    const idB = "connector_fault:connector-b";
+    expect(isAttentionItemId(idA)).toBe(true);
     const items = buildSettingsAttentionItems({
-      demo: false,
-      isOwner: true,
-      drives: [],
-      brandLabel,
-      llmConfigured: true,
-      availableUpdate: null,
-      searchSource: { custom: false, reachable: false },
+      demo: false, isOwner: true, drives: [], brandLabel, llmConfigured: true, availableUpdate: null,
+      faultedConnectors: [{ id: "connector-a", name: "索引 A" }, { id: "connector-b", name: "索引 B" }],
     });
-    expect(items).toEqual([]);
-  });
-
-  it("accepts search_source_unreachable as a dismissible id", () => {
-    // 不加进白名单的话,用户点「不再提示」会被存储层静默丢弃。
-    expect(isAttentionItemId("search_source_unreachable")).toBe(true);
+    const result = applySettingsAttentionState({
+      items, seenAt: null, dismissed: { [idA]: "2026-06-03T00:00:00Z" },
+      stateSince: { [idA]: "2026-06-02T00:00:00Z" }, now: "2026-06-04T00:00:00Z",
+    });
+    expect(result.items.map((item) => item.id)).toEqual([idB]);
   });
 
   it("offers the newer release and links to the update tab (owner only), release-scoped id", () => {
@@ -123,11 +118,11 @@ describe("buildSettingsAttentionItems", () => {
     const item = items.find((entry) => entry.kind === "update_available");
     // Release-scoped id (7 hex of the commit): a newer release gets a new id → reappears after dismiss.
     expect(item).toMatchObject({ id: "update:ccccccc", severity: "info", title: "有新版本可用", actionLabel: "去更新" });
-    expect(item?.href).toContain("tab=update");
+    expect(item?.href).toBe("/settings?tab=update#system-update");
     expect(item).not.toHaveProperty("prompt");
     // Desktop downloads an installer and an old compose file has no updater yet: the text
     // must not promise a one-click update the tab may not offer.
-    expect(item?.body).toBe("当前 v2026.09.28 · 新版本 v2026.10.02。去「更新」看看改了什么。");
+    expect(item?.body).toBe("当前 v2026.09.28 · 新版本 v2026.10.02。去「系统与更新」看看改了什么。");
   });
 
   it("shows no update item to a non-owner or when nothing newer exists", () => {
@@ -197,8 +192,8 @@ describe("buildSettingsAttentionItems", () => {
       activeStorageId: "cs_other",
     });
     expect(items.map((i) => i.href)).toEqual([
-      "/settings?w=cs_other",
-      "/settings?tab=services&w=cs_other",
+      "/settings?w=cs_other#drive-cs_q",
+      "/settings?tab=cue&w=cs_other#llm",
     ]);
   });
 });

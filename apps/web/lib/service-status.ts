@@ -1,8 +1,8 @@
 // apps/web/lib/service-status.ts
-import { DEFAULT_PANSOU_BASE_URL, normalizePanSouBaseUrl } from "./pansou-chain";
+import type { StoredConnectorItem } from "./connector-registry";
 
 /**
- * 设置 → 资源与服务 每个「服务块」头部的状态胶囊。输入是各服务的**生效配置**：
+ * 设置 → 网盘与片源 每个「服务块」头部的状态胶囊。输入是各服务的**生效配置**：
  * 调用方用 runtime 同一套解析器读（DB 优先、再 env），所以胶囊说的就是真正在跑的
  * 那一份 —— 仍然不探活、不轮询、不编造。纯函数，node 环境可测。
  *
@@ -79,43 +79,38 @@ export function tmdbPills(input: { userKeySet: boolean; envKeySet: boolean }): S
   return [{ label: "代理兜底", tone: "neutral" }];
 }
 
-/** compose 自带的 PanSou 服务名：docker-compose.yml 注入 `PANSOU_BASE_URL: http://pansou`。 */
-const BUNDLED_PANSOU_HOSTNAME = "pansou";
-
-function isBundledPanSou(baseURL: string): boolean {
-  try {
-    return new URL(baseURL).hostname === BUNDLED_PANSOU_HOSTNAME;
-  } catch {
-    return false; // 解析不了的地址不可能是自带容器
+export function connectorLabel(item: StoredConnectorItem) {
+  if (!item.enabled) return { label: "已停用", className: "" };
+  const media = item.lastHealth;
+  const sub = item.lastSubtitleSearch;
+  const file = item.lastSubtitleFetch;
+  const bad = [
+    [item.lastProbe, "服务声明"], [media, "片源搜索"], [sub, "字幕搜索"], [file, "字幕正文"],
+  ] as const;
+  for (const [check, name] of bad) {
+    if (check?.status === "fault") return { label: name + "异常", className: "m2-badge-danger" };
   }
+  if (item.lastProbe?.status === "degraded") return { label: "声明有更新", className: "m2-badge-warn" };
+  if (media?.status === "degraded" || sub?.status === "degraded") return { label: "查询不完整", className: "m2-badge-warn" };
+  if (media?.outcome === "found") return { label: "已查到候选", className: "m2-badge-ok" };
+  if (media?.outcome === "empty") return { label: "上次未命中", className: "" };
+  if (file?.outcome === "found") return { label: "已读取字幕", className: "m2-badge-ok" };
+  if (sub?.outcome === "empty") return { label: "字幕未命中", className: "" };
+  return { label: "尚未实测", className: "" };
 }
 
-/** PanSou：dbBaseURL / envBaseURL 是 resolveUserPanSouBaseUrl 的两层生效输入（DB 优先、
- *  再 env PANSOU_BASE_URL；两层都空时 runtime 用作者的公共默认实例）。env 指向 compose
- *  自带的 `pansou` 容器 = 内置实例；指向别处 = 自定义实例 · 来自环境变量。
- *  `health` 是 pansou_last_probe 的原值（"ok" / "unhealthy" / "" / null）。只有
- *  unhealthy 才追加告警 —— 与设置页注意事项 search_source_unreachable 同源。 */
-export function pansouPills(input: {
-  dbBaseURL: string;
-  envBaseURL: string;
-  health: string | null;
-}): ServicePill[] {
-  const pills: ServicePill[] = [];
-  const dbBaseURL = normalizePanSouBaseUrl(input.dbBaseURL);
-  const envBaseURL = normalizePanSouBaseUrl(input.envBaseURL);
-  const dbIsPublic = dbBaseURL === DEFAULT_PANSOU_BASE_URL;
-  const envIsPublic = !dbBaseURL && envBaseURL === DEFAULT_PANSOU_BASE_URL;
-  if (dbIsPublic || envIsPublic || (!dbBaseURL && !envBaseURL)) {
-    pills.push({ label: "公共默认实例", tone: "neutral" });
-    if (envIsPublic) pills.push(ENV_SOURCE_PILL);
-  } else if (dbBaseURL) {
-    pills.push({ label: "自定义实例", tone: "on" });
-  } else if (isBundledPanSou(envBaseURL)) {
-    pills.push({ label: "内置实例", tone: "neutral" });
-  } else {
-    pills.push({ label: "自定义实例", tone: "on" }, ENV_SOURCE_PILL);
+/** Summarize enabled connectors without allowing parked entries to trigger warnings. */
+export function connectorOverviewPills(items: StoredConnectorItem[]): ServicePill[] {
+  if (items.length === 0) return [{ label: "未接入", tone: "off" }];
+  const enabled = items.filter((item) => item.enabled);
+  if (enabled.length === 0) return [{ label: "全部停用", tone: "off" }];
+  const pills: ServicePill[] = [{ label: `${enabled.length} 个已启用`, tone: "on" }];
+  const checks = enabled.flatMap(item => [item.lastHealth, item.lastProbe, item.lastSubtitleSearch, item.lastSubtitleFetch]);
+  if (checks.some(h => h?.status === "fault")) {
+    pills.push({ label: "需要检查", tone: "warn" });
+  } else if (checks.some(h => h?.status === "degraded")) {
+    pills.push({ label: "查询不完整", tone: "warn" });
   }
-  if (input.health === "unhealthy") pills.push({ label: "连不上", tone: "warn" });
   return pills;
 }
 
@@ -126,7 +121,7 @@ export function prowlarrPills(input: { baseURL: string; apiKeySet: boolean; from
   const hasUrl = nonBlank(input.baseURL);
   const first: ServicePill =
     hasUrl && input.apiKeySet
-      ? { label: "已接入", tone: "on" }
+      ? { label: "已配置", tone: "neutral" }
       : hasUrl || input.apiKeySet
         ? { label: "配置不全", tone: "warn" }
         : { label: "未接入", tone: "off" };
@@ -134,18 +129,20 @@ export function prowlarrPills(input: { baseURL: string; apiKeySet: boolean; from
   return [first, ...source, { label: "仅磁力盘", tone: "neutral" }];
 }
 
-/** 海搜：apikeySet 是 getHaisouApiKey 的生效值（DB → env HAISOU_API_KEY），
- *  fromEnv = 空的那项由 env 补上。「每天 100 次免费」写进胶囊，因为它是这个源
- *  最重要的使用约束 —— 额度用完会静默变成「没结果」。 */
-export function haisouPills(input: { apiKeySet: boolean; fromEnv: boolean }): ServicePill[] {
-  const first: ServicePill = input.apiKeySet
-    ? { label: "已接入", tone: "on" }
-    : { label: "未配置", tone: "off" };
-  const source = input.fromEnv && input.apiKeySet ? [ENV_SOURCE_PILL] : [];
-  return [first, ...source, { label: "每日 100 次免费", tone: "neutral" }];
+export function connectorSubtitlePills(subtitleConnectorNames: string[]): ServicePill[] {
+  return subtitleConnectorNames.length
+    ? [{ label: `${subtitleConnectorNames.length} 个连接器`, tone: "on" }]
+    : [{ label: "未接入", tone: "off" }];
 }
 
 /** assrt：只有 DB 一层（getAssrtToken 不读 env），DB 里有没有 token 就是生效值。 */
 export function assrtPills(input: { tokenSet: boolean }): ServicePill[] {
   return input.tokenSet ? [{ label: "已配置", tone: "on" }] : [{ label: "未配置", tone: "off" }];
+}
+
+/** SubDL：官方免费 REST API，支持按 TMDB ID 精准匹配中文字幕。 */
+export function subdlPills(input: { apiKeySet: boolean }): ServicePill[] {
+  return input.apiKeySet
+    ? [{ label: "已配置", tone: "on" }, { label: "TMDB 精准匹配", tone: "neutral" }]
+    : [{ label: "未配置", tone: "off" }];
 }

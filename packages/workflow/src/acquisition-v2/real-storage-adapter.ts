@@ -25,11 +25,12 @@ export interface RealStorageV2Options {
   registry: CandidateRegistry;
   workflowRunId: string;
   /** When set, a transfer PROVEN dead (115 fail-loud / magnet-no-秒传) records the
-   *  link so future PanSou searches filter it out before the agent sees it (#15). */
+   *  link so future searches filter it out before the agent sees it (#15). */
   deadLinkStore?: DeadLinkStore;
 }
 
 export class RealStorageV2 implements StorageV2 {
+  readonly moveResultNeedsReadback = true;
   private readonly executor: StorageExecutor;
   private readonly registry: CandidateRegistry;
   private readonly workflowRunId: string;

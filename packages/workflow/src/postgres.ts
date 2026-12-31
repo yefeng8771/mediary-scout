@@ -1,9 +1,57 @@
 import pg from "pg";
+import { siblingSchedule } from "./season-sync.js";
+import { prepareV1Upgrade } from "./postgres-v1-snapshot.js";
+export { MigrationSnapshotError } from "./postgres-v1-snapshot.js";
+import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
+import { assertPatrolRevisionGuard, CUE_POSTER_PREVIEW_LIMIT, patrolRevisionKey, type SettingRevision } from "./repository.js";
+import {
+  evaluatePlaybackReportDecision,
+  normalizePlaybackWriterKey,
+  playbackReportSessionId,
+  type PlaybackReportResult,
+  type PlaybackReportWriteInput,
+  type PlaybackWriterRecord,
+  type PlaybackWriterSessionRecord,
+} from "./playback-report.js";
+
+function playbackTitleLockKey(accountId: string, mediaNamespace: "movie" | "tv", tmdbId: number): string {
+  return JSON.stringify([accountId, mediaNamespace, Math.trunc(tmdbId)]);
+}
+
+function playbackItemLockKey(
+  accountId: string,
+  mediaNamespace: "movie" | "tv",
+  tmdbId: number,
+  seasonNumber: number,
+  episodeNumber: number,
+): string {
+  return JSON.stringify([accountId, mediaNamespace, Math.trunc(tmdbId), Math.trunc(seasonNumber), Math.trunc(episodeNumber)]);
+}
+
+async function acquirePlaybackLocks(
+  client: PoolClient,
+  titleLocks: ReadonlyMap<string, "shared" | "exclusive">,
+  itemKeys: readonly string[],
+): Promise<void> {
+  // Always acquire title locks first (sorted), then item locks (deduped & sorted),
+  // so commitPlaybackReport, invalidatePlaybackWriters, markTitlePlaybackProgress,
+  // and commitSyncProjection share one deadlock-free lock hierarchy.
+  const sortedTitles = [...titleLocks.entries()].sort(([a], [b]) => a.localeCompare(b));
+  for (const [key, mode] of sortedTitles) {
+    const fn = mode === "exclusive" ? "pg_advisory_xact_lock" : "pg_advisory_xact_lock_shared";
+    await client.query(`SELECT ${fn}(hashtextextended($1, 0))`, [key]);
+  }
+  const uniqueItems = [...new Set(itemKeys)].sort((a, b) => a.localeCompare(b));
+  for (const key of uniqueItems) {
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
+  }
+}
 import type { Pool, PoolClient } from "pg";
 import {
   DEFAULT_ACCOUNT_ID,
   assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
+  pruneMissingFile,
   compareEpisodeCodes,
   decodeTmdbEnrichmentRow,
   episodeNumberFromCode,
@@ -23,6 +71,10 @@ import {
   type LocalSubtitleSource,
   type MediaTitle,
   type MediaType,
+  type MuseChannel,
+  type MuseMessageRecord,
+  type MuseSpaceRecord,
+  type MuseThreadRecord,
   type NotificationEvent,
   type PlaybackProgress,
   type ResourceSnapshot,
@@ -31,6 +83,7 @@ import {
   type TmdbEnrichmentRecord,
   type TrackedSeason,
   type TransferAttempt,
+  type UserMemoryRecord,
   type WorkflowKind,
   type WorkflowRun,
   type WorkflowRunProgress,
@@ -45,17 +98,38 @@ import {
   retriedWorkflowRun,
   isActiveWorkflowStatus,
   isQueueClaimableKind,
+  isSameRunningReservation,
   isStaleActiveWorkflowRun,
+  MUSE_THREAD_EPOCH_SETTING_KEY,
+  MUSE_TOOL_CALL_SETTING_PREFIX,
+  MUSE_VALID_SQL_PREDICATE,
+  SYNC_LOCAL_PRESENCE_SQL,
+  readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, SYNC_STATE_SELECT, syncStateWriteStatement, syncPortableDriveKey, type SyncStateResetGuard,
+  type SyncProjection, type SyncProjectionCommit, type SyncStateKey, type SyncStateRow, type SyncStateWrite, type SyncStateReceipt,
+  buildMuseMessageSearchSnippet,
+  escapeSqlLike,
+  extractSearchableMuseMessageText,
+  isPrunableMuseToolCallSetting,
+  matchesMuseSearchTokens,
+  normalizeMuseSpaceKind,
+  parseMuseSearchTokens,
   reservationRequiresTrackedSeason,
   titleBlockFilter,
+  type MuseMessageSearchHit,
+  type GenreIndexFill, type GenreIndexTarget,
   type PersistedWorkflowRunSnapshot,
   type PersistWorkflowRunSnapshotInput,
   type QueuedRunDriveFilter,
   type ReserveWorkflowRunInput,
+  type SaveWorkflowRunSnapshotInput,
   type TrackedSeasonState,
   validateWorkflowRunSnapshot,
   findStagingRecoveryIn,
   withDerivedEpisodeSummaries,
+  workflowRunActivitySql,
+  type WorkflowRunActivity,
+  type WorkflowRunActivityQuery,
+  WorkflowRunReservationLostError,
   workflowSnapshotFromReservation,
   DuplicateUsernameError,
   UNSCOPED_STORAGE,
@@ -190,6 +264,10 @@ const SCHEMA = `
     expires_at text NOT NULL,
     created_at text NOT NULL
   );
+  ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remote_device text;
+  ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remote_entry text;
+  ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remote_origin text;
+  DELETE FROM sessions WHERE remote_entry IS NULL OR remote_origin IS NULL;
   CREATE TABLE IF NOT EXISTS connected_storages (
     id text PRIMARY KEY,
     account_id text NOT NULL,
@@ -296,10 +374,14 @@ const SCHEMA = `
     recorded_at text NOT NULL,
     file_status text NOT NULL DEFAULT 'present',
     verified_at text,
+    subtitle_files jsonb NOT NULL DEFAULT '[]'::jsonb,
+    binding_source text,
     PRIMARY KEY (tracked_season_id, episode_code, storage_id)
   );
   ALTER TABLE episode_copies ADD COLUMN IF NOT EXISTS file_status text NOT NULL DEFAULT 'present';
   ALTER TABLE episode_copies ADD COLUMN IF NOT EXISTS verified_at text;
+  ALTER TABLE episode_copies ADD COLUMN IF NOT EXISTS subtitle_files jsonb NOT NULL DEFAULT '[]'::jsonb;
+  ALTER TABLE episode_copies ADD COLUMN IF NOT EXISTS binding_source text;
   CREATE TABLE IF NOT EXISTS playback_progress (
     account_id text NOT NULL,
     tmdb_id int NOT NULL,
@@ -312,6 +394,45 @@ const SCHEMA = `
     play_count int NOT NULL DEFAULT 0,
     last_played_at text NOT NULL,
     PRIMARY KEY (account_id, tmdb_id, media_type, season_number, episode_number)
+  );
+  ALTER TABLE playback_progress ADD COLUMN IF NOT EXISTS reset_at TEXT;
+  CREATE TABLE IF NOT EXISTS playback_writers (
+    account_id text NOT NULL,
+    media_namespace text NOT NULL,
+    tmdb_id int NOT NULL,
+    season_number int NOT NULL,
+    episode_number int NOT NULL,
+    source text NOT NULL,
+    session_id text NOT NULL,
+    generation bigint NOT NULL DEFAULT 0,
+    last_order bigint,
+    terminal boolean NOT NULL DEFAULT false,
+    resumed boolean NOT NULL DEFAULT false,
+    last_receipt_json text,
+    updated_at text NOT NULL,
+    PRIMARY KEY (account_id, media_namespace, tmdb_id, season_number, episode_number)
+  );
+  CREATE TABLE IF NOT EXISTS playback_writer_sessions (
+    account_id text NOT NULL,
+    media_namespace text NOT NULL,
+    tmdb_id int NOT NULL,
+    season_number int NOT NULL,
+    episode_number int NOT NULL,
+    source text NOT NULL,
+    session_id text NOT NULL,
+    generation bigint NOT NULL DEFAULT 0,
+    last_order bigint,
+    terminal boolean NOT NULL DEFAULT false,
+    resumed boolean NOT NULL DEFAULT false,
+    retired boolean NOT NULL DEFAULT false,
+    updated_at text NOT NULL,
+    PRIMARY KEY (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id)
+  );
+  CREATE TABLE IF NOT EXISTS sync_state (
+    account_id TEXT NOT NULL, coll TEXT NOT NULL, logical_key TEXT NOT NULL,
+    remote_rev INTEGER NOT NULL DEFAULT 0, local_hash TEXT NOT NULL, pushed_hash TEXT,
+    envelope_json TEXT NOT NULL, updated_at TEXT NOT NULL, projection_hash TEXT,
+    PRIMARY KEY (account_id, coll, logical_key)
   );
   CREATE INDEX IF NOT EXISTS playback_progress_account ON playback_progress (account_id, last_played_at DESC);
   CREATE INDEX IF NOT EXISTS playback_progress_account_title ON playback_progress (account_id, media_type, tmdb_id);
@@ -346,6 +467,47 @@ const SCHEMA = `
     payload jsonb NOT NULL,
     fetched_at text NOT NULL,
     PRIMARY KEY (tmdb_kind, tmdb_id, season_number)
+  );
+  CREATE TABLE IF NOT EXISTS muse_messages (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    role text NOT NULL,
+    parts_json text NOT NULL,
+    channel text NOT NULL DEFAULT 'web',
+    created_at text NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS muse_messages_account_time
+    ON muse_messages (account_id, created_at ASC, id ASC);
+  CREATE TABLE IF NOT EXISTS muse_threads (
+    account_id text PRIMARY KEY,
+    summary text NOT NULL DEFAULT '',
+    compacted_through_id text NOT NULL DEFAULT '',
+    compacted_through_created_at text NOT NULL DEFAULT '',
+    last_prompt_tokens integer NOT NULL DEFAULT 0,
+    compacted_count integer NOT NULL DEFAULT 0,
+    updated_at text NOT NULL
+  );
+  ALTER TABLE muse_threads ADD COLUMN IF NOT EXISTS compacted_through_created_at text NOT NULL DEFAULT '';
+  ALTER TABLE muse_threads ADD COLUMN IF NOT EXISTS last_prompt_tokens integer NOT NULL DEFAULT 0;
+  CREATE TABLE IF NOT EXISTS muse_spaces (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    slug text NOT NULL,
+    title text NOT NULL,
+    kind text NOT NULL DEFAULT 'custom',
+    spec_json text NOT NULL,
+    pinned boolean NOT NULL DEFAULT false,
+    status text NOT NULL DEFAULT 'active',
+    updated_at text NOT NULL,
+    UNIQUE (account_id, slug)
+  );
+  CREATE TABLE IF NOT EXISTS user_memories (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    key text NOT NULL,
+    content text NOT NULL,
+    updated_at text NOT NULL,
+    UNIQUE (account_id, key)
   );
   ALTER TABLE tracked_seasons ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
   ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
@@ -475,7 +637,14 @@ export async function initializeWorkflowPostgresSchema(pool: Pool): Promise<void
   try {
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock($1)", [WORKFLOW_SCHEMA_ADVISORY_LOCK_KEY]);
+    const upgrade = await prepareV1Upgrade(client);
     await client.query(SCHEMA);
+    if (upgrade) {
+      await client.query(
+        "INSERT INTO app_settings (key, value) VALUES ('mediary_v2_upgraded_from_v1', $1) ON CONFLICT (key) DO NOTHING",
+        [upgrade],
+      );
+    }
     await client.query("COMMIT");
   } catch (error) {
     try {
@@ -550,10 +719,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return this.schemaReady;
   }
 
-  async saveWorkflowRunSnapshot(
-    input: PersistWorkflowRunSnapshotInput & { keepCurrentEpisodes?: boolean; requireTrackedSeason?: boolean },
-  ): Promise<void> {
-    const { keepCurrentEpisodes, requireTrackedSeason, ...rest } = input;
+  async saveWorkflowRunSnapshot(input: SaveWorkflowRunSnapshotInput): Promise<void> {
+    const { keepCurrentEpisodes, requireTrackedSeason, expectedRunning, ...rest } = input;
     validateWorkflowRunSnapshot(rest);
     const snapshot = cloneWorkflowValue(rest);
     const requireTracked = reservationRequiresTrackedSeason({
@@ -561,12 +728,19 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       ...(keepCurrentEpisodes === true ? { keepCurrentEpisodes: true } : {}),
     });
     await this.withTransaction(async (client) => {
-      if (requireTracked) {
-        const accountId = snapshot.accountId ?? DEFAULT_ACCOUNT_ID;
-        const connectedStorageId = snapshot.connectedStorageId ?? UNSCOPED_STORAGE;
-        // Same lock untrackTitle takes, then a row lock, so this write cannot
-        // recreate a season the user has just dropped.
+      const accountId = snapshot.accountId ?? DEFAULT_ACCOUNT_ID;
+      const connectedStorageId = snapshot.connectedStorageId ?? UNSCOPED_STORAGE;
+      if (requireTracked || expectedRunning) {
+        // Match reservation/untrack lock ordering before checking either row.
         await lockWorkflowTitle(client, accountId, snapshot.connectedStorageId, snapshot.season.mediaTitleId);
+      }
+      if (expectedRunning) {
+        const current = await this.selectOne<WorkflowRun>(client,
+          "SELECT payload FROM workflow_runs WHERE id = $1 AND account_id = $2 AND connected_storage_id = $3 FOR UPDATE",
+          [snapshot.workflowRun.id, accountId, connectedStorageId]);
+        if (!isSameRunningReservation(current, expectedRunning)) throw new WorkflowRunReservationLostError();
+      }
+      if (requireTracked) {
         const tracked = await client.query(
           "SELECT 1 FROM tracked_seasons WHERE id = $1 AND connected_storage_id = $2 FOR KEY SHARE",
           [snapshot.season.id, connectedStorageId],
@@ -654,6 +828,23 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       }
 
       await this.replaceWorkflowRunSnapshot(client, snapshot);
+      if (input.refreshSiblingSchedules) {
+        const siblings = await client.query<{ payload: TrackedSeason; connected_storage_id: string }>(
+          `SELECT payload, connected_storage_id FROM tracked_seasons
+           WHERE account_id = $1 AND media_title_id = $2 AND payload->>'seasonNumber' = $3 AND connected_storage_id <> $4
+           ORDER BY connected_storage_id FOR NO KEY UPDATE`,
+          [accountId, snapshot.season.mediaTitleId, String(snapshot.season.seasonNumber), connectedStorageId]);
+        for (const { payload: prior, connected_storage_id: drive } of siblings.rows) {
+          const local = await this.selectMany<EpisodeState>(client,
+            "SELECT payload FROM episode_states WHERE tracked_season_id = $1 AND connected_storage_id = $2 FOR UPDATE", [prior.id, drive]);
+          const next = siblingSchedule(prior, local, snapshot);
+          await this.upsertTrackedSeason(client, next.season, accountId, drive);
+          await client.query(`INSERT INTO episode_states (tracked_season_id, connected_storage_id, episode_code, payload)
+            SELECT $1, $2, ep->>'episodeCode', ep FROM jsonb_array_elements($3::jsonb) ep
+            ON CONFLICT (tracked_season_id, connected_storage_id, episode_code)
+            DO UPDATE SET payload = excluded.payload WHERE episode_states.payload <> excluded.payload`, [prior.id, drive, json(next.episodes)]);
+        }
+      }
       return {
         status: "reserved",
         snapshot: withDerivedEpisodeSummaries(cloneWorkflowValue(snapshot)),
@@ -825,6 +1016,15 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return snapshots;
   }
 
+  async listWorkflowRunActivity({ accountId, finishedSince, limit }: WorkflowRunActivityQuery): Promise<WorkflowRunActivity[]> {
+    await this.ensureSchema();
+    const { rows } = await this.pool.query<{ payload: WorkflowRun; title: MediaTitle; season_number: number; connected_storage_id: string }>(
+      workflowRunActivitySql(false), [accountId, finishedSince, limit],
+    );
+    return rows.map(row => ({ workflowRun: row.payload, title: row.title, seasonNumber: row.season_number,
+      connectedStorageId: storageFromColumn(row.connected_storage_id) }));
+  }
+
   async findActiveStagingRecovery(input: {
     accountId: string;
     connectedStorageId: string | null;
@@ -937,7 +1137,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
 
       // Only an init run owns its season's tracking; a cancelled replace_request is
       // just removed, and any messages it held go back to pending.
-      if (!tearsDownTrackingOnCancel(run.kind)) {
+      if (run.repair || !tearsDownTrackingOnCancel(run.kind)) {
         if (run.kind === "replace_request") {
           // The user cancelled: nothing of this work stays urgent, or the idle scan would
           // queue it again within seconds. It waits for the patrol (or 现在处理).
@@ -1163,8 +1363,10 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     const scope = normalizeScope(scopeArg);
     await this.ensureSchema();
     const result = await this.pool.query(
-      "SELECT payload, connected_storage_id FROM tracked_seasons " +
-        "WHERE id = $1 AND account_id = $2 AND ($3::text IS NULL OR connected_storage_id = $3)",
+      `SELECT payload, connected_storage_id, MAX((payload->>'totalEpisodes')::int) OVER () AS max_total
+       FROM tracked_seasons
+       WHERE id = $1 AND account_id = $2 AND ($3::text IS NULL OR connected_storage_id = $3)
+       ORDER BY (payload->>'latestAiredEpisode')::int DESC NULLS LAST, connected_storage_id COLLATE "C" LIMIT 1`,
       [trackedSeasonId, scope.accountId, scope.connectedStorageId],
     );
     const row = result.rows[0];
@@ -1178,6 +1380,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     }
     const title = await this.requireTitle(this.pool, season);
     return {
+      ...(row.max_total > season.totalEpisodes ? { maxTotalEpisodes: Number(row.max_total) } : {}),
       accountId: scope.accountId,
       connectedStorageId: storageFromColumn(row.connected_storage_id),
       title,
@@ -1271,6 +1474,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   }
 
   async listNotifications(input?: {
+    trackedSeasonId?: string;
     limit?: number;
     accountId?: string;
     connectedStorageId?: string | null;
@@ -1289,18 +1493,19 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         "JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
         "WHERE wr.account_id = $1 AND ($2::text IS NULL OR wr.connected_storage_id = $2) " +
         "AND ($3::text IS NULL OR (n.payload->>'createdAt') >= $3) " +
-        "AND COALESCE(n.payload->>'kind', '') <> ALL($4::text[])",
-      [scope.accountId, scope.connectedStorageId, input?.since ?? null, HIDDEN_NOTIFICATION_KINDS],
+        "AND COALESCE(n.payload->>'kind', '') <> ALL($4::text[]) " +
+        "AND ($5::text IS NULL OR wr.tracked_season_id = $5) " +
+        "ORDER BY (n.payload->>'createdAt') DESC, n.id COLLATE \"C\" DESC LIMIT $6",
+      [scope.accountId, scope.connectedStorageId, input?.since ?? null, HIDDEN_NOTIFICATION_KINDS,
+        input?.trackedSeasonId ?? null, input?.limit ?? 100],
     );
-    const all = res.rows.map((row) => {
+    return res.rows.map((row) => {
       const sid = row.connected_storage_id && row.connected_storage_id !== UNSCOPED_STORAGE ? row.connected_storage_id : null;
       return {
         ...row.payload,
         ...(row.payload.connectedStorageId === undefined && sid ? { connectedStorageId: sid } : {}),
       };
     });
-    all.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
-    return all.slice(0, input?.limit ?? 100);
   }
 
   async listRecentNotificationsWithAccount(input?: {
@@ -1331,24 +1536,212 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     });
   }
 
+  async getSyncStateRecord(key: SyncStateKey): Promise<SyncStateRow | null> {
+    await this.ensureSchema();
+    return (await this.pool.query<SyncStateRow>(`${SYNC_STATE_SELECT} WHERE account_id = $1 AND coll = $2 AND logical_key = $3`,
+      [key.accountId, key.coll, key.logicalKey])).rows[0] ?? null;
+  }
+
+  async listSyncStateRecords(accountId: string): Promise<SyncStateRow[]> {
+    await this.ensureSchema();
+    return (await this.pool.query<SyncStateRow>(`${SYNC_STATE_SELECT} WHERE account_id = $1 ORDER BY coll, logical_key`, [accountId])).rows;
+  }
+
+  async listSyncAcquisitionTickets(accountId: string): Promise<SyncStateRow[]> {
+    await this.ensureSchema();
+    return (await this.pool.query<SyncStateRow>(
+      `${SYNC_STATE_SELECT} WHERE account_id = $1 AND coll = 'lease' AND logical_key LIKE 'acquire:%'`, [accountId])).rows;
+  }
+
+  async upsertSyncStateRecord(row: SyncStateWrite): Promise<boolean> {
+    await this.ensureSchema();
+    const { sql, values } = syncStateWriteStatement(row, false);
+    return (await this.pool.query(sql, values)).rowCount === 1;
+  }
+
+  async markSyncStatePushed(input: SyncStateReceipt): Promise<boolean> {
+    await this.ensureSchema();
+    const guarded = input.expectedConfig !== undefined;
+    const result = await this.pool.query("UPDATE sync_state SET remote_rev = $4, pushed_hash = $5 WHERE account_id = $1 AND coll = $2 AND logical_key = $3" +
+      (guarded ? " AND local_hash = $5 AND EXISTS (SELECT 1 FROM account_settings WHERE account_id = $1 AND key = $6 AND value = $7)" : ""),
+      [input.accountId, input.coll, input.logicalKey, input.remoteRev, input.pushedHash, ...(guarded ? [SYNC_LOCAL_CONFIG_KEY, input.expectedConfig] : [])]);
+    return result.rowCount === 1;
+  }
+
+  async clearSyncState(accountId: string, replacementConfig?: string, guard?: SyncStateResetGuard): Promise<boolean> {
+    await this.ensureSchema();
+    return this.withTransaction(async client => {
+      const upsert = "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+        "ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value";
+      if (guard) {
+        if (replacementConfig === undefined) throw new Error("Guarded sync reset needs a replacement config");
+        const params = [accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig];
+        const result = guard.expectedConfig === null
+          ? await client.query("INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", params)
+          : await client.query("UPDATE account_settings SET value = $3 WHERE account_id = $1 AND key = $2 AND value = $4", [...params, guard.expectedConfig]);
+        if (result.rowCount !== 1) return false;
+        for (const { key, value } of guard.settings ?? []) await client.query(upsert, [accountId, key, value]);
+      } else if (replacementConfig !== undefined) await client.query(upsert, [accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig]);
+      await client.query("DELETE FROM sync_state WHERE account_id = $1", [accountId]);
+      return true;
+    });
+  }
+
+  async readSyncLocalPresence(accountId: string) {
+    await this.ensureSchema();
+    const { rows } = await this.pool.query<{ localLibrary: boolean; localDrives: boolean }>(SYNC_LOCAL_PRESENCE_SQL, [accountId]);
+    return rows[0]!;
+  }
+
+  async readSyncProjection(accountId: string): Promise<SyncProjection> {
+    await this.ensureSchema();
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const entries = [];
+      for (const table of syncProjectionTables) entries.push([table, (await client.query(readSyncProjectionSql(table, "$1"), [accountId])).rows]);
+      await client.query("COMMIT");
+      return Object.fromEntries(entries) as SyncProjection;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async commitSyncProjection(batch: SyncProjectionCommit): Promise<SyncProjection | null> {
+    await this.ensureSchema();
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+      const progressTargets = new Map<string, { ns: "movie" | "tv"; tmdbId: number; seasonNum: number; episodeNum: number }>();
+      const preservedWriterKeys = new Set(batch.preservePlaybackWriterKeys ?? []);
+      const titleLocks = new Map<string, "shared" | "exclusive">();
+      for (const change of batch.changes) {
+        if (change.table !== "playback_progress") continue;
+        for (const row of [change.before, change.after]) {
+          if (!row) continue;
+          const ns: "movie" | "tv" = row.media_type === "movie" ? "movie" : "tv";
+          const tmdbId = Math.trunc(Number(row.tmdb_id));
+          const seasonNum = ns === "movie" ? 1 : Math.trunc(Number(row.season_number));
+          const episodeNum = ns === "movie" ? 1 : Math.trunc(Number(row.episode_number));
+          const writerTargetKey = JSON.stringify([batch.accountId, ns, tmdbId, seasonNum, episodeNum]);
+          if (preservedWriterKeys.has(writerTargetKey)) continue;
+          const tKey = playbackTitleLockKey(batch.accountId, ns, tmdbId);
+          if (!titleLocks.has(tKey)) titleLocks.set(tKey, "shared");
+          const iKey = playbackItemLockKey(batch.accountId, ns, tmdbId, seasonNum, episodeNum);
+          progressTargets.set(iKey, { ns, tmdbId, seasonNum, episodeNum });
+        }
+      }
+      if (progressTargets.size > 0) {
+        await acquirePlaybackLocks(client, titleLocks, [...progressTargets.keys()]);
+      }
+      if (batch.guard) {
+        const lease = await client.query(
+          "SELECT 1 FROM account_settings WHERE account_id = $1 AND key = $2 AND value = $3 FOR SHARE",
+          [batch.accountId, batch.guard.key, batch.guard.value],
+        );
+        if (lease.rowCount !== 1) {
+          await client.query("ROLLBACK");
+          return null;
+        }
+      }
+      for (const table of syncProjectionTables) {
+        const { rows } = await client.query(readSyncProjectionSql(table, "$1"), [batch.accountId]);
+        if (JSON.stringify(rows) !== JSON.stringify(batch.expected[table])) {
+          await client.query("ROLLBACK");
+          return null;
+        }
+      }
+      for (const state of batch.states) {
+        const { sql, values } = syncStateWriteStatement(state, false);
+        if ((await client.query(sql, values)).rowCount !== 1) {
+          await client.query("ROLLBACK");
+          return null;
+        }
+      }
+      for (const change of batch.changes) for (const statement of syncProjectionStatements(change, false)) {
+        const result = await client.query(statement.sql, statement.values);
+        if (statement.guardEmpty && result.rows.length) {
+          await client.query("ROLLBACK");
+          return null;
+        }
+      }
+      if (progressTargets.size > 0) {
+        const now = new Date().toISOString();
+        const sortedTargets = [...progressTargets.entries()].sort(([a], [b]) => a.localeCompare(b));
+        for (const [, target] of sortedTargets) {
+          await client.query(
+            "UPDATE playback_writer_sessions SET retired = true, updated_at = $6 " +
+              "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND season_number = $4 AND episode_number = $5 AND retired = false",
+            [batch.accountId, target.ns, target.tmdbId, target.seasonNum, target.episodeNum, now],
+          );
+          await client.query(
+            "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+              "VALUES ($1, $2, $3, $4, $5, 'web', '', 1, NULL, true, false, NULL, $6) " +
+              "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+              "session_id = '', generation = playback_writers.generation + 1, last_order = NULL, terminal = true, resumed = false, updated_at = EXCLUDED.updated_at",
+            [batch.accountId, target.ns, target.tmdbId, target.seasonNum, target.episodeNum, now],
+          );
+        }
+      }
+      const next = { ...batch.expected };
+      // Parent changes can alter the visible children without an explicit write.
+      if (batch.changes.length) for (const table of syncProjectionTables) {
+        next[table] = (await client.query(readSyncProjectionSql(table, "$1"), [batch.accountId])).rows;
+      }
+      await client.query("COMMIT");
+      return next;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      if ((error as { code?: string }).code === "40001") return null;
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async getSetting(key: string): Promise<string | null> {
     await this.ensureSchema();
     const result = await this.pool.query("SELECT value FROM app_settings WHERE key = $1", [key]);
     return result.rows[0]?.value ?? null;
   }
 
-  async setSetting(key: string, value: string): Promise<void> {
+  async setSetting(key: string, value: string, guard?: SettingRevision): Promise<void> {
+    const revisionKey = patrolRevisionKey(key);
+    if (guard) assertPatrolRevisionGuard(revisionKey, guard);
     await this.ensureSchema();
-    await this.pool.query(
-      "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-      [key, value],
-    );
+    const upsert = "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value";
+    if (!revisionKey) {
+      await this.pool.query(upsert, [key, value]);
+      return;
+    }
+    await this.withTransaction(async client => {
+      let result: { rowCount: number | null };
+      if (!guard) {
+        result = await client.query(upsert, [revisionKey, crypto.randomUUID()]);
+      } else if (guard.expected === null) {
+        result = await client.query(
+          "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+          [revisionKey, guard.revision],
+        );
+      } else {
+        result = await client.query(
+          "UPDATE app_settings SET value = $2 WHERE key = $1 AND value = $3",
+          [revisionKey, guard.revision, guard.expected],
+        );
+      }
+      if (result.rowCount !== 1) throw new Error("setting_conflict");
+      await client.query(upsert, [key, value]);
+    });
   }
 
   async setSettingIfAbsent(key: string, value: string): Promise<string> {
     await this.ensureSchema();
+    const revisionKey = patrolRevisionKey(key);
     return this.withTransaction(async (client) => {
-      await client.query(
+      const inserted = await client.query(
         "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
         [key, value],
       );
@@ -1357,20 +1750,42 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         [key],
       );
       const existing = row.rows[0]?.value;
-      if (existing && existing.trim().length > 0) {
+      const wroteNew = (inserted.rowCount ?? 0) > 0;
+      if (!wroteNew && existing && existing.trim().length > 0) {
         return existing;
       }
-      await client.query(
-        "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-        [key, value],
-      );
+      if (!wroteNew) {
+        await client.query(
+          "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+          [key, value],
+        );
+      }
+      if (revisionKey) {
+        await client.query(
+          "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+          [revisionKey, crypto.randomUUID()],
+        );
+      }
       return value;
     });
   }
 
   async deleteSetting(key: string): Promise<void> {
     await this.ensureSchema();
-    await this.pool.query("DELETE FROM app_settings WHERE key = $1", [key]);
+    const revisionKey = patrolRevisionKey(key);
+    if (!revisionKey) {
+      await this.pool.query("DELETE FROM app_settings WHERE key = $1", [key]);
+      return;
+    }
+    await this.withTransaction(async (client) => {
+      const result = await client.query("DELETE FROM app_settings WHERE key = $1", [key]);
+      if ((result.rowCount ?? 0) > 0) {
+        await client.query(
+          "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+          [revisionKey, crypto.randomUUID()],
+        );
+      }
+    });
   }
 
   async getAccountSetting(accountId: string, key: string): Promise<string | null> {
@@ -1389,6 +1804,171 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",
       [accountId, key, value],
     );
+  }
+
+  async setAccountSettingsBatch(
+    accountId: string,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    await this.ensureSchema();
+    await this.withTransaction(async (client) => {
+      for (const entry of entries) {
+        await client.query(
+          "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+            "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",
+          [accountId, entry.key, entry.value],
+        );
+      }
+    });
+  }
+
+  async compareAndSetAccountSettingsBatch(
+    accountId: string,
+    guardKey: string,
+    expectedValue: string | null,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean> {
+    await this.ensureSchema();
+    const guardEntry = entries.find((e) => e.key === guardKey);
+    try {
+      return await this.withTransaction(async (client) => {
+        if (expectedValue === null) {
+          if (guardEntry) {
+            // Arbitrate absent-guard insert natively through the PRIMARY KEY (account_id, key)
+            // constraint so ALL writers (setAccountSetting, compareAndSetAccountSetting, etc.) participate!
+            const inserted = await client.query(
+              "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+                "ON CONFLICT (account_id, key) DO NOTHING",
+              [accountId, guardKey, guardEntry.value],
+            );
+            if (Number(inserted.rowCount ?? 0) !== 1) {
+              return false;
+            }
+          } else {
+            // Guard key is not being inserted in this batch: use PostgreSQL SERIALIZABLE isolation
+            // so any concurrent insert of `guardKey` by any writer fails commit with 40001.
+            await client.query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+            const existing = await client.query<{ value: string }>(
+              "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2",
+              [accountId, guardKey],
+            );
+            if (existing.rows.length > 0) {
+              return false;
+            }
+          }
+        } else {
+          const locked = await client.query<{ value: string }>(
+            "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2 FOR UPDATE",
+            [accountId, guardKey],
+          );
+          if (locked.rows.length === 0 || locked.rows[0]!.value !== expectedValue) {
+            return false;
+          }
+        }
+        for (const entry of entries) {
+          if (expectedValue === null && guardEntry && entry.key === guardKey) {
+            continue;
+          }
+          await client.query(
+            "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+              "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",
+            [accountId, entry.key, entry.value],
+          );
+        }
+        return true;
+      });
+    } catch (err) {
+      if (err && typeof err === "object" && (err as { code?: string }).code === "40001") {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  async compareAndSetAccountSettingsGuarded(
+    accountId: string,
+    guards: ReadonlyArray<{ key: string; expectedValue: string | null }>,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean> {
+    await this.ensureSchema();
+    const hasAbsentGuard = guards.some((g) => g.expectedValue === null);
+    try {
+      return await this.withTransaction(async (client) => {
+        if (hasAbsentGuard) {
+          await client.query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+        }
+        for (const guard of guards) {
+          const query = guard.expectedValue === null
+            ? "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2"
+            : "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2 FOR UPDATE";
+          const row = await client.query<{ value: string }>(query, [accountId, guard.key]);
+          const current = row.rows[0]?.value ?? null;
+          if (current !== guard.expectedValue) {
+            return false;
+          }
+        }
+        for (const entry of entries) {
+          await client.query(
+            "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+              "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",
+            [accountId, entry.key, entry.value],
+          );
+        }
+        return true;
+      });
+    } catch (err) {
+      if (err && typeof err === "object" && (err as { code?: string }).code === "40001") {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  async pruneExpiredMuseToolCallSettings(accountId: string, nowMs: number): Promise<number> {
+    await this.ensureSchema();
+    const PAGE_SIZE = 100;
+    const MAX_DELETES = 100;
+    const escapedPrefix = MUSE_TOOL_CALL_SETTING_PREFIX.replace(/[\\%_]/g, "\\$&");
+    const ctids: string[] = [];
+    const xmins: string[] = [];
+    const keys: string[] = [];
+    const values: string[] = [];
+    let cursor = "";
+    while (keys.length < MAX_DELETES) {
+      const res = await this.pool.query<{ row_ctid: string; row_xmin: string; key: string; value: string }>(
+        "SELECT ctid::text AS row_ctid, xmin::text AS row_xmin, key, value FROM account_settings " +
+          "WHERE account_id = $1 AND key LIKE $2 ESCAPE '\\' AND key > $3 ORDER BY key ASC LIMIT $4",
+        [accountId, `${escapedPrefix}%`, cursor, PAGE_SIZE],
+      );
+      if (res.rows.length === 0) break;
+      cursor = res.rows[res.rows.length - 1]!.key;
+      for (const row of res.rows) {
+        if (
+          row.key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) &&
+          isPrunableMuseToolCallSetting(row.value, nowMs, row.key)
+        ) {
+          ctids.push(row.row_ctid);
+          xmins.push(row.row_xmin);
+          keys.push(row.key);
+          values.push(row.value);
+          if (keys.length >= MAX_DELETES) break;
+        }
+      }
+      if (res.rows.length < PAGE_SIZE) break;
+    }
+    if (keys.length === 0) return 0;
+
+    // Single bounded batch DELETE guarded by PostgreSQL MVCC tuple identity `(ctid, xmin)`
+    // plus exact `(account_id, key, value)`, rejecting any concurrently replaced or recreated row.
+    const del = await this.pool.query(
+      "DELETE FROM account_settings AS a " +
+        "USING unnest($2::tid[], $3::text[], $4::text[], $5::text[]) AS v(row_ctid, row_xmin, k, val) " +
+        "WHERE a.ctid = v.row_ctid AND a.xmin::text = v.row_xmin " +
+        "AND a.account_id = $1 AND a.key = v.k AND a.value = v.val",
+      [accountId, ctids, xmins, keys, values],
+    );
+    return Number(del.rowCount ?? 0);
   }
 
   async compareAndSetAccountSetting(
@@ -1580,14 +2160,15 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       if (active.rows.length > 0) {
         return { ok: false as const, reason: "active_runs" as const };
       }
-      await client.query("DELETE FROM connected_storages WHERE id = $1 AND account_id = $2", [
-        storageId,
-        accountId,
-      ]);
-      return {
-        ok: true as const,
-        storage: connectedStorageFromRow(locked.rows[0] as Record<string, unknown>),
-      };
+      const storage = connectedStorageFromRow(locked.rows[0] as Record<string, unknown>);
+      const key = syncPortableDriveKey(storage.provider, storage.providerUid);
+      if (key) await client.query(
+        "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+        "ON CONFLICT (account_id, key) DO UPDATE SET value = (account_settings.value::jsonb || excluded.value::jsonb)::text",
+        [accountId, SYNC_DRIVE_ALIASES_KEY, JSON.stringify({ [key]: storageId })],
+      );
+      await client.query("DELETE FROM connected_storages WHERE id = $1 AND account_id = $2", [storageId, accountId]);
+      return { ok: true as const, storage };
     });
   }
 
@@ -1663,29 +2244,61 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return result.rows.map((row) => accountFromRow(row));
   }
 
-  async createSession(session: Session): Promise<void> {
+  async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
+    if (!hash) return false;
+    return this.withTransaction(async client => {
+      const updated = await client.query(
+        "UPDATE accounts SET password_hash = $1 WHERE id = $2 AND password_hash = ''", [hash, accountId]);
+      if (!updated.rowCount) return false;
+      await client.query("DELETE FROM sessions WHERE account_id = $1", [accountId]);
+      return true;
+    });
+  }
+
+  private sessionFromRow(row: Record<string, unknown>): Session {
+    return {
+      ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
+      ...(row.remote_origin ? { remoteOrigin: String(row.remote_origin) } : {}),
+      ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" ? { remoteEntry: row.remote_entry } : {}),
+      id: String(row.id),
+      accountId: String(row.account_id),
+      expiresAt: String(row.expires_at),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  async listRemoteSessions(accountId: string, now: string): Promise<Session[]> {
     await this.ensureSchema();
-    await this.pool.query(
-      "INSERT INTO sessions (id, account_id, expires_at, created_at) VALUES ($1, $2, $3, $4)",
-      [session.id, session.accountId, session.expiresAt, session.createdAt],
+    const result = await this.pool.query(
+      `SELECT id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry
+       FROM sessions WHERE account_id = $1 AND expires_at > $2 AND remote_device IS NOT NULL ORDER BY created_at DESC`,
+      [accountId, now],
     );
+    return result.rows.map(row => this.sessionFromRow(row));
+  }
+
+  async createSession(session: Session, expectedHash?: string): Promise<boolean> {
+    await this.ensureSchema();
+    // FOR SHARE serializes a successful insert with the password UPDATE. Its
+    // following DELETE sees this insert even when the reset had to wait.
+    const result = await this.pool.query(
+      `INSERT INTO sessions (id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry)
+       SELECT $1,$2,$3,$4,$5,$6,$7 WHERE $8::text IS NULL OR EXISTS (
+         SELECT 1 FROM accounts WHERE id = $2 AND password_hash = $8 FOR SHARE)`,
+      [session.id, session.accountId, session.expiresAt, session.createdAt, session.remoteDevice ?? null,
+        session.remoteOrigin ?? null, session.remoteEntry ?? null, expectedHash ?? null],
+    );
+    return result.rowCount === 1;
   }
 
   async getSession(id: string): Promise<Session | null> {
     await this.ensureSchema();
     const result = await this.pool.query(
-      "SELECT id, account_id, expires_at, created_at FROM sessions WHERE id = $1",
+      "SELECT id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry FROM sessions WHERE id = $1",
       [id],
     );
     const row = result.rows[0];
-    return row
-      ? {
-          id: String(row.id),
-          accountId: String(row.account_id),
-          expiresAt: String(row.expires_at),
-          createdAt: String(row.created_at),
-        }
-      : null;
+    return row ? this.sessionFromRow(row) : null;
   }
 
   async deleteSession(id: string): Promise<void> {
@@ -1710,8 +2323,10 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   }
 
   async setAccountPassword(accountId: string, passwordHash: string): Promise<void> {
-    await this.ensureSchema();
-    await this.pool.query("UPDATE accounts SET password_hash = $1 WHERE id = $2", [passwordHash, accountId]);
+    await this.withTransaction(async client => {
+      await client.query("UPDATE accounts SET password_hash = $1 WHERE id = $2", [passwordHash, accountId]);
+      await client.query("DELETE FROM sessions WHERE account_id = $1", [accountId]);
+    });
   }
 
   async deleteSessionsForAccount(accountId: string, exceptSessionId?: string): Promise<void> {
@@ -1760,13 +2375,16 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         const explicitStatus = copy.fileStatus ?? null;
         const explicitVerifiedAt = copy.verifiedAt ?? null;
         await client.query(
-          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text) " +
+          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text, $11::jsonb, $12::text) " +
             "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
             // Unknown facts (no file ids, no size, no quality) never erase known ones.
             "file_ids = CASE WHEN jsonb_array_length(EXCLUDED.file_ids) > 0 THEN EXCLUDED.file_ids ELSE episode_copies.file_ids END, " +
+            "subtitle_files = CASE WHEN jsonb_array_length(EXCLUDED.file_ids) > 0 AND episode_copies.file_ids <> EXCLUDED.file_ids THEN EXCLUDED.subtitle_files WHEN jsonb_array_length(EXCLUDED.subtitle_files) > 0 THEN EXCLUDED.subtitle_files ELSE episode_copies.subtitle_files END, " +
+            "binding_source = CASE WHEN jsonb_array_length(EXCLUDED.file_ids) > 0 AND episode_copies.file_ids <> EXCLUDED.file_ids THEN EXCLUDED.binding_source ELSE COALESCE(EXCLUDED.binding_source, episode_copies.binding_source) END, " +
             "size_bytes = COALESCE(EXCLUDED.size_bytes, episode_copies.size_bytes), " +
-            "quality = COALESCE(EXCLUDED.quality, episode_copies.quality), " +
+            "quality = CASE WHEN episode_copies.run_id = 'virtual_emby_backfill' THEN EXCLUDED.quality " +
+            "WHEN jsonb_array_length(episode_copies.file_ids) > 0 AND jsonb_array_length(EXCLUDED.file_ids) > 0 AND episode_copies.file_ids <> EXCLUDED.file_ids THEN EXCLUDED.quality ELSE COALESCE(EXCLUDED.quality, episode_copies.quality) END, " +
             "run_id = EXCLUDED.run_id, recorded_at = EXCLUDED.recorded_at, " +
             // Preserve existing missing_on_drive tombstone when an inventory refresh omits fileStatus
             // for the same physical fileIds; reset only when explicit or when genuinely new fileIds land.
@@ -1790,10 +2408,31 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
             copy.recordedAt,
             explicitStatus,
             explicitVerifiedAt,
+            JSON.stringify(copy.subtitleFiles ?? []),
+            copy.bindingSource ?? null,
           ],
         );
       }
     });
+  }
+
+  async upsertIndexedEpisodeCopies(copies: readonly EpisodeCopy[]): Promise<number> {
+    if (copies.length === 0) return 0;
+    await this.ensureSchema();
+    let changed = 0;
+    await this.withTransaction(async (client) => {
+      for (const copy of copies) {
+        const res = await client.query(
+          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text, $11::jsonb, $12::text) " +
+            "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET file_ids = EXCLUDED.file_ids, size_bytes = COALESCE(EXCLUDED.size_bytes, episode_copies.size_bytes), quality = CASE WHEN episode_copies.run_id = 'virtual_emby_backfill' THEN EXCLUDED.quality ELSE COALESCE(EXCLUDED.quality, episode_copies.quality) END, subtitle_files = EXCLUDED.subtitle_files, binding_source = EXCLUDED.binding_source, run_id = EXCLUDED.run_id, recorded_at = EXCLUDED.recorded_at, verified_at = EXCLUDED.verified_at " +
+            "WHERE episode_copies.file_status = 'present' AND jsonb_array_length(episode_copies.file_ids) = 0",
+          [copy.trackedSeasonId, copy.episodeCode, copy.storageId, JSON.stringify(copy.fileIds), copy.sizeBytes, copy.quality, copy.runId, copy.recordedAt, copy.fileStatus ?? null, copy.verifiedAt ?? null, JSON.stringify(copy.subtitleFiles ?? []), copy.bindingSource ?? null],
+        );
+        changed += Number(res.rowCount ?? 0);
+      }
+    });
+    return changed;
   }
 
   async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
@@ -1803,8 +2442,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     await this.withTransaction(async (client) => {
       for (const copy of copies) {
         const res = await client.query(
-          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text) " +
+          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text, $11::jsonb, $12::text) " +
             "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO NOTHING",
           [
             copy.trackedSeasonId,
@@ -1817,6 +2456,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
             copy.recordedAt,
             copy.fileStatus ?? null,
             copy.verifiedAt ?? null,
+            JSON.stringify(copy.subtitleFiles ?? []),
+            copy.bindingSource ?? null,
           ],
         );
         inserted += Number(res.rowCount ?? 0);
@@ -1831,39 +2472,48 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     storageId: string;
     fileId: string;
     verifiedAt: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     await this.ensureSchema();
+    let changed = false;
     await this.withTransaction(async (client) => {
-      const existing = await client.query<{ file_ids: unknown }>(
-        "SELECT file_ids FROM episode_copies WHERE tracked_season_id = $1 AND episode_code = $2 AND storage_id = $3 FOR UPDATE",
-        [input.trackedSeasonId, input.episodeCode, input.storageId],
-      );
-      const row = existing.rows[0];
-      if (row) {
-        const fileIds = Array.isArray(row.file_ids) ? row.file_ids.map(String) : [];
-        if (fileIds.length > 0 && !fileIds.includes(input.fileId)) {
-          // Ignore stale/mismatched 404 after the copy was refreshed with a different fileId.
-          return;
-        }
-        if (fileIds.length > 1) {
-          const remaining = fileIds.filter((id) => id !== input.fileId);
-          if (remaining.length > 0) {
-            await client.query(
-              "UPDATE episode_copies SET file_ids = $1::jsonb, verified_at = $2 WHERE tracked_season_id = $3 AND episode_code = $4 AND storage_id = $5",
-              [JSON.stringify(remaining), input.verifiedAt, input.trackedSeasonId, input.episodeCode, input.storageId],
-            );
-            return;
-          }
-        }
+      const params = [input.trackedSeasonId, input.episodeCode, input.storageId];
+      const state = await client.query<{payload: EpisodeState}>(
+        "SELECT payload FROM episode_states WHERE tracked_season_id=$1 AND episode_code=$2 AND connected_storage_id=$3 FOR SHARE", params);
+      const { rows } = await client.query<Pick<EpisodeCopy, "fileIds" | "fileStatus" | "verifiedAt" | "bindingSource">>(
+        'SELECT file_ids AS "fileIds", file_status AS "fileStatus", verified_at AS "verifiedAt", binding_source AS "bindingSource" FROM episode_copies ' +
+        "WHERE tracked_season_id=$1 AND episode_code=$2 AND storage_id=$3 FOR UPDATE", params);
+      const next = pruneMissingFile(rows[0], state.rows[0]?.payload, input.fileId);
+      if (!next) return;
+      changed = true;
+      const values = [...params, JSON.stringify(next.fileIds), next.fileStatus, input.verifiedAt];
+      if (rows.length) {
+        await client.query("UPDATE episode_copies SET file_ids=$4::jsonb,file_status=$5,verified_at=$6 " +
+          "WHERE tracked_season_id=$1 AND episode_code=$2 AND storage_id=$3", values);
+      } else {
+        // A new acquisition may have won the race to create this row.
+        await client.query("INSERT INTO episode_copies (tracked_season_id,episode_code,storage_id,file_ids,file_status,verified_at,recorded_at,run_id) " +
+          "VALUES ($1,$2,$3,$4::jsonb,$5,$6,$6,'') ON CONFLICT DO NOTHING", values);
       }
-      await client.query(
-        "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-          "VALUES ($1, $2, $3, '[]'::jsonb, NULL, NULL, '', $4, 'missing_on_drive', $5) " +
-          "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
-          "file_status = 'missing_on_drive', verified_at = EXCLUDED.verified_at",
-        [input.trackedSeasonId, input.episodeCode, input.storageId, input.verifiedAt, input.verifiedAt],
-      );
     });
+    return changed;
+  }
+
+  async verifyCopyStatus(expected: EpisodeCopy, status: EpisodeCopyFileStatus, verifiedAt: string, nextFileIds?: readonly string[]): Promise<boolean> {
+    await this.ensureSchema();
+    const updated = nextFileIds?.length
+      ? await this.pool.query(
+          "UPDATE episode_copies SET file_status=$1, verified_at=$2, file_ids=$11::jsonb WHERE tracked_season_id=$3 AND episode_code=$4 AND storage_id=$5 " +
+          "AND file_ids=$6::jsonb AND run_id=$7 AND recorded_at=$8 AND file_status=$9 AND verified_at IS NOT DISTINCT FROM $10",
+          [status, verifiedAt, expected.trackedSeasonId, expected.episodeCode, expected.storageId, JSON.stringify(expected.fileIds),
+            expected.runId, expected.recordedAt, expected.fileStatus ?? "present", expected.verifiedAt ?? null, JSON.stringify([...nextFileIds])],
+        )
+      : await this.pool.query(
+          "UPDATE episode_copies SET file_status=$1, verified_at=$2 WHERE tracked_season_id=$3 AND episode_code=$4 AND storage_id=$5 " +
+          "AND file_ids=$6::jsonb AND run_id=$7 AND recorded_at=$8 AND file_status=$9 AND verified_at IS NOT DISTINCT FROM $10",
+          [status, verifiedAt, expected.trackedSeasonId, expected.episodeCode, expected.storageId, JSON.stringify(expected.fileIds),
+            expected.runId, expected.recordedAt, expected.fileStatus ?? "present", expected.verifiedAt ?? null],
+        );
+    return updated.rowCount === 1;
   }
 
   async setEpisodeCopyFileStatus(input: {
@@ -1893,7 +2543,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   async listEpisodeCopies(trackedSeasonId: string): Promise<EpisodeCopy[]> {
     await this.ensureSchema();
     const result = await this.pool.query<PgEpisodeCopyRow>(
-      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
+      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source " +
         "FROM episode_copies WHERE tracked_season_id = $1 ORDER BY episode_code, storage_id",
       [trackedSeasonId],
     );
@@ -1904,7 +2554,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     if (trackedSeasonIds.length === 0) return [];
     await this.ensureSchema();
     const result = await this.pool.query<PgEpisodeCopyRow>(
-      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
+      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source " +
         "FROM episode_copies WHERE tracked_season_id = ANY($1::text[]) ORDER BY tracked_season_id, episode_code, storage_id",
       [[...trackedSeasonIds]],
     );
@@ -1914,11 +2564,12 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   async upsertPlaybackProgress(entry: PlaybackProgress): Promise<void> {
     await this.ensureSchema();
     await this.pool.query(
-      "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at) " +
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) " +
+      "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at) " +
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) " +
         "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET " +
         "position_ticks = EXCLUDED.position_ticks, duration_ticks = EXCLUDED.duration_ticks, " +
-        "played = EXCLUDED.played, play_count = EXCLUDED.play_count, last_played_at = EXCLUDED.last_played_at",
+        "played = EXCLUDED.played, play_count = EXCLUDED.play_count, last_played_at = EXCLUDED.last_played_at, reset_at = " +
+        "CASE WHEN $12::boolean THEN EXCLUDED.reset_at ELSE playback_progress.reset_at END",
       [
         entry.accountId,
         Math.trunc(entry.tmdbId),
@@ -1930,8 +2581,303 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         Boolean(entry.played),
         Math.max(0, Math.trunc(entry.playCount)),
         entry.lastPlayedAt,
+        entry.resetAt ?? null,
+        entry.resetAt !== undefined,
       ],
     );
+  }
+
+  async commitPlaybackReport(report: PlaybackReportWriteInput): Promise<PlaybackReportResult> {
+    await this.ensureSchema();
+    const wkey = normalizePlaybackWriterKey(report.item);
+    const session = playbackReportSessionId(report);
+    return this.withTransaction(async (client) => {
+      // Lock/serialize writer state per canonical item key even before the first row exists.
+      // Shared title lock + exclusive item lock avoids deadlocks with title-level invalidation and sync projection.
+      const titleKey = playbackTitleLockKey(wkey.accountId, wkey.mediaNamespace, wkey.tmdbId);
+      const itemKey = playbackItemLockKey(wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber);
+      await acquirePlaybackLocks(client, new Map([[titleKey, "shared"]]), [itemKey]);
+      const writerRes = await client.query<{
+        account_id: string; media_namespace: "movie" | "tv"; tmdb_id: number; season_number: number; episode_number: number;
+        source: "web" | "emby"; session_id: string; generation: string | number; last_order: string | number | null;
+        terminal: boolean; resumed: boolean; last_receipt_json: string | null; updated_at: string;
+      }>(
+        "SELECT account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at " +
+          "FROM playback_writers WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND season_number = $4 AND episode_number = $5 FOR UPDATE",
+        [wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber],
+      );
+      const wRow = writerRes.rows[0];
+      const writer: PlaybackWriterRecord | null = wRow
+        ? {
+            accountId: wRow.account_id,
+            mediaNamespace: wRow.media_namespace,
+            tmdbId: Number(wRow.tmdb_id),
+            seasonNumber: Number(wRow.season_number),
+            episodeNumber: Number(wRow.episode_number),
+            source: wRow.source,
+            sessionId: wRow.session_id,
+            generation: Number(wRow.generation),
+            lastOrder: wRow.last_order === null ? null : Number(wRow.last_order),
+            terminal: Boolean(wRow.terminal),
+            resumed: Boolean(wRow.resumed),
+            lastReceiptJson: wRow.last_receipt_json,
+            updatedAt: wRow.updated_at,
+          }
+        : null;
+      let sessionState: PlaybackWriterSessionRecord | null = null;
+      if (session !== undefined) {
+        const sRes = await client.query<{
+          account_id: string; media_namespace: "movie" | "tv"; tmdb_id: number; season_number: number; episode_number: number;
+          source: "web" | "emby"; session_id: string; generation: string | number; last_order: string | number | null;
+          terminal: boolean; resumed: boolean; retired: boolean; updated_at: string;
+        }>(
+          "SELECT account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, retired, updated_at " +
+            "FROM playback_writer_sessions WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND season_number = $4 AND episode_number = $5 AND source = $6 AND session_id = $7 FOR UPDATE",
+          [wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber, report.source, session],
+        );
+        const sRow = sRes.rows[0];
+        if (sRow) {
+          sessionState = {
+            accountId: sRow.account_id,
+            mediaNamespace: sRow.media_namespace,
+            tmdbId: Number(sRow.tmdb_id),
+            seasonNumber: Number(sRow.season_number),
+            episodeNumber: Number(sRow.episode_number),
+            source: sRow.source,
+            sessionId: sRow.session_id,
+            generation: Number(sRow.generation),
+            lastOrder: sRow.last_order === null ? null : Number(sRow.last_order),
+            terminal: Boolean(sRow.terminal),
+            resumed: Boolean(sRow.resumed),
+            retired: Boolean(sRow.retired),
+            updatedAt: sRow.updated_at,
+          };
+        }
+      }
+      const pRes = await client.query<PgPlaybackProgressRow>(
+        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
+          "FROM playback_progress WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4 AND episode_number = $5 FOR UPDATE",
+        [report.item.accountId, wkey.tmdbId, report.item.mediaType, wkey.seasonNumber, wkey.episodeNumber],
+      );
+      const existing = pRes.rows[0] ? mapPgPlaybackProgressRow(pRes.rows[0]) : null;
+      const decision = evaluatePlaybackReportDecision({ report, existing, writer, sessionState });
+      if (decision.upsertRow) {
+        const entry = decision.upsertRow;
+        await client.query(
+          "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at) " +
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) " +
+            "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET " +
+            "position_ticks = EXCLUDED.position_ticks, duration_ticks = EXCLUDED.duration_ticks, " +
+            "played = EXCLUDED.played, play_count = EXCLUDED.play_count, last_played_at = EXCLUDED.last_played_at, reset_at = " +
+            "CASE WHEN $12::boolean THEN EXCLUDED.reset_at ELSE playback_progress.reset_at END",
+          [
+            entry.accountId,
+            Math.trunc(entry.tmdbId),
+            entry.mediaType,
+            Math.trunc(entry.seasonNumber),
+            Math.trunc(entry.episodeNumber),
+            Math.max(0, Math.trunc(entry.positionTicks)),
+            Math.max(0, Math.trunc(entry.durationTicks)),
+            Boolean(entry.played),
+            Math.max(0, Math.trunc(entry.playCount)),
+            entry.lastPlayedAt,
+            entry.resetAt ?? null,
+            entry.resetAt !== undefined,
+          ],
+        );
+      }
+      if (decision.retirePendingSessions) {
+        await client.query(
+          "UPDATE playback_writer_sessions SET retired = true, updated_at = $6 " +
+            "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND season_number = $4 AND episode_number = $5 " +
+            "AND retired = false AND generation = 0",
+          [
+            wkey.accountId,
+            wkey.mediaNamespace,
+            wkey.tmdbId,
+            wkey.seasonNumber,
+            wkey.episodeNumber,
+            report.now,
+          ],
+        );
+      }
+      for (const s of [decision.retiredSession, decision.nextSession]) {
+        if (!s) continue;
+        await client.query(
+          "INSERT INTO playback_writer_sessions (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, retired, updated_at) " +
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id) DO UPDATE SET " +
+            "generation = EXCLUDED.generation, last_order = EXCLUDED.last_order, terminal = EXCLUDED.terminal, resumed = EXCLUDED.resumed, retired = EXCLUDED.retired, updated_at = EXCLUDED.updated_at",
+          [s.accountId, s.mediaNamespace, s.tmdbId, s.seasonNumber, s.episodeNumber, s.source, s.sessionId, s.generation, s.lastOrder, s.terminal, s.resumed, s.retired, s.updatedAt],
+        );
+      }
+      if (decision.nextWriter) {
+        const w = decision.nextWriter;
+        await client.query(
+          "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+            "source = EXCLUDED.source, session_id = EXCLUDED.session_id, generation = EXCLUDED.generation, last_order = EXCLUDED.last_order, " +
+            "terminal = EXCLUDED.terminal, resumed = EXCLUDED.resumed, last_receipt_json = EXCLUDED.last_receipt_json, updated_at = EXCLUDED.updated_at",
+          [w.accountId, w.mediaNamespace, w.tmdbId, w.seasonNumber, w.episodeNumber, w.source, w.sessionId, w.generation, w.lastOrder, w.terminal, w.resumed, w.lastReceiptJson, w.updatedAt],
+        );
+      }
+      return decision.result;
+    });
+  }
+
+  async invalidatePlaybackWriters(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    seasonNumber?: number;
+    episodeNumber?: number;
+    now: string;
+  }): Promise<void> {
+    await this.ensureSchema();
+    const isMovie = input.mediaType === "movie";
+    const ns: "movie" | "tv" = isMovie ? "movie" : "tv";
+    const tmdbId = Math.trunc(input.tmdbId);
+    const sNum = isMovie ? 1 : input.seasonNumber === undefined ? undefined : Math.trunc(input.seasonNumber);
+    const eNum = isMovie ? 1 : input.episodeNumber === undefined ? undefined : Math.trunc(input.episodeNumber);
+    const hasExactItem = sNum !== undefined && eNum !== undefined;
+    const titleKey = playbackTitleLockKey(input.accountId, ns, tmdbId);
+    const clauses = ["account_id = $1", "media_namespace = $2", "tmdb_id = $3"];
+    const filterParams: Array<string | number> = [input.accountId, ns, tmdbId];
+    if (sNum !== undefined) {
+      filterParams.push(sNum);
+      clauses.push(`season_number = $${filterParams.length}`);
+    }
+    if (eNum !== undefined) {
+      filterParams.push(eNum);
+      clauses.push(`episode_number = $${filterParams.length}`);
+    }
+    const whereSql = clauses.join(" AND ");
+    const nowParam = `$${filterParams.length + 1}`;
+    await this.withTransaction(async (client) => {
+      if (hasExactItem) {
+        const itemKey = playbackItemLockKey(input.accountId, ns, tmdbId, sNum, eNum);
+        await acquirePlaybackLocks(client, new Map([[titleKey, "shared"]]), [itemKey]);
+        await client.query(
+          `UPDATE playback_writer_sessions SET retired = true, updated_at = ${nowParam} WHERE ${whereSql} AND retired = false`,
+          [...filterParams, input.now],
+        );
+        await client.query(
+          "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+            "VALUES ($1, $2, $3, $4, $5, 'web', '', 1, NULL, true, false, NULL, $6) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+            "session_id = '', generation = playback_writers.generation + 1, last_order = NULL, terminal = true, resumed = false, updated_at = EXCLUDED.updated_at",
+          [input.accountId, ns, tmdbId, sNum, eNum, input.now],
+        );
+      } else {
+        await acquirePlaybackLocks(client, new Map([[titleKey, "exclusive"]]), []);
+        await client.query(
+          `UPDATE playback_writer_sessions SET retired = true, updated_at = ${nowParam} WHERE ${whereSql} AND retired = false`,
+          [...filterParams, input.now],
+        );
+        await client.query(
+          `UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = true, resumed = false, updated_at = ${nowParam} WHERE ${whereSql}`,
+          [...filterParams, input.now],
+        );
+      }
+    });
+  }
+
+  async markTitlePlaybackProgress(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    played: boolean;
+    targets?: ReadonlyArray<{ seasonNumber: number; episodeNumber: number }>;
+    now: string;
+  }): Promise<{ changed: boolean }> {
+    await this.ensureSchema();
+    const tmdbId = Math.trunc(input.tmdbId);
+    const isMovie = input.mediaType === "movie";
+    const ns: "movie" | "tv" = isMovie ? "movie" : "tv";
+    const titleKey = playbackTitleLockKey(input.accountId, ns, tmdbId);
+    let changed = false;
+    await this.withTransaction(async (client) => {
+      await acquirePlaybackLocks(client, new Map([[titleKey, "exclusive"]]), []);
+      const existingRes = await client.query<PgPlaybackProgressRow>(
+        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
+          `FROM playback_progress WHERE account_id = $1 AND tmdb_id = $2 AND ${isMovie ? "media_type = 'movie'" : "media_type != 'movie'"} FOR UPDATE`,
+        [input.accountId, tmdbId],
+      );
+      const existingRows = existingRes.rows.map(mapPgPlaybackProgressRow);
+
+      if (!input.played) {
+        for (const row of existingRows) {
+          if (!row.played && row.positionTicks === 0 && !row.lastPlayedAt) continue;
+          changed = true;
+          await client.query(
+            "UPDATE playback_progress SET position_ticks = 0, played = false, last_played_at = $6 " +
+              "WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4 AND episode_number = $5",
+            [input.accountId, tmdbId, row.mediaType, row.seasonNumber, row.episodeNumber, input.now],
+          );
+        }
+        await client.query(
+          "UPDATE playback_writer_sessions SET retired = true, updated_at = $4 " +
+            "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND retired = false",
+          [input.accountId, ns, tmdbId, input.now],
+        );
+        await client.query(
+          "UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = true, resumed = false, updated_at = $4 " +
+            "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3",
+          [input.accountId, ns, tmdbId, input.now],
+        );
+        return;
+      }
+
+      const targets = isMovie
+        ? [{ seasonNumber: 1, episodeNumber: 1 }]
+        : input.targets && input.targets.length > 0
+          ? input.targets
+          : [{ seasonNumber: 1, episodeNumber: 1 }];
+      const existingMap = new Map(existingRows.map((r) => [`${r.seasonNumber}:${r.episodeNumber}`, r]));
+      const touched = new Set<string>();
+      for (const t of targets) {
+        const sNum = Math.trunc(t.seasonNumber);
+        const eNum = Math.trunc(t.episodeNumber);
+        const prev = existingMap.get(`${sNum}:${eNum}`);
+        changed = true;
+        await client.query(
+          "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at) " +
+            "VALUES ($1, $2, $3, $4, $5, 0, $6, true, $7, $8, NULL) " +
+            "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET " +
+            "position_ticks = 0, duration_ticks = EXCLUDED.duration_ticks, played = true, play_count = EXCLUDED.play_count, last_played_at = EXCLUDED.last_played_at",
+          [input.accountId, tmdbId, input.mediaType, sNum, eNum, prev?.durationTicks ?? 0, prev?.played ? prev.playCount : (prev?.playCount ?? 0) + 1, input.now],
+        );
+        await client.query(
+          "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+            "VALUES ($1, $2, $3, $4, $5, 'web', '', 1, NULL, true, false, NULL, $6) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+            "session_id = '', generation = playback_writers.generation + 1, last_order = NULL, terminal = true, resumed = false, updated_at = EXCLUDED.updated_at",
+          [input.accountId, ns, tmdbId, sNum, eNum, input.now],
+        );
+        touched.add(`${sNum}:${eNum}`);
+      }
+      await client.query(
+        "UPDATE playback_writer_sessions SET retired = true, updated_at = $4 " +
+          "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND retired = false",
+        [input.accountId, ns, tmdbId, input.now],
+      );
+      const otherWriters = await client.query<{ season_number: number | string; episode_number: number | string }>(
+        "SELECT season_number, episode_number FROM playback_writers WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3",
+        [input.accountId, ns, tmdbId],
+      );
+      for (const w of otherWriters.rows) {
+        const sNum = Number(w.season_number);
+        const eNum = Number(w.episode_number);
+        if (touched.has(`${sNum}:${eNum}`)) continue;
+        await client.query(
+          "UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = true, resumed = false, updated_at = $6 " +
+            "WHERE account_id = $1 AND media_namespace = $2 AND tmdb_id = $3 AND season_number = $4 AND episode_number = $5",
+          [input.accountId, ns, tmdbId, sNum, eNum, input.now],
+        );
+      }
+    });
+    return { changed };
   }
 
   async getPlaybackProgress(input: {
@@ -1943,7 +2889,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   }): Promise<PlaybackProgress | null> {
     await this.ensureSchema();
     const result = await this.pool.query<PgPlaybackProgressRow>(
-      "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at " +
+      "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
         "FROM playback_progress WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4 AND episode_number = $5",
       [
         input.accountId,
@@ -1973,7 +2919,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       clauses.push(`tmdb_id = $${params.length}`);
     }
     const result = await this.pool.query<PgPlaybackProgressRow>(
-      "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at " +
+      "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
         `FROM playback_progress WHERE ${clauses.join(" AND ")} ORDER BY last_played_at DESC`,
       params,
     );
@@ -2088,6 +3034,12 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       );
   }
 
+  async listAllLocalSubtitles(accountId: string): Promise<LocalSubtitle[]> {
+    await this.ensureSchema();
+    const { rows } = await this.pool.query<PgLocalSubtitleRow>("SELECT * FROM local_subtitles WHERE account_id = $1 ORDER BY created_at ASC, id ASC", [accountId]);
+    return rows.map(mapPgLocalSubtitleRow);
+  }
+
   async getLocalSubtitleById(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
     await this.ensureSchema();
     const result = await this.pool.query<PgLocalSubtitleRow>(
@@ -2106,6 +3058,30 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       [input.accountId, input.id],
     );
     return result.rows[0] ? mapPgLocalSubtitleRow(result.rows[0]) : null;
+  }
+
+  async listTitlesMissingGenreIndex(accountId: string): Promise<GenreIndexTarget[]> {
+    await this.ensureSchema();
+    const result = await this.pool.query<GenreIndexTarget>(`
+      SELECT t.id, t.payload->>'type' AS type, t.payload->'tmdbId' AS "tmdbId" FROM media_titles t
+      WHERE NOT (t.payload ? 'genres') AND t.id IN (
+        SELECT media_title_id FROM tracked_seasons WHERE account_id = $1 AND id NOT LIKE 'staging-janitor%'
+      ) ORDER BY t.id`, [accountId]);
+    return result.rows;
+  }
+
+  async compareAndSetTitleGenres(input: GenreIndexFill): Promise<boolean> {
+    const genres = normalizeGenreIds(input.genres);
+    if (!genres) return false;
+    await this.ensureSchema();
+    const result = await this.pool.query(`
+      UPDATE media_titles t SET payload = jsonb_set(t.payload, '{genres}', $5::jsonb)
+      WHERE t.id = $1 AND t.payload->>'type' = $2 AND t.payload->'tmdbId' = $3::jsonb
+        AND NOT (t.payload ? 'genres') AND EXISTS (
+          SELECT 1 FROM tracked_seasons s WHERE s.media_title_id = t.id AND s.account_id = $4
+            AND s.id NOT LIKE 'staging-janitor%'
+        )`, [input.id, input.type, json(input.tmdbId), input.accountId, json(genres)]);
+    return result.rowCount === 1;
   }
 
   async getTmdbEnrichment(input: {
@@ -2170,9 +3146,11 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       tmdb_id: number | string;
       season_number: number | string;
       status: string | null;
+      broadcast_checked: boolean;
+      genre_ids: unknown;
       fetched_at: string;
     }>(
-      `SELECT tmdb_kind, tmdb_id, season_number, CASE WHEN jsonb_typeof(payload->'status') = 'string' THEN payload->>'status' ELSE NULL END AS status, fetched_at ` +
+      `SELECT tmdb_kind, tmdb_id, season_number, CASE WHEN jsonb_typeof(payload->'status') = 'string' THEN payload->>'status' ELSE NULL END AS status, payload ? 'lastEpisodeToAir' AS broadcast_checked, payload->'genreIds' AS genre_ids, fetched_at ` +
         `FROM tmdb_enrichment_cache WHERE (${clauses.join(" OR ")}) AND (` +
         `(season_number = 0 AND jsonb_typeof(payload->'genres') = 'array' AND jsonb_typeof(payload->'studios') = 'array' AND jsonb_typeof(payload->'people') = 'array' AND (payload->'status' IS NULL OR jsonb_typeof(payload->'status') = 'string')) ` +
         `OR (season_number > 0 AND tmdb_kind = 'tv' AND jsonb_typeof(payload->'episodes') = 'array' AND jsonb_typeof(payload->'seasonNumber') = 'number' AND payload->'seasonNumber' = to_jsonb(season_number))` +
@@ -2185,11 +3163,14 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       const tmdbId = Number(row.tmdb_id);
       const seasonNumber = Number(row.season_number);
       if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) continue;
+      const genreIds = seasonNumber === 0 && normalizeGenreIds(row.genre_ids);
       out.push({
+        ...(genreIds ? { genreIds } : {}),
         tmdbKind: row.tmdb_kind,
         tmdbId,
         seasonNumber,
         ...(row.status ? { status: String(row.status) } : {}),
+        ...(row.broadcast_checked ? { broadcastChecked: true } : {}),
         fetchedAt: String(row.fetched_at),
       });
     }
@@ -2210,6 +3191,451 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     );
   }
 
+  async appendMuseMessage(entry: MuseMessageRecord): Promise<void> {
+    if (entry.role !== "user" && entry.role !== "assistant") {
+      throw new Error(`Invalid Muse message role: ${String(entry.role)}`);
+    }
+    if (entry.channel !== "web" && entry.channel !== "telegram" && entry.channel !== "wechat") {
+      throw new Error(`Invalid Muse message channel: ${String(entry.channel)}`);
+    }
+    await this.ensureSchema();
+    await this.pool.query(
+      "INSERT INTO muse_messages (id, account_id, role, parts_json, channel, created_at) " +
+        "VALUES ($1, $2, $3, $4, $5, $6) " +
+        "ON CONFLICT (id) DO UPDATE SET parts_json = EXCLUDED.parts_json, channel = EXCLUDED.channel " +
+        "WHERE muse_messages.account_id = EXCLUDED.account_id AND muse_messages.role = EXCLUDED.role",
+      [entry.id, entry.accountId, entry.role, entry.partsJson, entry.channel, entry.createdAt],
+    );
+  }
+
+  async getMuseMessageById(accountId: string, messageId: string): Promise<MuseMessageRecord | null> {
+    await this.ensureSchema();
+    type Row = {
+      id: string;
+      account_id: string;
+      role: string;
+      parts_json: string;
+      channel: string;
+      created_at: string;
+    };
+    const res = await this.pool.query<Row>(
+      `SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages ` +
+        `WHERE id = $1 AND account_id = $2 AND ${MUSE_VALID_SQL_PREDICATE}`,
+      [messageId, accountId],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      id: row.id,
+      accountId: row.account_id,
+      role: row.role as MuseMessageRecord["role"],
+      partsJson: row.parts_json,
+      channel: row.channel as MuseMessageRecord["channel"],
+      createdAt: row.created_at,
+    };
+  }
+
+  async findMuseMessageByToolCallId(accountId: string, toolCallId: string): Promise<MuseMessageRecord | null> {
+    await this.ensureSchema();
+    type Row = {
+      id: string;
+      account_id: string;
+      role: string;
+      parts_json: string;
+      channel: string;
+      created_at: string;
+    };
+    const res = await this.pool.query<Row>(
+      `SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages ` +
+        `WHERE account_id = $1 AND role = 'assistant' AND ${MUSE_VALID_SQL_PREDICATE} AND strpos(parts_json, $2) > 0 ` +
+        `ORDER BY created_at DESC, id DESC`,
+      [accountId, toolCallId],
+    );
+    for (const row of res.rows) {
+      try {
+        const parsed = JSON.parse(row.parts_json) as unknown;
+        if (
+          Array.isArray(parsed) &&
+          parsed.some((p) => p && typeof p === "object" && (p as { toolCallId?: unknown }).toolCallId === toolCallId)
+        ) {
+          return {
+            id: row.id,
+            accountId: row.account_id,
+            role: row.role as MuseMessageRecord["role"],
+            partsJson: row.parts_json,
+            channel: row.channel as MuseMessageRecord["channel"],
+            createdAt: row.created_at,
+          };
+        }
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  async compareAndUpdateMuseMessageParts(
+    accountId: string,
+    messageId: string,
+    expectedPartsJson: string,
+    nextPartsJson: string,
+  ): Promise<boolean> {
+    await this.ensureSchema();
+    const res = await this.pool.query(
+      "UPDATE muse_messages SET parts_json = $1 WHERE id = $2 AND account_id = $3 AND parts_json = $4",
+      [nextPartsJson, messageId, accountId, expectedPartsJson],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async listMuseMessages(
+    accountId: string,
+    options?: {
+      limit?: number;
+      after?: { createdAt: string; id: string };
+      before?: { createdAt: string; id: string };
+    },
+  ): Promise<MuseMessageRecord[]> {
+    await this.ensureSchema();
+    const rawLimit = options?.limit;
+    const limit = Math.max(
+      1,
+      Math.min(500, typeof rawLimit === "number" && Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 60),
+    );
+    type Row = {
+      id: string;
+      account_id: string;
+      role: string;
+      parts_json: string;
+      channel: string;
+      created_at: string;
+    };
+    const validPredicate = MUSE_VALID_SQL_PREDICATE;
+    const result = options?.after
+      ? await this.pool.query<Row>(
+          "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
+            `WHERE account_id = $1 AND ${validPredicate} AND (created_at > $2 OR (created_at = $2 AND id > $3)) ` +
+            "ORDER BY created_at ASC, id ASC LIMIT $4",
+          [accountId, options.after.createdAt, options.after.id, limit],
+        )
+      : options?.before
+        ? await this.pool.query<Row>(
+            "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
+              "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
+              `WHERE account_id = $1 AND ${validPredicate} AND (created_at < $2 OR (created_at = $2 AND id < $3)) ` +
+              "ORDER BY created_at DESC, id DESC LIMIT $4" +
+              ") sub ORDER BY created_at ASC, id ASC",
+            [accountId, options.before.createdAt, options.before.id, limit],
+          )
+        : await this.pool.query<Row>(
+            "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
+              "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
+              `WHERE account_id = $1 AND ${validPredicate} ORDER BY created_at DESC, id DESC LIMIT $2` +
+              ") sub ORDER BY created_at ASC, id ASC",
+            [accountId, limit],
+          );
+    const out: MuseMessageRecord[] = [];
+    for (const row of result.rows) {
+      if (row.role !== "user" && row.role !== "assistant") continue;
+      if (row.channel !== "web" && row.channel !== "telegram" && row.channel !== "wechat") continue;
+      out.push({
+        id: String(row.id),
+        accountId: String(row.account_id),
+        role: row.role,
+        partsJson: String(row.parts_json),
+        channel: row.channel as MuseChannel,
+        createdAt: String(row.created_at),
+      });
+    }
+    return out;
+  }
+
+  async searchMuseMessages(
+    accountId: string,
+    query: string,
+    options?: { excludeMessageIds?: readonly string[]; limit?: number },
+  ): Promise<MuseMessageSearchHit[]> {
+    if (!accountId || accountId === "acct_unauthenticated") return [];
+    const tokens = parseMuseSearchTokens(query);
+    if (tokens.length === 0) return [];
+    await this.ensureSchema();
+
+    const limit = Math.min(20, Math.max(1, Math.floor(options?.limit ?? 8)));
+    const excludeIds = (options?.excludeMessageIds ?? []).filter(Boolean).slice(0, 200);
+    const excludeSet = new Set(excludeIds);
+    const params: unknown[] = [accountId];
+    const whereClauses = [`account_id = $1`, MUSE_VALID_SQL_PREDICATE];
+
+    if (excludeIds.length > 0) {
+      params.push(excludeIds);
+      whereClauses.push(`NOT (id = ANY($${params.length}::text[]))`);
+    }
+    for (const tok of tokens) {
+      params.push(`%${escapeSqlLike(tok)}%`);
+      whereClauses.push(`parts_json ILIKE $${params.length} ESCAPE '\\'`);
+    }
+    const scanCap = Math.min(200, Math.max(48, limit * 8));
+    params.push(scanCap);
+
+    const result = await this.pool.query<{
+      id: string;
+      role: string;
+      parts_json: string;
+      created_at: string;
+    }>(
+      `SELECT id, role, parts_json, created_at FROM muse_messages ` +
+        `WHERE ${whereClauses.join(" AND ")} ` +
+        `ORDER BY created_at DESC, id DESC LIMIT $${params.length}`,
+      params,
+    );
+
+    const hits: MuseMessageSearchHit[] = [];
+    for (const row of result.rows) {
+      if (row.role !== "user" && row.role !== "assistant") continue;
+      if (excludeSet.has(row.id)) continue;
+      const text = extractSearchableMuseMessageText(String(row.parts_json));
+      if (!matchesMuseSearchTokens(text, tokens)) continue;
+      hits.push({
+        id: String(row.id),
+        role: row.role,
+        snippet: buildMuseMessageSearchSnippet(text, tokens, 240),
+        createdAt: String(row.created_at),
+      });
+      if (hits.length >= limit) break;
+    }
+    return hits;
+  }
+
+  async deleteMuseMessage(accountId: string, messageId: string): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query("DELETE FROM muse_messages WHERE account_id = $1 AND id = $2", [
+      accountId,
+      messageId,
+    ]);
+  }
+
+  async clearMuseMessages(accountId: string): Promise<void> {
+    await this.ensureSchema();
+    await this.withTransaction(async (client) => {
+      // Ensure the per-account epoch row exists BEFORE FOR UPDATE so concurrent first-time
+      // clears and compactions serialize on the exact same locked row.
+      await client.query(
+        "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, '0') " +
+          "ON CONFLICT (account_id, key) DO NOTHING",
+        [accountId, MUSE_THREAD_EPOCH_SETTING_KEY],
+      );
+      const row = await client.query<{ value: string }>(
+        "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2 FOR UPDATE",
+        [accountId, MUSE_THREAD_EPOCH_SETTING_KEY],
+      );
+      await client.query("DELETE FROM muse_messages WHERE account_id = $1", [accountId]);
+      await client.query("DELETE FROM muse_threads WHERE account_id = $1", [accountId]);
+      const nextEpoch = String((Number(row.rows[0]?.value) || 0) + 1);
+      await client.query(
+        "UPDATE account_settings SET value = $3 WHERE account_id = $1 AND key = $2",
+        [accountId, MUSE_THREAD_EPOCH_SETTING_KEY, nextEpoch],
+      );
+    });
+  }
+
+  async getMuseThread(accountId: string): Promise<MuseThreadRecord | null> {
+    await this.ensureSchema();
+    const result = await this.pool.query<{
+      account_id: string;
+      summary: string;
+      compacted_through_id: string;
+      compacted_through_created_at: string;
+      last_prompt_tokens: number;
+      compacted_count: number;
+      updated_at: string;
+    }>(
+      "SELECT account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at FROM muse_threads WHERE account_id = $1",
+      [accountId],
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    return {
+      accountId: String(row.account_id),
+      summary: String(row.summary),
+      compactedThroughId: String(row.compacted_through_id),
+      ...(row.compacted_through_created_at
+        ? { compactedThroughCreatedAt: String(row.compacted_through_created_at) }
+        : {}),
+      ...(Number(row.last_prompt_tokens) > 0
+        ? { lastPromptTokens: Number(row.last_prompt_tokens) }
+        : {}),
+      compactedCount: Number(row.compacted_count) || 0,
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  async upsertMuseThread(entry: MuseThreadRecord): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query(
+      "INSERT INTO muse_threads (account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at) " +
+        "VALUES ($1, $2, $3, $4, $5, $6, $7) " +
+        "ON CONFLICT (account_id) DO UPDATE SET summary = EXCLUDED.summary, compacted_through_id = EXCLUDED.compacted_through_id, compacted_through_created_at = EXCLUDED.compacted_through_created_at, last_prompt_tokens = EXCLUDED.last_prompt_tokens, compacted_count = EXCLUDED.compacted_count, updated_at = EXCLUDED.updated_at",
+      [
+        entry.accountId,
+        entry.summary,
+        entry.compactedThroughId,
+        entry.compactedThroughCreatedAt ?? "",
+        entry.lastPromptTokens ?? 0,
+        entry.compactedCount,
+        entry.updatedAt,
+      ],
+    );
+  }
+
+  async compareAndUpsertMuseThread(
+    entry: MuseThreadRecord,
+    expectedCompactedThroughId: string | null,
+    expectedEpoch?: string | null,
+  ): Promise<boolean> {
+    await this.ensureSchema();
+    return this.withTransaction(async (client) => {
+      if (expectedEpoch !== undefined) {
+        await client.query(
+          "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, '0') " +
+            "ON CONFLICT (account_id, key) DO NOTHING",
+          [entry.accountId, MUSE_THREAD_EPOCH_SETTING_KEY],
+        );
+        const epochRow = await client.query<{ value: string }>(
+          "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2 FOR UPDATE",
+          [entry.accountId, MUSE_THREAD_EPOCH_SETTING_KEY],
+        );
+        const currentRaw = epochRow.rows[0]?.value ?? null;
+        const normCurrent = currentRaw && currentRaw !== "0" ? currentRaw : "0";
+        const normExpected = expectedEpoch && expectedEpoch !== "0" ? expectedEpoch : "0";
+        if (normCurrent !== normExpected) return false;
+      }
+      if (expectedCompactedThroughId === null) {
+        const res = await client.query(
+          "INSERT INTO muse_threads (account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at) " +
+            "VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (account_id) DO NOTHING",
+          [
+            entry.accountId,
+            entry.summary,
+            entry.compactedThroughId,
+            entry.compactedThroughCreatedAt ?? "",
+            entry.lastPromptTokens ?? 0,
+            entry.compactedCount,
+            entry.updatedAt,
+          ],
+        );
+        return Number(res.rowCount ?? 0) === 1;
+      }
+      const res = await client.query(
+        "UPDATE muse_threads SET summary = $1, compacted_through_id = $2, compacted_through_created_at = $3, last_prompt_tokens = $4, compacted_count = $5, updated_at = $6 " +
+          "WHERE account_id = $7 AND compacted_through_id = $8",
+        [
+          entry.summary,
+          entry.compactedThroughId,
+          entry.compactedThroughCreatedAt ?? "",
+          entry.lastPromptTokens ?? 0,
+          entry.compactedCount,
+          entry.updatedAt,
+          entry.accountId,
+          expectedCompactedThroughId,
+        ],
+      );
+      return Number(res.rowCount ?? 0) === 1;
+    });
+  }
+
+  async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query(
+      "INSERT INTO muse_spaces (id, account_id, slug, title, kind, spec_json, pinned, status, updated_at) " +
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) " +
+        "ON CONFLICT (account_id, slug) DO UPDATE SET " +
+        "title = EXCLUDED.title, kind = EXCLUDED.kind, spec_json = EXCLUDED.spec_json, " +
+        "pinned = EXCLUDED.pinned, status = EXCLUDED.status, updated_at = EXCLUDED.updated_at",
+      [
+        entry.id,
+        entry.accountId,
+        entry.slug,
+        entry.title,
+        entry.kind,
+        entry.specJson,
+        Boolean(entry.pinned),
+        entry.status,
+        entry.updatedAt,
+      ],
+    );
+  }
+
+  async listMuseSpaces(accountId: string): Promise<MuseSpaceRecord[]> {
+    await this.ensureSchema();
+    const result = await this.pool.query<{
+      id: string;
+      account_id: string;
+      slug: string;
+      title: string;
+      kind: string;
+      spec_json: string;
+      pinned: boolean;
+      status: string;
+      updated_at: string;
+    }>(
+      "SELECT id, account_id, slug, title, kind, spec_json, pinned, status, updated_at " +
+        "FROM muse_spaces WHERE account_id = $1 ORDER BY pinned DESC, updated_at DESC",
+      [accountId],
+    );
+    return result.rows.map((row) => ({
+      id: String(row.id),
+      accountId: String(row.account_id),
+      slug: String(row.slug),
+      title: String(row.title),
+      kind: normalizeMuseSpaceKind(row.kind),
+      specJson: String(row.spec_json),
+      pinned: Boolean(row.pinned),
+      status: row.status === "archived" ? "archived" : "active",
+      updatedAt: String(row.updated_at),
+    }));
+  }
+
+  async deleteMuseSpace(accountId: string, slug: string): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query("DELETE FROM muse_spaces WHERE account_id = $1 AND slug = $2", [accountId, slug]);
+  }
+
+  async upsertUserMemory(entry: UserMemoryRecord): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query(
+      "INSERT INTO user_memories (id, account_id, key, content, updated_at) " +
+        "VALUES ($1, $2, $3, $4, $5) " +
+        "ON CONFLICT (account_id, key) DO UPDATE SET content = EXCLUDED.content, updated_at = EXCLUDED.updated_at",
+      [entry.id, entry.accountId, entry.key, entry.content, entry.updatedAt],
+    );
+  }
+
+  async listUserMemories(accountId: string): Promise<UserMemoryRecord[]> {
+    await this.ensureSchema();
+    const result = await this.pool.query<{
+      id: string;
+      account_id: string;
+      key: string;
+      content: string;
+      updated_at: string;
+    }>(
+      "SELECT id, account_id, key, content, updated_at FROM user_memories WHERE account_id = $1 ORDER BY updated_at DESC",
+      [accountId],
+    );
+    return result.rows.map((row) => ({
+      id: String(row.id),
+      accountId: String(row.account_id),
+      key: String(row.key),
+      content: String(row.content),
+      updatedAt: String(row.updated_at),
+    }));
+  }
+
+  async deleteUserMemory(accountId: string, key: string): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query("DELETE FROM user_memories WHERE account_id = $1 AND key = $2", [accountId, key]);
+  }
+
   async obtainedEpisodesForSeason(
     trackedSeasonId: string,
     accountId: string = DEFAULT_ACCOUNT_ID,
@@ -2223,7 +3649,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       "SELECT e.connected_storage_id AS connected_storage_id, e.payload AS payload " +
         "FROM episode_states e " +
         "JOIN tracked_seasons ts ON e.tracked_season_id = ts.id AND e.connected_storage_id = ts.connected_storage_id " +
-        "WHERE e.tracked_season_id = $1 AND ts.account_id = $2",
+        "WHERE e.tracked_season_id = $1 AND ts.account_id = $2 " +
+        `ORDER BY (ts.payload->>'latestAiredEpisode')::int DESC NULLS LAST, e.connected_storage_id COLLATE "C"`,
       [trackedSeasonId, accountId],
     );
     const byDrive = new Map<string, EpisodeState[]>();
@@ -2269,14 +3696,14 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     );
   }
 
-  async listDeadLinkKeys(options?: { now?: string }): Promise<string[]> {
+  async listDeadLinkKeys(options?: { now?: string; permanentOnly?: boolean }): Promise<string[]> {
     await this.ensureSchema();
     // Permanent deaths (expires_at NULL) always filter; soft ones only until their
     // own expiry (so an unresolvable magnet's longer TTL is honored per-record).
     const now = options?.now ?? new Date().toISOString();
     const result = await this.pool.query(
       "SELECT key FROM dead_links WHERE expires_at IS NULL OR expires_at > $1",
-      [now],
+      [options?.permanentOnly ? null : now],
     );
     return result.rows.map((row) => String(row.key));
   }
@@ -2372,6 +3799,26 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return false;
   }
 
+  async listCuePosterPaths(accountId: string) {
+    await this.ensureSchema();
+    const result = await this.pool.query<{ path: string }>(`
+      SELECT DISTINCT t.payload->>'posterPath' AS path FROM media_titles t
+      JOIN tracked_seasons s ON s.media_title_id = t.id
+      WHERE s.account_id = $1 AND s.id NOT LIKE 'staging-janitor%' AND t.payload->>'posterPath' <> ''
+      ORDER BY path LIMIT $2`, [accountId, CUE_POSTER_PREVIEW_LIMIT]);
+    return result.rows.map(row => row.path);
+  }
+
+  async listAgentMemoryWorks(accountId: string) {
+    await this.ensureSchema();
+    const result = await this.pool.query<{ key: string; title: string | null; count: number }>(`
+      SELECT m.title_key AS key, t.payload->>'title' AS title, count(*)::integer AS count
+      FROM agent_memories m LEFT JOIN media_titles t ON t.id = m.title_key
+      WHERE m.account_id = $1 AND m.scope = 'title'
+      GROUP BY m.title_key, t.payload->>'title' ORDER BY max(m.updated_at) DESC, m.title_key`, [accountId]);
+    return result.rows;
+  }
+
   async getMediaTitleName(titleKey: string): Promise<string | null> {
     await this.ensureSchema();
     const result = await this.pool.query<{ title: string | null }>("SELECT payload->>'title' AS title FROM media_titles WHERE id = $1", [titleKey]);
@@ -2416,6 +3863,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
 
   // ---- user requests (see user-requests.ts)
   async createUserMessage(input: Parameters<UserRequestStore["createUserMessage"]>[0]): Promise<UserMessage> {
+    const id = input.id?.trim() || `msg_${globalThis.crypto.randomUUID()}`;
     return this.withTransaction(async (client) => {
       // The EXISTS sees only the statement snapshot, so on its own a claim committing
       // concurrently could leave this message non-urgent (harmless: it would wait for
@@ -2423,11 +3871,26 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       await lockUserMessageWork(client, input);
       const result = await client.query<UserMessageRow>(
         "INSERT INTO user_messages (id, account_id, drive, title_key, body, episode_tags, status, urgent, run_id, reply, created_at, updated_at, processed_at) " +
-          "VALUES ($1, $2, $3, $4, $5, $6, 'pending', EXISTS (SELECT 1 FROM user_messages WHERE account_id = $2 AND drive = $3 AND title_key = $4 AND status = 'processing'), NULL, NULL, $7, $7, NULL) RETURNING *",
-        [`msg_${globalThis.crypto.randomUUID()}`, input.accountId, input.drive, input.titleKey, input.body, JSON.stringify(input.episodeTags), input.now],
+          "VALUES ($1, $2, $3, $4, $5, $6, 'pending', EXISTS (SELECT 1 FROM user_messages WHERE account_id = $2 AND drive = $3 AND title_key = $4 AND status = 'processing'), NULL, NULL, $7, $7, NULL) " +
+          "ON CONFLICT (id) DO NOTHING RETURNING *",
+        [id, input.accountId, input.drive, input.titleKey, input.body, JSON.stringify(input.episodeTags), input.now],
       );
-      return userMessageFromRow(result.rows[0]!);
+      // Read the winner in a separate statement, after any concurrent insert commits.
+      const row = result.rows[0] ?? (await client.query<UserMessageRow>(
+        "SELECT * FROM user_messages WHERE id = $1 AND account_id = $2 AND drive = $3 AND title_key = $4",
+        [id, input.accountId, input.drive, input.titleKey],
+      )).rows[0];
+      if (!row) throw new Error("User message ID is unavailable");
+      return userMessageFromRow(row);
     });
+  }
+
+  async getUserMessage(input: Parameters<UserRequestStore["getUserMessage"]>[0]): Promise<UserMessage | null> {
+    await this.ensureSchema();
+    const { rows } = await this.pool.query<UserMessageRow>(
+      "SELECT * FROM user_messages WHERE id = $1 AND account_id = $2", [input.id, input.accountId],
+    );
+    return rows[0] ? userMessageFromRow(rows[0]) : null;
   }
 
   async listUserMessages(scope: UserMessageScope): Promise<UserMessage[]> {
@@ -2783,7 +4246,15 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       snapshot.connectedStorageId ?? existing.rows[0]?.connected_storage_id ?? UNSCOPED_STORAGE;
     const writeSeasonState = options.runOnly !== true;
     if (writeSeasonState) {
-      await this.upsert(client, "media_titles", "(id, payload)", [snapshot.title.id, json(snapshot.title)], "$1, $2::jsonb");
+      const titleResult = await client.query<{ payload: MediaTitle }>(`INSERT INTO media_titles (id, payload) VALUES ($1, $2::jsonb)
+        ON CONFLICT (id) DO UPDATE SET payload = CASE
+          WHEN NOT (excluded.payload ? 'genres') AND jsonb_typeof(media_titles.payload->'genres') = 'array'
+          THEN jsonb_set(excluded.payload, '{genres}', media_titles.payload->'genres') ELSE excluded.payload END
+        RETURNING payload`,
+      [snapshot.title.id, json(withTitleGenres(snapshot.title))]);
+      if (titleResult.rows[0]?.payload) {
+        snapshot.title = titleResult.rows[0].payload;
+      }
       await this.upsertTrackedSeason(client, snapshot.season, accountId, connectedStorageId);
     }
     await this.upsertWorkflowRun(client, snapshot.workflowRun, accountId, connectedStorageId);
@@ -2860,19 +4331,6 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     );
   }
 
-  private async upsert(
-    client: PoolClient,
-    table: string,
-    columns: string,
-    params: unknown[],
-    placeholders: string,
-  ): Promise<void> {
-    await client.query(
-      `INSERT INTO ${table} ${columns} VALUES (${placeholders}) ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload`,
-      params,
-    );
-  }
-
   private async deleteWorkflowRunChildren(
     client: PoolClient,
     workflowRunId: string,
@@ -2908,6 +4366,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     for (const staleRun of staleRuns) {
       const expiredRun = expireWorkflowRun(staleRun, input.staleFinishedAt ?? snapshot.workflowRun.startedAt);
       await this.upsertWorkflowRun(client, expiredRun);
+      if (staleRun.repair) continue;
       await client.query(
         "DELETE FROM episode_states WHERE tracked_season_id = $1 AND connected_storage_id = $2",
         [snapshot.season.id, connectedStorageId],
@@ -3012,6 +4471,8 @@ interface PgEpisodeCopyRow {
   recorded_at: string;
   file_status: string | null;
   verified_at: string | null;
+  subtitle_files?: unknown;
+  binding_source?: string | null;
 }
 
 function mapPgEpisodeCopyRow(row: PgEpisodeCopyRow): EpisodeCopy {
@@ -3031,6 +4492,23 @@ function mapPgEpisodeCopyRow(row: PgEpisodeCopyRow): EpisodeCopy {
   if (row.verified_at) {
     out.verifiedAt = String(row.verified_at);
   }
+  const subtitleFiles = Array.isArray(row.subtitle_files)
+    ? row.subtitle_files.filter(
+        (f): f is { fileId: string; name: string; sizeBytes: number } =>
+          Boolean(f) && typeof f.fileId === "string" && typeof f.name === "string" && typeof f.sizeBytes === "number",
+      )
+    : [];
+  if (subtitleFiles.length > 0) {
+    out.subtitleFiles = subtitleFiles;
+  }
+  if (
+    row.binding_source === "agent" ||
+    row.binding_source === "explicit_name" ||
+    row.binding_source === "directory_mapper" ||
+    row.binding_source === "legacy"
+  ) {
+    out.bindingSource = row.binding_source;
+  }
   return out;
 }
 
@@ -3045,6 +4523,7 @@ interface PgPlaybackProgressRow {
   played: boolean;
   play_count: number | string;
   last_played_at: string;
+  reset_at: string | null;
 }
 
 function mapPgPlaybackProgressRow(row: PgPlaybackProgressRow): PlaybackProgress {
@@ -3059,6 +4538,7 @@ function mapPgPlaybackProgressRow(row: PgPlaybackProgressRow): PlaybackProgress 
     played: Boolean(row.played),
     playCount: Number(row.play_count),
     lastPlayedAt: String(row.last_played_at),
+    ...(row.reset_at == null ? {} : { resetAt: row.reset_at }),
   };
 }
 

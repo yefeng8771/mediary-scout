@@ -1,6 +1,6 @@
 /**
  * Dead-link identity + detection. A "dead link" is a resource (115 share or
- * magnet) we have PROVEN cannot give us the file — so PanSou results matching a
+ * magnet) we have PROVEN cannot give us the file — so search results matching a
  * dead key are filtered out before the agent ever sees them, and we never burn a
  * transfer on them again. Recording must be CONSERVATIVE: a false positive hides
  * a real resource forever, so we only record on deterministic death signals.
@@ -55,7 +55,7 @@ export interface DeadLinkStore {
   /** The keys to filter out of a search RIGHT NOW: every permanent dead-link plus
    *  every soft one still within its TTL. Expired soft links are omitted (the
    *  resource gets another chance). */
-  listDeadLinkKeys(options?: { now?: string }): Promise<string[]>;
+  listDeadLinkKeys(options?: { now?: string; permanentOnly?: boolean }): Promise<string[]>;
 }
 
 /** 光鸭 share death, from the EXECUTOR's loud messages (guangya-storage-executor):
@@ -73,7 +73,7 @@ const MAGNET_BTIH = /btih:([0-9a-fA-F]{40})/;
  * The stable identity for a resource url, used BOTH to record a dead link and to
  * match candidates against the dead set. A 115 share is keyed by its share code
  * (host / password / #fragment are irrelevant); a magnet by its lowercased 40-hex
- * infohash (junk PanSou glues on, e.g. a trailing "2160P", is ignored by the
+ * infohash (junk from search results, e.g. a trailing "2160P", is ignored by the
  * fixed-width match). Returns null for anything we cannot identify — we never key
  * the unknown.
  */
@@ -82,9 +82,15 @@ export function deadLinkKey(url: string): { key: string; kind: DeadLinkKind } | 
   if (share) {
     return { key: `115:${share.shareCode.toLowerCase()}`, kind: "pan115" };
   }
-  const magnet = url.match(MAGNET_BTIH);
-  if (magnet) {
-    return { key: `magnet:${magnet[1]!.toLowerCase()}`, kind: "magnet" };
+  const trimmed = url.trim();
+  if (/^magnet:/i.test(trimmed)) {
+    const query = /^magnet:\?([^#]*)/i.exec(trimmed)?.[1];
+    const btihParams = new URLSearchParams(query).getAll("xt").filter((xt) => /^urn:btih:/i.test(xt));
+    // Legacy fallback tolerates a trailing release label, but never guesses among
+    // multiple distinct BTIH parameters. Canonical parsing handles equivalent encodings.
+    if (new Set(btihParams.map((xt) => xt.toLowerCase())).size > 1) return null;
+    const magnet = (btihParams[0] ?? trimmed).match(MAGNET_BTIH);
+    return magnet ? { key: `magnet:${magnet[1]!.toLowerCase()}`, kind: "magnet" } : null;
   }
   // Same parser the executor transfers with — the whole path segment is the id.
   const guangya = parseGuangYaShareUrl(url);

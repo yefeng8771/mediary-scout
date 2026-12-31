@@ -9,6 +9,14 @@ at it.
 > Developer account. It cannot be produced on Linux/Windows (no code-signing, no
 > `.dmg` target, native modules must match the target ABI).
 
+## Desktop playback
+
+The desktop app starts an independent mpv window. Its Next server listens on loopback and serves short-lived, item-scoped playback URLs. The public Emby endpoints are disabled on desktop, including upgrades with the previous switch enabled. The Docker instance keeps the configurable Emby server.
+
+`npm run dist` verifies the upstream mpv 0.42.0 archive before packaging. macOS 15+ arm64 uses the complete app bundle with its own MoltenVK driver. Windows x64 uses `mpv.exe`. Older Macs can use a compatible system mpv. For a development launch, run `node apps/desktop/scripts/prepare-mpv.cjs` to stage the same player. The local archive cache lives in `apps/desktop/.player`. The build includes upstream notices in `bin/notices`.
+
+The desktop build and `afterPack` verify the Cinema script and the unmodified Geist Regular font bundled with Next.js under the SIL Open Font License. Icons are ASS paths in the Lua file. CJK text uses the system font provider. With the player staged, `npx vitest run apps/desktop/src/mpv-player.test.ts` exercises the real Lua bridge over loopback. Set `MEDIARY_MPV_WINDOW_TEST=1` on a graphical desktop to include the visible resize, drag and fade test.
+
 ## Layout that packaging relies on
 
 `resolveServerEntry` (in `src/server-launch.ts`) resolves the packaged server to:
@@ -22,6 +30,7 @@ at it.
 
 | from (relative to `apps/desktop`) | to (relative to `Contents/Resources`) | result |
 | --- | --- | --- |
+| `resources/cinema` | `cinema` | `mediary-osc.lua`, `fonts/Geist-Regular.ttf` and `Geist-OFL.txt` |
 | `../web/.next/standalone` | `app` | `app/apps/web/server.js`, `app/node_modules/…`, `app/packages/workflow/dist/…` |
 | `../web/.next/static` | `app/apps/web/.next/static` | static assets (not copied into standalone by Next) |
 | `../web/public` | `app/apps/web/public` | public assets |
@@ -42,6 +51,8 @@ npm run build:web
 
 Produces `apps/web/.next/standalone/apps/web/server.js` (plus a traced
 `node_modules`, including `better-sqlite3`).
+
+Also run `npm run build --workspace @media-track/desktop` to compile the main process and preload script.
 
 ### 3. ⚠️ Rebuild the BUNDLED better-sqlite3 for Electron's ABI (the key gotcha)
 

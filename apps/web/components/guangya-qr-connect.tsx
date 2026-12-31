@@ -1,9 +1,11 @@
 "use client";
 
-import { LoaderCircle, QrCode, RefreshCw } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Check, LoaderCircle, QrCode, RefreshCw } from "lucide-react";
+import { useState } from "react";
+import { LoginCode, useDriveQr, type LoginTarget } from "./drive-qr";
 import { useRouter } from "../lib/use-router";
 import { buildGuangYaQrContent } from "../lib/guangya-qr-content";
+import { Button } from "./ui/button";
 
 type Session = { deviceCode: string; userCode: string; verificationUrl: string; expiresIn: number; interval: number };
 
@@ -15,7 +17,7 @@ type Phase = "idle" | "loading" | "waiting" | "done" | "expired" | "error";
 const API = "/api/guangya/qrcode";
 
 function buttonIcon(phase: Phase) {
-  if (phase === "loading") return <LoaderCircle size={14} className="spin" aria-hidden />;
+  if (phase === "loading") return <LoaderCircle size={14} className="animate-spin" aria-hidden />;
   if (phase === "waiting" || phase === "expired") return <RefreshCw size={14} aria-hidden />;
   return <QrCode size={14} aria-hidden />;
 }
@@ -32,28 +34,19 @@ function buttonIcon(phase: Phase) {
  * service_ticket；光鸭直接给 access_token + refresh_token。轮询期服务端不收
  * 任何状态 —— deviceCode 由本组件持有并回传，多实例部署行为一致。
  */
-export function GuangYaQrConnect() {
+export function GuangYaQrConnect({ expected }: LoginTarget) {
   const router = useRouter();
   const [phase, setPhase] = useState<Phase>("idle");
   const [session, setSession] = useState<Session | null>(null);
   const [message, setMessage] = useState<string>("");
-  const generation = useRef(0);
-
-  // Stop the poll loop when the panel unmounts (user switched brand / left the
-  // page). Without this the loop keeps hitting the token endpoint until the
-  // device code's own 120s expiry. Same guard as the quark/uc component.
-  useEffect(() => {
-    return () => {
-      generation.current += 1;
-    };
-  }, []);
+  const begin = useDriveQr();
 
   async function start() {
-    const myGen = ++generation.current;
+    const signal = begin();
     setPhase("loading");
     setMessage("");
     try {
-      const res = await fetch(API, { method: "POST" });
+      const res = await fetch(API, { method: "POST", signal });
       const data = (await res.json()) as { ok: boolean; error?: string } & Partial<Session>;
       // userCode is required too: without it the QR resolves to a 404 in the
       // 光鸭 app (see buildGuangYaQrContent). Fail fast rather than render a
@@ -61,7 +54,7 @@ export function GuangYaQrConnect() {
       if (!data.ok || !data.deviceCode || !data.userCode || !data.verificationUrl) {
         throw new Error(data.error ?? "无法获取二维码");
       }
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
       const next: Session = {
         deviceCode: data.deviceCode,
         userCode: data.userCode,
@@ -71,29 +64,33 @@ export function GuangYaQrConnect() {
       };
       setSession(next);
       setPhase("waiting");
-      await pollLoop(next, myGen);
-    } catch (error) {
-      if (generation.current !== myGen) return;
+      await pollLoop(next, signal);
+    } catch {
+      if (signal.aborted) return;
       setPhase("error");
-      setMessage(error instanceof Error ? error.message : String(error));
+      setMessage("暂时无法生成二维码，请稍后再试。");
     }
   }
 
-  async function pollLoop(s: Session, myGen: number) {
+  async function pollLoop(s: Session, signal: AbortSignal) {
     // The server's own expires_in (120s) is authoritative; poll slightly past it
     // so a last-second approval is not missed.
     const deadline = Date.now() + (s.expiresIn + 5) * 1000;
     const waitMs = Math.max(1, s.interval) * 1000;
-    while (Date.now() < deadline && generation.current === myGen) {
+    while (Date.now() < deadline && !signal.aborted) {
       await new Promise((r) => setTimeout(r, waitMs));
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
 
       let status = "pending";
       let error: string | undefined;
       try {
         // This call also BINDS on approval — the device code is single-use, so
         // the exchange has to happen in the same request that observes it.
-        const res = await fetch(`${API}/status?deviceCode=${encodeURIComponent(s.deviceCode)}`);
+        const res = await fetch(`${API}/status`, {
+          method: "POST", signal,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deviceCode: s.deviceCode, expected }),
+        });
         const data = (await res.json()) as { ok: boolean; status?: string; error?: string };
         if (data.ok && data.status) {
           status = data.status;
@@ -104,9 +101,10 @@ export function GuangYaQrConnect() {
           error = data.error || "登录失败，请重新生成二维码";
         }
       } catch {
-        // network blip — keep polling
+        // The single-use code may already have been exchanged. Never redeem it twice.
+        error = "未收到确认结果，请先刷新网盘列表再重试。";
       }
-      if (generation.current !== myGen) return;
+      if (signal.aborted) return;
 
       if (error) {
         setPhase("error");
@@ -125,41 +123,47 @@ export function GuangYaQrConnect() {
         return;
       }
     }
-    if (generation.current === myGen) {
+    if (!signal.aborted) {
       setPhase("expired");
       setMessage("等待超时，请重新生成二维码。");
     }
   }
 
   return (
-    <div className="qr-connect">
-      <div className="qr-connect-controls">
-        <button
-          className="primary-button"
+    <div className="space-y-3.5">
+      <div className="flex flex-wrap items-center gap-3">
+        <Button
           type="button"
+          variant="primary"
+          size="sm"
+          className="h-10 px-4"
           onClick={start}
           disabled={phase === "loading"}
         >
           {buttonIcon(phase)}
           {phase === "idle" || phase === "done" ? "生成二维码" : "重新生成"}
-        </button>
+        </Button>
       </div>
-      <p className="qr-hint">
-        用光鸭 App 扫码登录；token 持久化到数据库，过期时自动续期（续期后自动保存）。
+      <p className="text-xs leading-relaxed text-[var(--m2-ink-2)]">
+        用光鸭 App 扫码连接，登录后即可直接播放与自动转存。
       </p>
       {session && phase === "waiting" ? (
-        <div className="qr-frame">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={`${API}/image?content=${encodeURIComponent(qrContent(session))}`}
-            alt="光鸭云盘登录二维码"
-          />
-          <span className={`qr-status ${phase}`}>用光鸭 App 扫码</span>
-        </div>
+        <LoginCode src={`${API}/image?content=${encodeURIComponent(qrContent(session))}`} alt="光鸭云盘登录二维码">
+          {"用光鸭 App 扫码"}
+        </LoginCode>
       ) : null}
       {message ? (
-        <p className="panel-note" style={{ marginTop: 10 }}>
-          {message}
+        <p
+          className={`flex items-center gap-1.5 text-xs leading-relaxed ${
+            phase === "done"
+              ? "font-medium text-[var(--m2-accent-text)]"
+              : phase === "expired"
+                ? "text-[var(--m2-warn)]"
+                : "text-[var(--m2-danger)]"
+          }`}
+        >
+          {phase === "done" ? <Check size={14} aria-hidden /> : null}
+          <span>{message}</span>
         </p>
       ) : null}
     </div>

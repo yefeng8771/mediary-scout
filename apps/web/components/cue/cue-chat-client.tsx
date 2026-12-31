@@ -1,0 +1,2576 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { useChat } from "@ai-sdk/react";
+import {
+  DefaultChatTransport,
+  createIdGenerator,
+  lastAssistantMessageIsCompleteWithApprovalResponses,
+  type UIMessage,
+} from "ai";
+import { Streamdown } from "streamdown";
+import { useStickToBottom } from "use-stick-to-bottom";
+import { AnimatePresence, MotionConfig, motion } from "motion/react";
+import {
+  ArrowDown,
+  ArrowUp,
+  BookHeart,
+  Brain,
+  Check,
+  Film,
+  History,
+  LayoutGrid,
+  Loader2,
+  Paperclip,
+  RefreshCw,
+  Sparkles,
+  Square,
+  Trash2,
+  Undo2,
+  X,
+} from "lucide-react";
+import type { CueLookupResult } from "@media-track/workflow/sync";
+import { Memory } from "../settings/cue-privacy";
+import { useCinemaAccount } from "../settings/sync-client";
+import { CueChoiceCard } from "./cue-picks";
+import { CueThinkingWhisper, CueWhisper } from "./cue-whisper";
+import type { SourceSetup } from "../../lib/cue/source-setup";
+import { SourceSetupLink } from "../source-setup-link";
+import { CueFace } from "../mediary-brand";
+import type { CueChangeReceipt } from "@media-track/workflow/sync";
+import { replyExpression } from "./cue-expression";
+import { PreferenceReceipt } from "./preference-receipt";
+import type {
+  CueHistoryActionResponse,
+  CueHistoryResponse,
+} from "../../app/api/cue/history/route";
+import type {
+  AskUserChoiceInput,
+  AskUserChoiceOption,
+  AskUserChoiceOutput,
+} from "../../lib/cue/cue-tools";
+import {
+  CUE_APPROVAL_TOOL_NAMES,
+  cueActionTarget,
+  TOOL_NAME_TO_ACTION,
+  type CueApprovalToolName,
+  type CueChoiceCardItem,
+  type CueChoiceCardPayload,
+  type CueCollectionProposalPayload,
+  type CueConfirmCardInput,
+  type CueUIMessage,
+  type CueWorkspaceFileRecord,
+} from "../../lib/cue/shared";
+import { isDemoModeClient } from "../../lib/demo-mode";
+import { CUE_ATTACHMENT_URL_RE } from "../../lib/cue/attachments-shared";
+import { mergeCueHistoryMessages } from "../../lib/cue/live-history-merge";
+import { CUE_UNVERIFIED_MEDIA, cueClueHasEvidence, extractCueWebSources, findAdjacentCueToolStepBlock, lookupLine, cueClueDetail, type CueClue, type SourceReceipt } from "../../lib/cue/tool-step-blocks";
+import { loadCueHistoryWindow, shouldReplaceCueHistoryWindow, withdrawCueTurn } from "../../lib/cue/withdraw-client";
+import {
+  compareCueMessageCursors,
+  formatUnknownCueSlashCommandHint,
+  parseCueSlashCommand,
+  type CueSegmentBoundary,
+  type CueSegmentMarker,
+  type CueSlashCommandName,
+} from "../../lib/cue/slash-commands";
+import { tmdbImageUrl } from "../../lib/tmdb-image-url";
+import { Button } from "../ui/button";
+import { useCinemaOverlay } from "../cinema-overlay-context";
+import {
+  CueApprovalDeck,
+  LegacyConfirmationBadge,
+  type ApprovalDecisionOverrides,
+  type PendingApprovalCardItem,
+} from "./cue-approval-deck";
+import {
+  CueAttachmentTray,
+  extractClipboardImageFiles,
+  useCueComposerAttachments,
+} from "./cue-composer-attachments";
+import { CueMessageAttachments } from "./cue-message-attachments";
+
+const FEED_COLLECTIONS_API = "/api/feed/collections";
+
+const TOOL_LABELS: Record<string, { running: string; done: string }> = {
+  queryLibrary: { running: "正在看你的片库…", done: "片库与观看记录" },
+  searchTmdb: { running: "正在核对影视资料…", done: "影视资料" },
+  searchPastConversations: { running: "正在回想之前聊过的片子…", done: "本机对话" },
+  webSearchMedia: { running: "正在检索公开线索…", done: "公开报道与片目" },
+  readWebPage: { running: "正在对照原文…", done: "网页原文" },
+  inspectDrivesAndQueue: { running: "正在看影院里的进展…", done: "网盘与进度" },
+  proposeCollection: { running: "正在为你编排专属片单…", done: "起草专属片单提案" },
+  saveUserMemory: { running: "正在记住你的观影偏好…", done: "记住观影偏好" },
+  deleteUserMemory: { running: "正在更新你的观影偏好…", done: "更新观影偏好" },
+  viewCueFile: { running: "正在查阅记忆档案…", done: "查阅记忆档案" },
+  manageCueFile: { running: "正在调整聊天风格…", done: "调整聊天风格" },
+  rememberPreference: { running: "正在核对偏好…", done: "核对偏好" },
+  updateCueProfile: { running: "正在更新影伴档案…", done: "更新影伴档案" },
+  updateMuseProfile: { running: "正在更新影伴档案…", done: "更新影伴档案" },
+  updateAcquisitionPreferences: { running: "正在更新找片选源偏好…", done: "更新找片选源偏好" },
+  presentMediaChoices: { running: "正在整理候选片单…", done: "整理候选片单" },
+  askUserChoice: { running: "正在准备互动选项…", done: "互动单选" },
+  checkMovieResources: { running: "正在查电影片源…", done: "核对电影片源" },
+  checkEpisodeResources: { running: "正在查片源…", done: "核对片源" },
+  acquireMovie: { running: "正在核实这部电影…", done: "处理获取电影" },
+  acquireSeries: { running: "正在核实追更信息…", done: "处理全剧追更" },
+  replaceSource: { running: "正在核实换源目标…", done: "处理换源请求" },
+  fetchSubtitles: { running: "正在准备配字幕确认…", done: "处理字幕导入" },
+  mountUploadedSubtitle: { running: "正在准备字幕挂载确认…", done: "处理字幕挂载" },
+};
+
+const SHANGHAI_OFFSET_MS = 8 * 3600 * 1000;
+
+function toShanghaiParts(ms: number) {
+  const shifted = new Date(ms + SHANGHAI_OFFSET_MS);
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    day: shifted.getUTCDate(),
+    hours: shifted.getUTCHours(),
+    minutes: shifted.getUTCMinutes(),
+    dayStartMs: Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()),
+  };
+}
+
+function formatCalendarDayLabel(iso: string | undefined, referenceNowMs: number): string {
+  if (!iso) return "今天";
+  const parsedMs = Date.parse(iso);
+  if (!Number.isFinite(parsedMs)) return "今天";
+  const msg = toShanghaiParts(parsedMs);
+  const ref = toShanghaiParts(referenceNowMs);
+  const diffDays = Math.round((ref.dayStartMs - msg.dayStartMs) / 86_400_000);
+  const hh = String(msg.hours).padStart(2, "0");
+  const mm = String(msg.minutes).padStart(2, "0");
+  if (diffDays <= 0) return `今天 ${hh}:${mm}`;
+  if (diffDays === 1) {
+    const isEvening = msg.hours >= 18 || msg.hours < 5;
+    return `${isEvening ? "昨晚" : "昨天"} ${hh}:${mm}`;
+  }
+  if (msg.year === ref.year) {
+    return `${msg.month}月${msg.day}日 ${hh}:${mm}`;
+  }
+  return `${msg.year}年${msg.month}月${msg.day}日`;
+}
+
+function calendarDayBucket(iso?: string): string {
+  if (!iso) return "today";
+  const parsedMs = Date.parse(iso);
+  if (!Number.isFinite(parsedMs)) return "today";
+  const msg = toShanghaiParts(parsedMs);
+  return `${msg.year}-${msg.month}-${msg.day}`;
+}
+
+function formatSegmentRolloverLabel(rolledAtIso: string | undefined, referenceNowMs: number): string {
+  if (!rolledAtIso) return "新话题";
+  const parsedMs = Date.parse(rolledAtIso);
+  if (!Number.isFinite(parsedMs)) return "新话题";
+  const msg = toShanghaiParts(parsedMs);
+  const ref = toShanghaiParts(referenceNowMs);
+  const diffDays = Math.round((ref.dayStartMs - msg.dayStartMs) / 86_400_000);
+  const hh = String(msg.hours).padStart(2, "0");
+  const mm = String(msg.minutes).padStart(2, "0");
+  if (diffDays <= 0) return `新话题 · ${hh}:${mm}`;
+  if (diffDays === 1) return `新话题 · 昨天 ${hh}:${mm}`;
+  return `新话题 · ${msg.month}月${msg.day}日 ${hh}:${mm}`;
+}
+
+interface AttachedMediaContext {
+  tmdbId: number;
+  mediaType: "movie" | "tv" | "anime";
+  title: string;
+  year?: number;
+}
+
+function readAttachedMediaContext(params: Pick<URLSearchParams, "get">): AttachedMediaContext | null {
+  const match = /^(\d+):(movie|tv|anime)$/.exec(params.get("media") ?? "");
+  const tmdbId = Number(match?.[1]);
+  if (!match || !Number.isSafeInteger(tmdbId) || tmdbId <= 0) return null;
+  const mediaType = match[2] as AttachedMediaContext["mediaType"];
+  const title = params.get("title")?.trim().slice(0, 160) || `TMDB #${tmdbId}`;
+  const yearParam = params.get("year") ?? "";
+  return { tmdbId, mediaType, title, ...(/^[1-9]\d{3}$/.test(yearParam) ? { year: Number(yearParam) } : {}) };
+}
+
+function canWithdrawCueMessage(message: CueUIMessage, boundary: CueSegmentBoundary | null): boolean {
+  if (message.role !== "user" || message.id === boundary?.id) return false;
+  const createdAt = message.metadata?.createdAt;
+  // Only newly submitted client messages lack a server timestamp.
+  return !boundary || !createdAt || compareCueMessageCursors({ createdAt, id: message.id }, boundary) > 0;
+}
+
+function localCueUserMessageId(id: string): string | undefined {
+  return /^muse_u_[\da-f]{10}_(muse_u_[\w-]{16})$/.exec(id)?.[1];
+}
+
+function getWithdrawnMessageText(message: CueUIMessage): string {
+  return message.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n")
+    .replace(/^\[上下文关联影片[：:][^\]\r\n]*\][ \t]*(?:\r?\n[ \t]*){1,2}/, "");
+}
+
+interface LocalSlashNotice {
+  id: string;
+  title: string;
+  text: string;
+}
+
+function setIfStructurallyChanged<T>(setter: (next: T | ((previous: T) => T)) => void, next: T): void {
+  setter((previous) => (JSON.stringify(previous) === JSON.stringify(next) ? previous : next));
+}
+
+const generateClientUserMessageId = createIdGenerator({
+  prefix: "muse_u",
+  separator: "_",
+  size: 16,
+});
+
+function formatCueErrorMessage(err: Error): string {
+  const raw = (err?.message ?? "").trim();
+  if (!raw) return "服务暂时波动，请稍后重试。";
+  if (raw.startsWith("{") && raw.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: unknown; message?: unknown };
+      if (typeof parsed.error === "string" && parsed.error.trim()) return parsed.error.trim();
+      if (typeof parsed.message === "string" && parsed.message.trim()) return parsed.message.trim();
+    } catch {
+      // fall through
+    }
+  }
+  if (/^<!doctype|<html/i.test(raw) || raw.length > 220) {
+    return "与模型服务的连接暂时中断，请点击重试。";
+  }
+  return raw;
+}
+
+export function CueChatClient({
+  storageId,
+  initialHistory,
+  initialNowIso,
+  initialInput = "",
+}: {
+  storageId?: string | undefined;
+  initialHistory: CueHistoryResponse;
+  initialNowIso?: string | undefined;
+  initialInput?: string | undefined;
+}) {
+  const referenceNowMs = useMemo(() => {
+    const parsed = initialNowIso ? Date.parse(initialNowIso) : Number.NaN;
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  }, [initialNowIso]);
+  const searchParams = useSearchParams();
+  const { refreshActivity, showToast } = useCinemaOverlay();
+  const cinema = useCinemaAccount()?.summary;
+  const viewerModel = cinema?.active ? cinema.viewerModelLabel : undefined;
+  const isDemo = initialHistory.isDemo || isDemoModeClient();
+  const [attachedMediaContext, setAttachedMediaContext] = useState(() => readAttachedMediaContext(searchParams));
+  const [input, setInput] = useState(attachedMediaContext ? "" : initialInput);
+  const [drives, setDrives] = useState<CueHistoryResponse["drives"]>(initialHistory.drives);
+  const [undoneMemoryKeys, setUndoneMemoryKeys] = useState<Record<string, boolean>>({});
+  const [hasMore, setHasMore] = useState(initialHistory.hasMore);
+  const [nextBeforeCursor, setNextBeforeCursor] = useState(initialHistory.nextBeforeCursor);
+  const [segmentMarkers, setSegmentMarkers] = useState<CueSegmentMarker[]>(
+    initialHistory.segmentMarkers ?? [],
+  );
+  const [hasArchivedSegments, setHasArchivedSegments] = useState<boolean>(
+    Boolean(initialHistory.hasArchivedSegments),
+  );
+  const [slashBusy, setSlashBusy] = useState(false);
+  const [localNotices, setLocalNotices] = useState<LocalSlashNotice[]>([]);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [unseenCount, setUnseenCount] = useState(0);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const memoryToggleRef = useRef<HTMLButtonElement | null>(null);
+  const memoryCloseRef = useRef<HTMLButtonElement | null>(null);
+  const savedScrollTopRef = useRef<number | null>(null);
+
+  const [segmentBoundary, setSegmentBoundary] = useState(initialHistory.segmentBoundary ?? null);
+  const lastSegmentBoundaryIdRef = useRef<string | null>(initialHistory.segmentBoundary?.id ?? null);
+  const threadEpochRef = useRef(initialHistory.threadEpoch);
+  const historyReloadRequiredRef = useRef(false);
+  const [withdrawBusy, setWithdrawBusy] = useState(false);
+  const withdrawInFlightRef = useRef(false);
+  const withdrawStoppedStreamRef = useRef(false);
+  const historyRevisionRef = useRef(0);
+  const topicChangeInFlightRef = useRef(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const composerAttachments = useCueComposerAttachments({
+    isDemo,
+    onToast: showToast,
+  });
+  const readyAttachmentCount = useMemo(
+    () => composerAttachments.items.filter((it) => it.status === "ready").length,
+    [composerAttachments.items],
+  );
+  const seenAssistantIdsRef = useRef<Set<string>>(
+    new Set(initialHistory.messages.filter((m) => m.role === "assistant").map((m) => m.id)),
+  );
+  const pendingApprovalOverridesRef = useRef<Map<string, ApprovalDecisionOverrides>>(new Map());
+  const pendingClientToolOutputIdsRef = useRef<Set<string>>(new Set());
+  const storageIdRef = useRef<string | undefined>(storageId);
+  storageIdRef.current = storageId;
+  const isDemoRef = useRef<boolean>(isDemo);
+  isDemoRef.current = isDemo;
+  const compactionRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statusRef = useRef<"submitted" | "streaming" | "ready" | "error">("ready");
+  const setMessagesRef = useRef<((updater: (previous: CueUIMessage[]) => CueUIMessage[]) => void) | null>(null);
+  const historyPollInFlightRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (compactionRefreshTimerRef.current) {
+        clearTimeout(compactionRefreshTimerRef.current);
+      }
+    };
+  }, []);
+
+  const { scrollRef, contentRef, isAtBottom, scrollToBottom, stopScroll } = useStickToBottom({
+    resize: "instant",
+    initial: "instant",
+  });
+  const [disclosureHold, setDisclosureHold] = useState(false);
+
+  // Auto-resize single-row composer textarea smoothly up to 168px
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(168, Math.max(34, el.scrollHeight))}px`;
+  }, [input]);
+
+  const transport = useMemo(
+    () =>
+      new DefaultChatTransport({
+        api: "/api/cue/chat",
+        prepareSendMessagesRequest: ({ messages: outgoing, trigger, body }) => {
+          const currentStorageId = storageIdRef.current;
+          const base = currentStorageId ? { storageId: currentStorageId } : {};
+          const media = body?.mediaContext ? { mediaContext: body.mediaContext } : {};
+          if (isDemoRef.current) {
+            return { body: { ...base, ...media, messages: outgoing } };
+          }
+          if (trigger === "regenerate-message") {
+            const lastAssistant = [...outgoing].reverse().find((m) => m.role === "assistant");
+            return {
+              body: {
+                ...base,
+                mode: "regenerate",
+                ...(lastAssistant?.id ? { messageId: lastAssistant.id } : {}),
+              },
+            };
+          }
+          const last = outgoing[outgoing.length - 1];
+          if (last?.role === "assistant") {
+            const approvals: Array<{
+              id: string;
+              approved: boolean;
+              reason?: string;
+              overrides?: ApprovalDecisionOverrides;
+            }> = [];
+            const toolOutputs: Array<{
+              toolCallId: string;
+              toolName: "askUserChoice";
+              output: AskUserChoiceOutput;
+            }> = [];
+            for (const part of last.parts) {
+              const p = part as {
+                type?: string;
+                toolCallId?: string;
+                toolName?: string;
+                state?: string;
+                output?: AskUserChoiceOutput;
+                approval?: { id?: string; approved?: boolean; reason?: string };
+              };
+              const name = p.toolName ?? (typeof p.type === "string" ? p.type.replace(/^tool-/, "") : "");
+              if (
+                typeof p.type === "string" &&
+                p.type.startsWith("tool-") &&
+                p.state === "approval-responded" &&
+                p.approval?.id &&
+                typeof p.approval.approved === "boolean"
+              ) {
+                const overrides = pendingApprovalOverridesRef.current.get(p.approval.id);
+                approvals.push({
+                  id: p.approval.id,
+                  approved: p.approval.approved,
+                  ...(p.approval.reason ? { reason: p.approval.reason } : {}),
+                  ...(overrides ? { overrides } : {}),
+                });
+              } else if (
+                name === "askUserChoice" &&
+                p.state === "output-available" &&
+                typeof p.toolCallId === "string" &&
+                pendingClientToolOutputIdsRef.current.has(p.toolCallId) &&
+                p.output &&
+                typeof p.output === "object"
+              ) {
+                toolOutputs.push({
+                  toolCallId: p.toolCallId,
+                  toolName: "askUserChoice",
+                  output: p.output,
+                });
+              }
+            }
+            if (approvals.length > 0 || toolOutputs.length > 0) {
+              return {
+                body: {
+                  ...base,
+                  mode: approvals.length > 0 ? "approval" : "tool_output",
+                  messageId: last.id,
+                  ...(approvals.length > 0 ? { approvals } : {}),
+                  ...(toolOutputs.length > 0 ? { toolOutputs } : {}),
+                },
+              };
+            }
+          }
+          if (last?.role === "user") {
+            return {
+              body: {
+                ...base,
+                ...media,
+                mode: "message",
+                message: last,
+              },
+            };
+          }
+          return { body: { ...base, messages: outgoing } };
+        },
+      }),
+    [],
+  );
+
+  const replaceThreadWindow = useCallback((data: CueHistoryResponse) => {
+    historyRevisionRef.current += 1;
+    historyReloadRequiredRef.current = false;
+    lastSegmentBoundaryIdRef.current = data.segmentBoundary?.id ?? null;
+    if (data.threadEpoch !== undefined) threadEpochRef.current = data.threadEpoch;
+    setSegmentBoundary(data.segmentBoundary ?? null);
+    setLocalNotices([]);
+    setHasArchivedSegments(Boolean(data.hasArchivedSegments));
+    setHasMore(Boolean(data.hasMore));
+    setNextBeforeCursor(data.nextBeforeCursor ?? null);
+    if (Array.isArray(data.segmentMarkers)) setSegmentMarkers(data.segmentMarkers);
+    seenAssistantIdsRef.current = new Set(data.messages.filter((msg) => msg.role === "assistant").map((msg) => msg.id));
+    setUnseenCount(0);
+    setMessagesRef.current?.(() => data.messages);
+  }, []);
+
+  const refreshThreadSnapshotSilently = useCallback(() => {
+    if (
+      isDemoRef.current ||
+      document.visibilityState !== "visible" ||
+      statusRef.current !== "ready" ||
+      historyPollInFlightRef.current ||
+      withdrawInFlightRef.current ||
+      topicChangeInFlightRef.current
+    ) return;
+    const revision = historyRevisionRef.current;
+    historyPollInFlightRef.current = true;
+    void loadCueHistoryWindow(storageIdRef.current)
+      .then((data) => {
+        if (!data || statusRef.current !== "ready" || revision !== historyRevisionRef.current) return;
+        if (historyReloadRequiredRef.current || shouldReplaceCueHistoryWindow({
+          boundaryId: lastSegmentBoundaryIdRef.current, threadEpoch: threadEpochRef.current,
+        }, data)) {
+          replaceThreadWindow(data);
+        } else {
+          const canonicalUserAliases = new Set(data.messages.flatMap((message) => {
+            const rawId = message.role === "user" ? localCueUserMessageId(message.id) : undefined;
+            return rawId ? [rawId] : [];
+          }));
+          setMessagesRef.current?.((previous) => {
+            if (statusRef.current !== "ready") return previous;
+            // A persisted turn replaces its temporary useChat ID; otherwise a
+            // single turn could appear twice and the duplicate could survive a withdraw.
+            const merged = mergeCueHistoryMessages(previous, data.messages);
+            return merged.some((msg) => canonicalUserAliases.has(msg.id))
+              ? merged.filter((msg) => !canonicalUserAliases.has(msg.id))
+              : merged;
+          });
+        }
+        if (Array.isArray(data.segmentMarkers)) {
+          setIfStructurallyChanged(setSegmentMarkers, data.segmentMarkers);
+        }
+        if (Array.isArray(data.drives)) setIfStructurallyChanged(setDrives, data.drives);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        historyPollInFlightRef.current = false;
+      });
+  }, [replaceThreadWindow]);
+
+  const {
+    messages,
+    setMessages,
+    sendMessage,
+    addToolApprovalResponse,
+    addToolOutput,
+    stop,
+    regenerate,
+    clearError,
+    status,
+    error,
+  } = useChat<CueUIMessage>({
+    id: `cue:${initialHistory.accountId}:${storageId ?? "default"}`,
+    generateId: generateClientUserMessageId,
+    messages: initialHistory.messages,
+    transport,
+    experimental_throttle: 48,
+    sendAutomaticallyWhen: ({ messages: currentMessages }) => {
+      if (withdrawInFlightRef.current) return false;
+      const last = currentMessages[currentMessages.length - 1];
+      if (!last || last.role !== "assistant") return false;
+      const lastStepStartIndex = last.parts.reduce(
+        (lastIdx, part, idx) => (part.type === "step-start" ? idx : lastIdx),
+        -1,
+      );
+      const stepParts = last.parts.slice(lastStepStartIndex + 1);
+      const askParts = stepParts.filter((part) => {
+        const p = part as { type?: string; toolName?: string };
+        return p.type === "tool-askUserChoice" || (p.type === "dynamic-tool" && p.toolName === "askUserChoice");
+      });
+      const hasPendingAsk = askParts.some((part) => {
+        const p = part as { state?: string };
+        return p.state !== "output-available" && p.state !== "output-error";
+      });
+      const hasPendingApproval = stepParts.some((part) => {
+        const p = part as { type?: string; state?: string };
+        return (
+          typeof p.type === "string" &&
+          (p.type.startsWith("tool-") || p.type === "dynamic-tool") &&
+          p.state === "approval-requested"
+        );
+      });
+      if (hasPendingAsk || hasPendingApproval) return false;
+
+      if (lastAssistantMessageIsCompleteWithApprovalResponses({ messages: currentMessages })) {
+        return true;
+      }
+      if (pendingClientToolOutputIdsRef.current.size === 0 || askParts.length === 0) return false;
+      return askParts.some((part) => {
+        const p = part as { toolCallId?: string; state?: string };
+        return (
+          p.state === "output-available" &&
+          typeof p.toolCallId === "string" &&
+          pendingClientToolOutputIdsRef.current.has(p.toolCallId)
+        );
+      });
+    },
+    onFinish: ({ message }) => {
+      pendingApprovalOverridesRef.current.clear();
+      pendingClientToolOutputIdsRef.current.clear();
+      if (withdrawStoppedStreamRef.current) {
+        withdrawStoppedStreamRef.current = false;
+        setMessagesRef.current?.((previous) => previous.filter((m) => m.id !== message.id));
+        return;
+      }
+      statusRef.current = "ready";
+      refreshActivity();
+      refreshThreadSnapshotSilently();
+      if (compactionRefreshTimerRef.current) {
+        clearTimeout(compactionRefreshTimerRef.current);
+      }
+      compactionRefreshTimerRef.current = setTimeout(() => {
+        compactionRefreshTimerRef.current = null;
+        refreshThreadSnapshotSilently();
+      }, 4000);
+    },
+  });
+
+  statusRef.current = status;
+  setMessagesRef.current = setMessages;
+  const isBusy = status === "submitted" || status === "streaming";
+
+  useEffect(() => {
+    if (isDemo) return;
+    const pollIfReady = () => {
+      if (document.visibilityState === "visible" && statusRef.current === "ready") {
+        refreshThreadSnapshotSilently();
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") pollIfReady();
+    };
+    window.addEventListener("focus", pollIfReady);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    const timer = window.setInterval(pollIfReady, 3500);
+    pollIfReady();
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", pollIfReady);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [isDemo, refreshThreadSnapshotSilently]);
+
+  // Track off-screen incoming assistant messages for the accent scroll-to-bottom pill
+  useEffect(() => {
+    let newlyArrived = 0;
+    for (const msg of messages) {
+      if (msg.role === "assistant" && !seenAssistantIdsRef.current.has(msg.id)) {
+        seenAssistantIdsRef.current.add(msg.id);
+        newlyArrived += 1;
+      }
+    }
+    if (isAtBottom) {
+      setUnseenCount(0);
+      setDisclosureHold(false);
+    } else if (newlyArrived > 0) {
+      setUnseenCount((c) => c + newlyArrived);
+    }
+  }, [isAtBottom, messages]);
+
+  useEffect(function consumeCueComposerLink() {
+    const url = new URL(window.location.href);
+    const hasMedia = url.searchParams.has("media");
+    const ask = url.searchParams.get("ask");
+    if (!hasMedia && ask === null) return;
+    if (hasMedia) {
+      const media = readAttachedMediaContext(url.searchParams);
+      if (media) {
+        setAttachedMediaContext(media);
+        setInput("");
+        textareaRef.current?.focus();
+      }
+      for (const key of ["media", "title", "year"]) url.searchParams.delete(key);
+    } else if (ask?.trim()) {
+      // A legacy link may suggest a draft, never send it without the user.
+      setInput((previous) => previous || ask.trim());
+    }
+    url.searchParams.delete("ask");
+    window.history.replaceState(window.history.state, "", url);
+  }, [searchParams]);
+
+  const appendLocalNotice = useCallback(
+    (title: string, text: string) => {
+      const id = `slash_notice_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      setLocalNotices((prev) => [...prev.slice(-5), { id, title, text }]);
+      void scrollToBottom();
+    },
+    [scrollToBottom],
+  );
+
+  const dismissLocalNotice = useCallback((id: string) => {
+    setLocalNotices((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const hasUnfinishedApprovalOnLastAssistant = useMemo(() => {
+    const last = messages[messages.length - 1];
+    if (last?.role !== "assistant") return false;
+    return last.parts.some((part) => {
+      const p = part as { type?: string; toolName?: string; toolCallId?: string; state?: string };
+      if (typeof p.type === "string" && p.type.startsWith("tool-") && p.state === "approval-responded") {
+        return true;
+      }
+      if (
+        (p.type === "tool-askUserChoice" || (p.type === "dynamic-tool" && p.toolName === "askUserChoice")) &&
+        p.state === "output-available" &&
+        typeof p.toolCallId === "string" &&
+        pendingClientToolOutputIdsRef.current.has(p.toolCallId)
+      ) {
+        return true;
+      }
+      return false;
+    });
+  }, [messages]);
+
+  // Old clients and people who already use commands can still submit them explicitly.
+  const executeSlashFromClient = useCallback(
+    async (command: CueSlashCommandName, args: string) => {
+      if (withdrawInFlightRef.current || topicChangeInFlightRef.current || slashBusy || isBusy) return;
+      clearError();
+      if (command === "retry") {
+        if (messages.length === 0) return;
+        statusRef.current = "submitted";
+        if (hasUnfinishedApprovalOnLastAssistant) void sendMessage();
+        else void regenerate();
+        return;
+      }
+      if (isDemo) {
+        showToast("演示模式不支持这项操作");
+        return;
+      }
+      topicChangeInFlightRef.current = true;
+      historyRevisionRef.current += 1;
+      setSlashBusy(true);
+      try {
+        const res = await fetch("/api/cue/history", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: command === "new" ? "new_segment" : command,
+            ...(args && command !== "new" ? { arg: args } : {}), storageId }),
+        });
+        if (!res.ok) throw new Error();
+        const data = await res.json() as CueHistoryActionResponse;
+        if (command !== "new") {
+          appendLocalNotice("Cue", data.text);
+          return;
+        }
+        const history = await loadCueHistoryWindow(storageId);
+        if (!history) {
+          historyReloadRequiredRef.current = true;
+          throw new Error();
+        }
+        replaceThreadWindow(history);
+        if (args) {
+          statusRef.current = "submitted";
+          void sendMessage({ text: args });
+          void scrollToBottom();
+        }
+      } catch {
+        showToast("未能完成这项操作，请稍后重试");
+      } finally {
+        topicChangeInFlightRef.current = false;
+        setSlashBusy(false);
+      }
+    },
+    [appendLocalNotice, clearError, hasUnfinishedApprovalOnLastAssistant, isBusy, isDemo, messages.length,
+      regenerate, replaceThreadWindow, scrollToBottom, sendMessage, showToast, slashBusy, storageId],
+  );
+
+  const submitText = useCallback(
+    (text: string) => {
+      if (isBusy || slashBusy || withdrawInFlightRef.current) return;
+      if (composerAttachments.hasUploading) {
+        showToast("附件上传中…");
+        return;
+      }
+      const clean = text.trim();
+      const files = composerAttachments.takeReadyParts();
+      if (!clean && files.length === 0) return;
+
+      if (files.length === 0 && clean) {
+        const parsedSlash = parseCueSlashCommand(clean);
+        if (parsedSlash) {
+          setInput("");
+          if (parsedSlash.kind === "unknown") {
+            appendLocalNotice(
+              `/${parsedSlash.rawCommand}`,
+              formatUnknownCueSlashCommandHint(parsedSlash.rawCommand),
+            );
+            return;
+          }
+          void executeSlashFromClient(parsedSlash.command, parsedSlash.args);
+          return;
+        }
+      }
+
+      clearError();
+      setInput("");
+      statusRef.current = "submitted";
+      const options = attachedMediaContext ? { body: { mediaContext: attachedMediaContext } } : undefined;
+      void sendMessage(clean ? { text: clean, files } : { files }, options);
+      setAttachedMediaContext(null);
+      void scrollToBottom();
+    },
+    [
+      appendLocalNotice,
+      attachedMediaContext,
+      clearError,
+      composerAttachments,
+      executeSlashFromClient,
+      isBusy,
+      scrollToBottom,
+      sendMessage,
+      showToast,
+      slashBusy,
+    ],
+  );
+
+  const requestFromChoice = useCallback(
+    (choice: CueChoiceCardItem) => {
+      if (isBusy || withdrawInFlightRef.current) return;
+      clearError();
+      statusRef.current = "submitted";
+      const kind = choice.mediaType === "movie" ? "电影" : "剧集";
+      const mediaContext = { tmdbId: choice.tmdbId, mediaType: choice.anime ? "anime" : choice.mediaType };
+      void sendMessage({ text: `帮我获取《${choice.title}》（${choice.year ? choice.year + " 年，" : ""}${kind}）` },
+        { body: { mediaContext } });
+      void scrollToBottom();
+    },
+    [clearError, isBusy, scrollToBottom, sendMessage],
+  );
+
+  const loadOlderMessages = useCallback(async () => {
+    if (!hasMore || !nextBeforeCursor || loadingOlder || withdrawInFlightRef.current) return;
+    const revision = historyRevisionRef.current;
+    setLoadingOlder(true);
+    try {
+      const qs = new URLSearchParams({
+        beforeCreatedAt: nextBeforeCursor.createdAt,
+        beforeId: nextBeforeCursor.id,
+        limit: "40",
+      });
+      if (storageId) qs.set("w", storageId);
+      const res = await fetch(`/api/cue/history?${qs.toString()}`, { cache: "no-store" });
+      if (!res.ok) throw new Error("history");
+      const data = (await res.json()) as CueHistoryResponse;
+      if (revision !== historyRevisionRef.current) return;
+      if (data.messages.length > 0) {
+        for (const older of data.messages) {
+          if (older.role === "assistant") {
+            seenAssistantIdsRef.current.add(older.id);
+          }
+        }
+        setMessages((prev) => {
+          const existingIds = new Set(prev.map((m) => m.id));
+          const olderUnique = data.messages.filter((m) => !existingIds.has(m.id));
+          return olderUnique.length > 0 ? [...olderUnique, ...prev] : prev;
+        });
+      }
+      if (Array.isArray(data.segmentMarkers)) {
+        setSegmentMarkers(data.segmentMarkers);
+      }
+      setHasMore(data.hasMore);
+      setNextBeforeCursor(data.nextBeforeCursor);
+    } catch {
+      showToast("加载更早对话失败，请稍后重试");
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [hasMore, loadingOlder, nextBeforeCursor, setMessages, showToast, storageId]);
+
+  const handleWithdrawMessage = useCallback(async (messageId: string) => {
+    if (withdrawInFlightRef.current || slashBusy) return;
+    const target = messages.find((msg) => msg.id === messageId);
+    if (!target || !canWithdrawCueMessage(target, segmentBoundary)) return;
+    withdrawInFlightRef.current = true;
+    historyRevisionRef.current += 1;
+    setWithdrawBusy(true);
+    if (isBusy) {
+      withdrawStoppedStreamRef.current = true;
+      void stop();
+    }
+
+    const restoredText = getWithdrawnMessageText(target);
+    clearError();
+    setInput(restoredText);
+    requestAnimationFrame(() => {
+      const textarea = textareaRef.current;
+      textarea?.focus();
+      textarea?.setSelectionRange(restoredText.length, restoredText.length);
+    });
+    const truncateLocalTail = () => setMessages((previous) => {
+      const idx = previous.findIndex((msg) => msg.id === messageId);
+      return idx >= 0 ? previous.slice(0, idx) : previous;
+    });
+
+    try {
+      const result = isDemo ? { withdrawn: true, history: null } : await withdrawCueTurn(messageId, storageId);
+      if (result.history) {
+        withdrawStoppedStreamRef.current = false;
+        replaceThreadWindow(result.history);
+      } else if (!isDemo) {
+        // Never restore a captured array: a failed request may already have deleted rows.
+        historyReloadRequiredRef.current = true;
+      }
+      if (!result.withdrawn) {
+        showToast("未确认撤回，编辑内容已保留，请查看最新对话");
+        return;
+      }
+      if (!result.history) truncateLocalTail();
+      showToast(target.parts.some((part) => part.type === "file")
+        ? "已撤回至输入框，重发前请重新添加附件"
+        : "已撤回至输入框，可直接修改重发");
+    } finally {
+      withdrawInFlightRef.current = false;
+      setWithdrawBusy(false);
+    }
+  }, [clearError, isBusy, isDemo, messages, replaceThreadWindow, segmentBoundary, setMessages, showToast, slashBusy, stop, storageId]);
+
+  const handleDeleteMessage = useCallback(
+    async (messageId: string) => {
+      if (withdrawInFlightRef.current) return;
+      if (isDemo) {
+        setMessages((prev) => prev.filter((m) => m.id !== messageId));
+        return;
+      }
+      try {
+        const res = await fetch(`/api/cue/history?messageId=${encodeURIComponent(messageId)}`, {
+          method: "DELETE",
+        });
+        if (!res.ok) {
+          showToast("删除消息失败");
+          return;
+        }
+        setMessages((prev) => prev.filter((m) => m.id !== messageId));
+      } catch {
+        showToast("删除消息失败，请检查网络连接");
+      }
+    },
+    [isDemo, setMessages, showToast],
+  );
+
+  const handleUndoMemory = useCallback(
+    async (key: string) => {
+      if (isDemo) {
+        setUndoneMemoryKeys((prev) => ({ ...prev, [key]: true }));
+        showToast("演示模式已撤销该条记忆");
+        return;
+      }
+      try {
+        const res = await fetch(`/api/cue/memories?key=${encodeURIComponent(key)}`, { method: "DELETE" });
+        if (res.ok) {
+          setUndoneMemoryKeys((prev) => ({ ...prev, [key]: true }));
+          showToast("已撤销该条记忆");
+        }
+      } catch {
+        showToast("撤销失败");
+      }
+    },
+    [isDemo, showToast],
+  );
+
+  const livePresence = useMemo(() => {
+    const lastMsg = messages[messages.length - 1];
+    if (isBusy && lastMsg?.role === "assistant") {
+      for (let i = lastMsg.parts.length - 1; i >= 0; i -= 1) {
+        const p = lastMsg.parts[i] as { type?: string; toolName?: string; state?: string };
+        if (p.type?.startsWith("tool-") && (p.state === "input-streaming" || p.state === "input-available")) {
+          const name = p.toolName ?? p.type.replace(/^tool-/, "");
+          if (name === "proposeCollection") {
+            return { tone: "accent" as const, label: "正在编排专属片单…" };
+          }
+          return { tone: "accent" as const, label: TOOL_LABELS[name]?.running ?? "正在核对片库…" };
+        }
+      }
+      return { tone: "accent" as const, label: "正在组织回复…" };
+    }
+    if (isBusy) {
+      if (status === "submitted") {
+        const lastUser = [...messages].reverse().find((m) => m.role === "user");
+        const hasImageInLastUser = Boolean(
+          lastUser?.parts.some((p) => {
+            const rec = p as { type?: unknown; mediaType?: unknown; url?: unknown };
+            return (
+              rec.type === "file" &&
+              typeof rec.url === "string" &&
+              CUE_ATTACHMENT_URL_RE.test(rec.url) &&
+              typeof rec.mediaType === "string" &&
+              rec.mediaType.toLowerCase().startsWith("image/")
+            );
+          }),
+        );
+        if (hasImageInLastUser) {
+          return { tone: "accent" as const, label: "正在识别图片…" };
+        }
+      }
+      return { tone: "accent" as const, label: "正在思考…" };
+    }
+    return { tone: "ok" as const, label: "" };
+  }, [isBusy, messages, status]);
+
+  const hasExpandedArchivedMessages = useMemo(() => {
+    const latestMarker = segmentMarkers[segmentMarkers.length - 1];
+    if (!latestMarker || messages.length === 0) return false;
+    return messages.some((m) => {
+      if (m.id === latestMarker.afterMessageId) return true;
+      const createdAt = m.metadata?.createdAt;
+      if (!createdAt) return false;
+      return (
+        compareCueMessageCursors(
+          { createdAt, id: m.id },
+          { createdAt: latestMarker.createdAt, id: latestMarker.afterMessageId },
+        ) <= 0
+      );
+    });
+  }, [messages, segmentMarkers]);
+
+  const timelineRows = useMemo(() => {
+    const dividerAfterByMsgId = new Map<string, string>();
+    if (segmentMarkers.length > 0 && messages.length > 0) {
+      const msgIndexById = new Map(messages.map((m, idx) => [m.id, idx]));
+      for (const marker of segmentMarkers) {
+        const label = formatSegmentRolloverLabel(marker.rolledAt, referenceNowMs);
+        if (msgIndexById.has(marker.afterMessageId)) {
+          dividerAfterByMsgId.set(marker.afterMessageId, label);
+          continue;
+        }
+        // Fallback when the exact boundary message was deleted via single-message delete
+        let anchorId: string | null = null;
+        for (const m of messages) {
+          const createdAt = m.metadata?.createdAt;
+          if (!createdAt) continue;
+          const cmp = compareCueMessageCursors(
+            { createdAt, id: m.id },
+            { createdAt: marker.createdAt, id: marker.afterMessageId },
+          );
+          if (cmp <= 0) {
+            anchorId = m.id;
+          } else {
+            break;
+          }
+        }
+        if (anchorId) {
+          dividerAfterByMsgId.set(anchorId, label);
+        }
+      }
+    }
+
+    let lastBucket = "";
+    return messages.map((msg, idx) => {
+      const bucket = calendarDayBucket(msg.metadata?.createdAt);
+      const showDayDivider = bucket !== lastBucket;
+      lastBucket = bucket;
+      const dayLabel = formatCalendarDayLabel(msg.metadata?.createdAt, referenceNowMs);
+      const isHistoricalAssistant =
+        msg.role === "assistant" && messages.slice(idx + 1).some((later) => later.role === "user");
+      const segmentAfterLabel = dividerAfterByMsgId.get(msg.id) ?? null;
+      return { msg, idx, dayLabel, showDayDivider, isHistoricalAssistant, segmentAfterLabel };
+    });
+  }, [messages, referenceNowMs, segmentMarkers]);
+
+  const welcome = !messages.length && !localNotices.length && !isBusy && !error;
+
+  const memoryPosters = useMemo(() => {
+    if (!memoryOpen) return [];
+    const urls: string[] = [];
+    const seen = new Set<string>();
+    const add = (posterPath?: string | null) => {
+      if (!posterPath || urls.length >= 3) return;
+      const url = tmdbImageUrl(posterPath, "w342");
+      if (url && !seen.has(url)) {
+        seen.add(url);
+        urls.push(url);
+      }
+    };
+    for (const recap of initialHistory.recaps) add(recap.posterPath);
+    for (const msg of [...messages].reverse()) {
+      for (const part of msg.parts) {
+        if (!part || typeof part !== "object") continue;
+        const p = part as { input?: { posterPath?: string | null }; output?: { choices?: Array<{ posterPath?: string | null }>; results?: Array<{ posterPath?: string | null }> } };
+        add(p.input?.posterPath);
+        if (Array.isArray(p.output?.choices)) for (const c of p.output.choices) add(c?.posterPath);
+        if (Array.isArray(p.output?.results)) for (const r of p.output.results) add(r?.posterPath);
+        if (urls.length >= 3) return urls;
+      }
+    }
+    return urls;
+  }, [initialHistory.recaps, memoryOpen, messages]);
+
+  const isCompactMemoryLayout = () =>
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(max-width: 950px)").matches;
+
+  const toggleMemory = useCallback((next: boolean) => {
+    if (next && !memoryOpen) {
+      savedScrollTopRef.current = isCompactMemoryLayout() ? (scrollRef.current?.scrollTop ?? null) : null;
+      setMemoryOpen(true);
+      return;
+    }
+    if (!next && memoryOpen) {
+      setMemoryOpen(false);
+      const restore = savedScrollTopRef.current;
+      savedScrollTopRef.current = null;
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (restore !== null && isCompactMemoryLayout() && scrollRef.current) {
+            scrollRef.current.scrollTop = restore;
+          }
+          memoryToggleRef.current?.focus();
+        });
+      }
+    }
+  }, [memoryOpen, scrollRef]);
+
+  useEffect(() => {
+    if (!memoryOpen || !isCompactMemoryLayout()) return;
+    const frame = window.requestAnimationFrame(() => {
+      memoryCloseRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [memoryOpen]);
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className={`cue-wrap${memoryOpen ? " mem-open" : ""}`}>
+        <div className={`cue-main relative ${welcome ? "sm:justify-center sm:pb-[6dvh]" : ""}`}>
+          <div className="cue-title">
+            <h1>
+              <CueFace size={32} expression={isBusy ? "working" : "idle"} />
+              Cue <span>影伴</span>
+            </h1>
+            {viewerModel && <small className="cue-viewer-model" title={viewerModel}>{viewerModel}</small>}
+            <div className="flow">
+              <button
+                ref={memoryToggleRef}
+                id="cue-memory-toggle"
+                type="button"
+                aria-expanded={memoryOpen}
+                aria-controls="cue-memory-aside"
+                className={`button${memoryOpen ? " is-current" : ""}`}
+                onClick={() => toggleMemory(!memoryOpen)}
+              >
+                <BookHeart size={16} aria-hidden="true" />
+                Cue 记得你
+              </button>
+            </div>
+          </div>
+          <div
+            ref={scrollRef}
+            onWheel={() => setDisclosureHold(false)}
+            onTouchMove={() => setDisclosureHold(false)}
+            className={`cue-scroll relative ${welcome ? "flex-1 sm:flex-initial" : "flex-1"}`}
+          >
+            <div
+              ref={contentRef}
+              className={`cue-stream${welcome ? " is-welcome" : ""}`}
+            >
+              {/* Upward History / Archived Segment Expansion */}
+              {hasMore ? (
+                <div className="flex justify-center pt-1">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    data-testid={
+                      hasArchivedSegments && !hasExpandedArchivedMessages
+                        ? "cue-expand-archived-segment"
+                        : "cue-load-older-messages"
+                    }
+                    disabled={loadingOlder || slashBusy}
+                    onClick={() => void loadOlderMessages()}
+                  >
+                    {loadingOlder ? (
+                      <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                    ) : (
+                      <History size={13} aria-hidden="true" />
+                    )}
+                    {hasArchivedSegments && !hasExpandedArchivedMessages
+                      ? "查看上一轮对话记录"
+                      : "加载更早对话"}
+                  </Button>
+                </div>
+              ) : null}
+
+              {welcome ? (
+                <div className="flex flex-col items-center gap-4 text-center" data-testid="cue-welcome">
+                  <CueFace size={76} expression="idle" />
+                  <h1 className="text-[clamp(1.45rem,3.2vw,2rem)] font-semibold tracking-tight text-[var(--m2-ink)]">今晚想看什么？</h1>
+                </div>
+              ) : null}
+
+              {timelineRows.map(
+                ({ msg, idx, dayLabel, showDayDivider, isHistoricalAssistant, segmentAfterLabel }) => {
+                  const isLatestAssistant = idx === messages.length - 1 && msg.role === "assistant";
+                  return (
+                    <div key={msg.id} className="flex min-w-0 max-w-full flex-col gap-2.5">
+                      {showDayDivider ? <TimelineDivider label={dayLabel} /> : null}
+                      <CueMessageBubble
+                        message={msg}
+                        storageId={storageId}
+                        drives={drives}
+                        undoneMemoryKeys={undoneMemoryKeys}
+                        canConfigureSources={initialHistory.canConfigureSources === true}
+                        isHistoricalAssistant={isHistoricalAssistant}
+                        isStreamingThis={isBusy && isLatestAssistant}
+                        liveLabel={isBusy && isLatestAssistant ? livePresence.label : undefined}
+                        isLatestAssistant={isLatestAssistant && !isBusy && !withdrawBusy && !slashBusy}
+                        busy={isBusy || withdrawBusy || slashBusy}
+                        isDemo={isDemo}
+                        onApprove={(item, overrides) => {
+                          statusRef.current = "submitted";
+                          if (overrides) {
+                            pendingApprovalOverridesRef.current.set(item.approvalId, overrides);
+                          }
+                          void addToolApprovalResponse({
+                            id: item.approvalId,
+                            approved: true,
+                          });
+                        }}
+                        onReject={(item, reason) => {
+                          statusRef.current = "submitted";
+                          void addToolApprovalResponse({
+                            id: item.approvalId,
+                            approved: false,
+                            reason: reason ?? "用户选择暂不执行该操作",
+                          });
+                        }}
+                        onRetryInterrupted={() => {
+                          clearError();
+                          statusRef.current = "submitted";
+                          void sendMessage();
+                        }}
+                        onSelectUserChoice={(toolCallId, option) => {
+                          if (isBusy) return;
+                          clearError();
+                          pendingClientToolOutputIdsRef.current.add(toolCallId);
+                          statusRef.current = "submitted";
+                          const output: AskUserChoiceOutput = {
+                            selectedId: option.id,
+                            selectedLabel: option.label,
+                            ...(option.tmdbId !== undefined ? { tmdbId: option.tmdbId } : {}),
+                            ...(option.mediaType !== undefined ? { mediaType: option.mediaType } : {}),
+                          };
+                          void addToolOutput({
+                            tool: "askUserChoice",
+                            toolCallId,
+                            output,
+                          });
+                        }}
+                        onRetryUserChoice={(toolCallId) => {
+                          if (isBusy) return;
+                          clearError();
+                          statusRef.current = "submitted";
+                          pendingClientToolOutputIdsRef.current.add(toolCallId);
+                          void sendMessage();
+                        }}
+                        onRequestFromChoice={requestFromChoice}
+                        onUndoMemory={handleUndoMemory}
+                        onRegenerate={() => {
+                          if (slashBusy || topicChangeInFlightRef.current) return;
+                          clearError();
+                          statusRef.current = "submitted";
+                          void regenerate();
+                        }}
+                        onDelete={() => void handleDeleteMessage(msg.id)}
+                        onWithdraw={canWithdrawCueMessage(msg, segmentBoundary) ? () => void handleWithdrawMessage(msg.id) : undefined}
+                        withdrawDisabled={withdrawBusy || slashBusy}
+                        onManageMemory={() => toggleMemory(true)}
+                        onToggle={() => {
+                          stopScroll();
+                          setDisclosureHold(true);
+                        }}
+                        onToast={showToast}
+                      />
+                      {segmentAfterLabel ? <SegmentBoundaryDivider label={segmentAfterLabel} /> : null}
+                    </div>
+                  );
+                },
+              )}
+
+              {localNotices.map((notice) => (
+                <div
+                  key={notice.id}
+                  data-testid="cue-slash-notice"
+                  className="flex max-w-[min(92%,640px)] flex-col gap-2 rounded-[22px] bg-[var(--m2-paper-1)] px-4 py-3.5 text-[14px] leading-[1.64] text-[var(--m2-ink)] shadow-[var(--m2-shadow-subtle)]"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[var(--m2-accent-text)]">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Sparkles size={12} aria-hidden="true" />
+                      {notice.title}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="关闭提示"
+                      onClick={() => dismissLocalNotice(notice.id)}
+                      className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-3)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)]"
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  </div>
+                  <div className="[&_code]:rounded-[6px] [&_code]:bg-[var(--m2-paper-2)] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:text-[12px] [&_li]:my-1 [&_p]:my-1.5 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_strong]:font-semibold [&_strong]:text-[var(--m2-ink)] [&_ul]:my-1.5 [&_ul]:list-disc [&_ul]:pl-5">
+                    <Streamdown mode="static">{notice.text}</Streamdown>
+                  </div>
+                </div>
+              ))}
+
+              {isBusy && messages.at(-1)?.role !== "assistant" ? (
+                <CueThinkingWhisper
+                  label={livePresence.label || "正在思考…"}
+                  expression={status === "submitted" ? "thinking" : "working"}
+                />
+              ) : null}
+
+              {error ? (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] bg-[var(--m2-danger-soft)] px-4 py-3 text-xs text-[var(--m2-danger)]">
+                  <CueFace size={26} expression="puzzled" />
+                  <span>对话暂时中断：{formatCueErrorMessage(error)}</span>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      clearError();
+                      statusRef.current = "submitted";
+                      if (hasUnfinishedApprovalOnLastAssistant) {
+                        void sendMessage();
+                      } else {
+                        void regenerate();
+                      }
+                    }}
+                  >
+                    <RefreshCw size={12} aria-hidden="true" />
+                    {hasUnfinishedApprovalOnLastAssistant ? "重试执行" : "重试"}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+
+            {/* Floating Stick-To-Bottom Pill with Live Unread Count & Spring Motion */}
+            <AnimatePresence>
+              {!isAtBottom && messages.length > 2 && (unseenCount > 0 || !disclosureHold) ? (
+                <motion.div
+                  key="cue-scroll-pill"
+                  initial={{ opacity: 0, y: 10, scale: 0.94 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 8, scale: 0.94 }}
+                  transition={{ type: "spring", stiffness: 420, damping: 30 }}
+                  className="pointer-events-none sticky bottom-3 flex justify-center"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUnseenCount(0);
+                      void scrollToBottom();
+                    }}
+                    className={`pointer-events-auto inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-xs font-medium shadow-xl backdrop-blur-2xl transition-colors ${
+                      unseenCount > 0
+                        ? "bg-[var(--m2-accent)] text-[var(--m2-accent-ink)] hover:bg-[var(--m2-accent-hover)]"
+                        : "bg-[var(--m2-paper-2)]/90 text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
+                    }`}
+                  >
+                    <span>{unseenCount > 0 ? `${unseenCount} 条新消息` : "回到底部"}</span>
+                    <ArrowDown size={13} aria-hidden="true" />
+                  </button>
+                </motion.div>
+              ) : null}
+            </AnimatePresence>
+          </div>
+
+          <div className="cue-send relative w-full">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitText(input);
+              }}
+              onDragEnter={(e) => {
+                const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
+                if (!hasFiles) return;
+                e.preventDefault();
+                dragDepthRef.current += 1;
+                setIsDraggingFiles(true);
+              }}
+              onDragOver={(e) => {
+                const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
+                if (!hasFiles) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "copy";
+              }}
+              onDragLeave={(e) => {
+                const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
+                if (!hasFiles) return;
+                e.preventDefault();
+                dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+                if (dragDepthRef.current === 0) {
+                  setIsDraggingFiles(false);
+                }
+              }}
+              onDrop={(e) => {
+                const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
+                if (!hasFiles) return;
+                e.preventDefault();
+                dragDepthRef.current = 0;
+                setIsDraggingFiles(false);
+                const dropped = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+                if (dropped.length > 0) {
+                  composerAttachments.addFiles(dropped);
+                }
+              }}
+              className={`relative z-10${isDraggingFiles ? " is-dragging" : ""}`}
+            >
+              {isDraggingFiles ? (
+                <div className="px-2 pt-0.5 text-xs font-medium text-[var(--m2-accent-text)]">
+                  松开即可添加图片或字幕
+                </div>
+              ) : null}
+
+              {attachedMediaContext ? (
+                <div
+                  data-testid="cue-media-context-chip"
+                  className="ml-1 inline-flex max-w-[calc(100%-0.5rem)] items-center gap-1.5 self-start rounded-full border border-[var(--m2-rule-subtle)] bg-[var(--m2-paper-1)] pl-2.5 text-xs text-[var(--m2-ink)]"
+                >
+                  <Film size={13} className="shrink-0 text-[var(--m2-accent-text)]" aria-hidden="true" />
+                  <span className="truncate" title={attachedMediaContext.title}>{attachedMediaContext.title}</span>
+                  {attachedMediaContext.year ? (
+                    <span className="shrink-0 text-[var(--m2-ink-2)]">({attachedMediaContext.year})</span>
+                  ) : null}
+                  <button
+                    type="button"
+                    aria-label="移除关联影片"
+                    onClick={() => {
+                      setAttachedMediaContext(null);
+                      textareaRef.current?.focus();
+                    }}
+                    className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-full text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              ) : null}
+
+              <CueAttachmentTray
+                items={composerAttachments.items}
+                onRemove={composerAttachments.remove}
+              />
+
+              {composerAttachments.hasUploading ? (
+                <div className="px-2 text-[11px] text-[var(--m2-ink-3)]">附件上传中…</div>
+              ) : null}
+
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onPaste={(e) => {
+                  const images = extractClipboardImageFiles(e.clipboardData);
+                  if (!images.length) return;
+                  e.preventDefault();
+                  composerAttachments.addFiles(images);
+                }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key !== "Enter" || e.shiftKey) return;
+                  e.preventDefault();
+                  submitText(input);
+                }}
+                placeholder={attachedMediaContext ? `围绕《${attachedMediaContext.title}》聊聊…` : "和 Cue 聊聊…"}
+                aria-label="发消息给影伴"
+                className="m2-no-outline max-h-[168px] min-h-[34px] w-full resize-none border-0 bg-transparent px-1.5 py-1.5 text-base leading-[22px] text-[var(--m2-ink)] placeholder:text-[var(--m2-ink-3)]"
+              />
+              <div className="flex w-full items-center justify-between gap-2">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept="image/jpeg,image/png,image/webp,.srt,.ass,.ssa,.vtt"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  className="sr-only"
+                  onChange={(e) => {
+                    const selected = e.target.files ? Array.from(e.target.files) : [];
+                    e.target.value = "";
+                    if (selected.length > 0) {
+                      composerAttachments.addFiles(selected);
+                    }
+                  }}
+                />
+
+                <button
+                  type="button"
+                  aria-label="添加图片或字幕文件"
+                  title="添加图片或字幕文件"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--m2-ink-2)] transition-colors hover:bg-[var(--m2-paper-3)] hover:text-[var(--m2-ink)]"
+                >
+                  <Paperclip size={19} aria-hidden="true" />
+                </button>
+
+                {isBusy ? (
+                  <button
+                    type="button"
+                    onClick={() => void stop()}
+                    aria-label="停止生成"
+                    className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-paper-3)] text-[var(--m2-ink)] transition-colors hover:bg-[var(--m2-paper-active)]"
+                  >
+                    <Square size={12} fill="currentColor" aria-hidden="true" />
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={
+                      (!input.trim() && readyAttachmentCount === 0) ||
+                      composerAttachments.hasUploading || withdrawBusy
+                    }
+                    title={composerAttachments.hasUploading ? "附件上传中…" : "发送消息"}
+                    aria-label="发送消息"
+                    className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--m2-cta-bg)] text-[var(--m2-cta-ink)] transition-colors duration-150 hover:bg-[var(--m2-cta-hover)] active:bg-[var(--m2-cta-active)] disabled:cursor-not-allowed disabled:border disabled:border-[var(--m2-rule)] disabled:bg-[var(--m2-paper-3)] disabled:text-[var(--m2-ink-2)] disabled:opacity-100"
+                  >
+                    <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </form>
+          </div>
+        </div>
+        {memoryOpen ? (
+          <aside id="cue-memory-aside" className="memory-aside" aria-label="Cue 的记忆">
+            <button
+              ref={memoryCloseRef}
+              id="cue-memory-close"
+              type="button"
+              className="icon mem-close"
+              aria-label="收起记忆"
+              onClick={() => toggleMemory(false)}
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
+            <Memory posters={memoryPosters} readOnly={isDemo} />
+          </aside>
+        ) : null}
+      </div>
+    </MotionConfig>
+  );
+}
+export { CueChatClient as MuseChatClient };
+
+/** Borderless centered timestamp caption */
+function TimelineDivider({ label }: { label: string }) {
+  return (
+    <div className="py-2 text-center text-xs font-medium text-[var(--m2-ink-3)]">
+      {label}
+    </div>
+  );
+}
+
+/** Non-destructive segment rollover hairline divider (`── 新话题 · HH:mm ──`) */
+function SegmentBoundaryDivider({ label }: { label: string }) {
+  return (
+    <div
+      data-testid="cue-segment-divider"
+      className="my-2 flex items-center justify-center gap-3 py-1.5 text-[11px] font-medium text-[var(--m2-ink-3)] select-none"
+    >
+      <span className="h-px max-w-[72px] flex-1 bg-[var(--m2-rule-subtle)]" aria-hidden="true" />
+      <span>{label}</span>
+      <span className="h-px max-w-[72px] flex-1 bg-[var(--m2-rule-subtle)]" aria-hidden="true" />
+    </div>
+  );
+}
+
+function CueReceipt({ title, line, activity, storageId }: {
+  title?: string | undefined; line: string; activity?: boolean; storageId?: string | undefined;
+}) {
+  const { dismissMediaSheetForNavigation } = useCinemaOverlay();
+  return (
+    <div role="status" className="flex w-fit max-w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-2xl bg-[var(--m2-paper-2)]/80 px-4 py-3 text-[13px] leading-relaxed">
+      <div className="min-w-0">
+        {title ? <strong className="mb-0.5 block font-medium">{title}</strong> : null}
+        <span className="text-[var(--m2-ink-2)]">{line}</span>
+      </div>
+      {activity ? (
+        <Link href={storageId ? `/feed?w=${encodeURIComponent(storageId)}` : "/feed"}
+          onNavigate={dismissMediaSheetForNavigation} className="whitespace-nowrap font-medium text-[var(--m2-accent-text)] hover:underline">
+          查看动态
+        </Link>
+      ) : null}
+    </div>
+  );
+}
+
+function ReplyFace({ message, busy, latest }: { message: CueUIMessage; busy: boolean; latest: boolean }) {
+  // Mounting a transcript must not celebrate a previous day's results again.
+  const [live] = useState(() => busy || !message.metadata?.createdAt);
+  return <CueFace size={33} expression={replyExpression(message.parts, busy, latest, live)} />;
+}
+
+export function CueMessageBubble({
+  canConfigureSources,
+  message,
+  storageId,
+  drives,
+  undoneMemoryKeys,
+  isHistoricalAssistant,
+  isStreamingThis,
+  liveLabel,
+  isLatestAssistant,
+  busy,
+  isDemo,
+  onApprove,
+  onReject,
+  onRetryInterrupted,
+  onSelectUserChoice,
+  onRetryUserChoice,
+  onRequestFromChoice,
+  onUndoMemory,
+  onRegenerate,
+  onDelete,
+  onWithdraw,
+  withdrawDisabled,
+  onManageMemory,
+  onToggle,
+  onToast,
+}: {
+  message: CueUIMessage;
+  storageId?: string | undefined;
+  drives: CueHistoryResponse["drives"];
+  canConfigureSources?: boolean;
+  undoneMemoryKeys: Record<string, boolean>;
+  isHistoricalAssistant: boolean;
+  isStreamingThis: boolean;
+  liveLabel?: string | undefined;
+  isLatestAssistant: boolean;
+  busy: boolean;
+  isDemo: boolean;
+  onApprove: (item: PendingApprovalCardItem, overrides?: ApprovalDecisionOverrides) => void;
+  onReject: (item: PendingApprovalCardItem, reason?: string) => void;
+  onRetryInterrupted: () => void;
+  onSelectUserChoice: (toolCallId: string, option: AskUserChoiceOption) => void;
+  onRetryUserChoice: (toolCallId: string) => void;
+  onRequestFromChoice?: (choice: CueChoiceCardItem) => void;
+  onUndoMemory: (key: string) => void;
+  onRegenerate: () => void;
+  onDelete: () => void;
+  onWithdraw?: (() => void) | undefined;
+  withdrawDisabled?: boolean;
+  onManageMemory?: (() => void) | undefined;
+  onToggle?: (() => void) | undefined;
+  onToast: (msg: string) => void;
+}) {
+  const channel = message.metadata?.channel;
+  const channelBadge =
+    channel === "wechat" ? "来自微信" : channel === "telegram" ? "来自 Telegram" : null;
+
+  if (message.role === "user") {
+    const text = message.parts
+      .filter((p): p is Extract<UIMessage["parts"][number], { type: "text" }> => p.type === "text")
+      .map((p) => p.text)
+      .join("\n");
+    return (
+      <div className="group/msg flex max-w-[min(80%,520px)] flex-col items-end gap-1.5 self-end">
+        {channelBadge ? (
+          <span className="px-2 text-[11px] text-[var(--m2-ink-3)]">{channelBadge}</span>
+        ) : null}
+        <CueMessageAttachments parts={message.parts} />
+        {text.trim().length > 0 ? (
+          <div className="user-line !m-0 !max-w-full">
+            {text}
+          </div>
+        ) : null}
+        <div className="flex items-center gap-1 pr-1 opacity-75 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/msg:opacity-100 focus-within:opacity-100">
+          {onWithdraw ? (
+            <button
+              type="button"
+              aria-label="撤回此条消息至输入框"
+              title="撤回此条消息及后续对话"
+              onClick={onWithdraw}
+              disabled={withdrawDisabled}
+              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--m2-ink-3)] transition-colors hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-accent-text)] disabled:cursor-not-allowed disabled:opacity-50 sm:h-7 sm:px-2"
+            >
+              <Undo2 size={11} aria-hidden="true" />
+              撤回
+            </button>
+          ) : null}
+          <button
+            type="button"
+            aria-label="删除此条消息"
+            onClick={onDelete}
+            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-danger)] sm:h-7 sm:px-2"
+          >
+            <Trash2 size={11} aria-hidden="true" />
+            删除
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const toolSteps: CueClue[] = [];
+  const choiceCards: Array<{ id: string; payload: CueChoiceCardPayload }> = [];
+  const userChoiceCards: Array<{
+    toolCallId: string;
+    state: string;
+    input: AskUserChoiceInput;
+    output?: AskUserChoiceOutput | undefined;
+    needsContinuationRetry?: boolean;
+  }> = [];
+  const approvalCards: PendingApprovalCardItem[] = [];
+  const legacyConfirms: Array<{
+    id: string;
+    input: CueConfirmCardInput;
+    output?: { confirmed?: boolean; ok?: boolean; message?: string } | undefined;
+  }> = [];
+  const memoryEvents: Array<{
+    id: string;
+    kind: "saved" | "deleted";
+    key: string;
+    content?: string;
+  }> = [];
+  const profileEvents: Array<{ id: string; label: string; receipt?: CueChangeReceipt }> = [];
+  const collectionProposals: Array<{
+    id: string;
+    ready: boolean;
+    payload: CueCollectionProposalPayload;
+  }> = [];
+  const textBlocks: string[] = [];
+  type OrderedBlock =
+    | { kind: "text"; index: number }
+    | { kind: "toolSteps"; steps: typeof toolSteps }
+    | { kind: "userChoice"; index: number }
+    | { kind: "choice"; index: number }
+    | { kind: "receipt"; line: string; title?: string; activity?: boolean }
+    | { kind: "approval"; items: PendingApprovalCardItem[] }
+    | { kind: "profileEvent"; index: number }
+    | { kind: "memoryEvent"; index: number }
+    | { kind: "collectionProposal"; index: number }
+    | { kind: "legacyConfirm"; index: number }
+    | { kind: "stepBoundary" };
+  const orderedBlocks: OrderedBlock[] = [];
+  let setup: SourceSetup | undefined;
+  const appendToolStep = (step: (typeof toolSteps)[number]) => {
+    toolSteps.push(step);
+    const previous = findAdjacentCueToolStepBlock(orderedBlocks);
+    if (previous?.kind === "toolSteps") previous.steps.push(step);
+    else orderedBlocks.push({ kind: "toolSteps", steps: [step] });
+  };
+  const appendApprovalCard = (card: PendingApprovalCardItem) => {
+    approvalCards.push(card);
+    if (approvalCards.length === 1) orderedBlocks.push({ kind: "approval", items: approvalCards });
+  };
+
+  const receipts = new Set<string>();
+  const stepActionReceipts = new Set<number>();
+  const succeededIntentKeys = new Set<string>();
+  const pendingTargets = new Set<string>();
+  let scanStep = 0;
+  for (let i = 0; i < message.parts.length; i += 1) {
+    const part = message.parts[i]!;
+    if (part.type === "step-start") {
+      scanStep += 1;
+      continue;
+    }
+    if (!part || typeof part !== "object" || !("toolCallId" in part)) continue;
+    const p = part as {
+      type: string;
+      toolCallId?: string;
+      toolName?: string;
+      state?: string;
+      output?: unknown;
+      input?: unknown;
+      approval?: { id: string; approved?: boolean };
+    };
+    const name = p.toolName ?? p.type.replace(/^tool-/, "");
+    if (!CUE_APPROVAL_TOOL_NAMES.has(name)) continue;
+    const out = p.output as { duplicate?: boolean; intentKey?: string; status?: string; ok?: boolean } | undefined;
+    if (Boolean(p.approval) || (p.state === "output-available" && out?.ok === true)) {
+      stepActionReceipts.add(scanStep);
+    }
+    const inp = p.input as PendingApprovalCardItem["input"] | undefined;
+    const target = inp?.tmdbId ? cueActionTarget(TOOL_NAME_TO_ACTION[name as CueApprovalToolName], inp, storageId) : (p.toolCallId ?? `${name}-${i}`);
+    if ((p.state === "approval-requested" || p.state === "approval-responded") && inp) {
+      pendingTargets.add(target);
+    }
+    if (!p.approval && p.state === "output-available" && !out?.duplicate && out?.status !== "duplicate_intent" && out?.ok === true) {
+      succeededIntentKeys.add(out.intentKey ?? target);
+    }
+  }
+  const hasAction = stepActionReceipts.size > 0;
+  let currentStep = 0;
+  for (let partIndex = 0; partIndex < message.parts.length; partIndex += 1) {
+    const part = message.parts[partIndex]!;
+    if (part.type === "step-start") {
+      currentStep += 1;
+      orderedBlocks.push({ kind: "stepBoundary" });
+      continue;
+    }
+    if (part.type === "text" && part.text.trim()) {
+      if (stepActionReceipts.has(currentStep)) continue;
+      textBlocks.push(part.text);
+      orderedBlocks.push({ kind: "text", index: textBlocks.length - 1 });
+      continue;
+    }
+    if (part.type.startsWith("tool-") || part.type === "dynamic-tool") {
+      const p = part as {
+        type: string;
+        toolCallId?: string;
+        toolName?: string;
+        state?: string;
+        output?: unknown;
+        input?: unknown;
+        approval?: { id: string; approved?: boolean; reason?: string };
+        errorText?: string;
+      };
+      const name = p.toolName ?? p.type.replace(/^tool-/, "");
+      const callId = p.toolCallId ?? `${name}-${partIndex}`;
+      const result = p.output as { duplicate?: boolean; intentKey?: string; status?: string; message?: string; ok?: boolean } | undefined;
+      if (result?.duplicate || result?.status === "duplicate_intent") continue;
+      if (!p.approval && CUE_APPROVAL_TOOL_NAMES.has(name) && (p.state === "output-available" || p.state === "output-error")) {
+        const input = p.input as PendingApprovalCardItem["input"] | undefined;
+        const target = input?.tmdbId ? cueActionTarget(TOOL_NAME_TO_ACTION[name as CueApprovalToolName], input, storageId) : callId;
+        const key = result?.intentKey ?? target;
+        const isSuccess = p.state === "output-available" && result?.ok === true;
+        if (!isSuccess && (succeededIntentKeys.has(key) || pendingTargets.has(target))) continue;
+        if (receipts.has(key)) continue;
+        receipts.add(key);
+        if (p.state === "output-error" || result?.status === CUE_UNVERIFIED_MEDIA) {
+          appendToolStep({ id: callId, status: "error", detail: null, hasEvidence: false,
+            label: result?.status === CUE_UNVERIFIED_MEDIA ? "还没核实到这部作品" : "暂时无法核实执行结果" });
+          continue;
+        }
+      }
+
+      if (p.state === "output-available" && ["inspectDrivesAndQueue", "checkEpisodeResources", "checkMovieResources",
+        "acquireMovie", "acquireSeries", "replaceSource"].includes(name)) {
+        const result = p.output as { sourceSetup?: SourceSetup; setupResolved?: boolean } | undefined;
+        setup = result?.setupResolved ? undefined : result?.sourceSetup;
+      }
+      if (name === "checkMovieResources" && p.state === "output-available") {
+        const result = p.output as (SourceReceipt & { title?: string; mediaType?: string }) | undefined;
+        if (result?.mediaType === "movie" && result.title) {
+          orderedBlocks.push({ kind: "receipt", title: result.title, line: lookupLine(result) });
+        } else {
+          orderedBlocks.push({ kind: "receipt", line: result?.message ?? "暂时没查到这部电影的资源状态。" });
+        }
+        continue;
+      }
+      if (name === "checkEpisodeResources" && p.state === "output-available") {
+        const result = p.output as (CueLookupResult & SourceReceipt) | undefined;
+        if (result?.episodeNumber && result.seasonNumber) {
+          orderedBlocks.push({ kind: "receipt", title: `第 ${result.seasonNumber} 季第 ${result.episodeNumber} 集`, line: lookupLine(result) });
+        } else {
+          orderedBlocks.push({ kind: "receipt", line: result?.message ?? "暂时没查到这集的资源状态。" });
+        }
+        continue;
+      }
+      if (!p.approval && CUE_APPROVAL_TOOL_NAMES.has(name) && p.state === "output-available") {
+        if (result?.message && result.status !== CUE_UNVERIFIED_MEDIA) {
+          orderedBlocks.push({
+            kind: "receipt", line: result.message,
+            activity: ["queued", "already_queued", "dispatched_to_peer", "already_running_on_peer", "already_running", "queued_waiting_for_peer"].includes(result.status ?? ""),
+          });
+          continue;
+        }
+      }
+      if (CUE_APPROVAL_TOOL_NAMES.has(name) &&
+          (p.output as { status?: string } | undefined)?.status !== CUE_UNVERIFIED_MEDIA) {
+        const inp = p.input as PendingApprovalCardItem["input"] | undefined;
+        const isReadyApprovalState =
+          (p.state === "approval-requested" && Boolean(p.approval?.id)) ||
+          p.state === "approval-responded" ||
+          p.state === "output-available" ||
+          p.state === "output-denied" ||
+          p.state === "output-error";
+        if (inp && inp.title && inp.tmdbId && isReadyApprovalState) {
+          appendApprovalCard({
+            toolCallId: callId,
+            approvalId: p.approval?.id ?? callId,
+            toolName: name as CueApprovalToolName,
+            state: p.state as PendingApprovalCardItem["state"],
+            input: {
+              ...inp,
+              reason: inp.reason ?? "确认后将立即执行此操作",
+            },
+            output: p.output as { ok?: boolean; message?: string } | undefined,
+            approval: p.approval,
+            errorText: p.errorText,
+          });
+          continue;
+        }
+      }
+
+      if (name === "askUserChoice") {
+        const inp = p.input as Partial<AskUserChoiceInput> | undefined;
+        const opts = Array.isArray(inp?.options)
+          ? inp.options.filter(
+              (o): o is AskUserChoiceOption =>
+                Boolean(o && typeof o.id === "string" && typeof o.label === "string"),
+            )
+          : [];
+        if (inp?.question && opts.length > 0 && p.toolCallId) {
+          const hasFollowupPart = message.parts.slice(partIndex + 1).some((later) => {
+            const lp = later as { type?: string; toolName?: string; text?: string };
+            if (lp.type === "step-start") return true;
+            if (lp.type === "text" && typeof lp.text === "string" && lp.text.trim().length > 0) return true;
+            if (typeof lp.type === "string" && lp.type.startsWith("tool-") && lp.type !== "tool-askUserChoice") {
+              return true;
+            }
+            if (lp.type === "dynamic-tool" && lp.toolName !== "askUserChoice") return true;
+            return false;
+          });
+          userChoiceCards.push({
+            toolCallId: p.toolCallId,
+            state: p.state ?? "input-available",
+            input: { question: inp.question, options: opts },
+            output:
+              p.state === "output-available"
+                ? (p.output as AskUserChoiceOutput | undefined)
+                : undefined,
+            needsContinuationRetry:
+              p.state === "output-available" && !hasFollowupPart && isLatestAssistant && !isHistoricalAssistant,
+          });
+          orderedBlocks.push({ kind: "userChoice", index: userChoiceCards.length - 1 });
+        }
+        continue;
+      }
+
+      if (name === "presentMediaChoices") {
+        const candidate = (p.state === "output-available" ? p.output : undefined) as Partial<CueChoiceCardPayload> | undefined;
+        if (candidate && Array.isArray(candidate.choices) && candidate.choices.length > 0) {
+          choiceCards.push({
+            id: callId,
+            payload: {
+              question: candidate.question ?? "",
+              note: candidate.note ?? "",
+              choices: candidate.choices,
+            },
+          });
+          orderedBlocks.push({ kind: "choice", index: choiceCards.length - 1 });
+        }
+        continue;
+      }
+
+      if (name === "proposeCollection") {
+        const isReady = p.state === "output-available";
+        const rawOut = p.output as { blocked?: boolean; reason?: string } | undefined;
+        if (isReady && rawOut?.blocked) {
+          appendToolStep({
+            id: callId,
+            label: "起草片单提案未生效",
+            detail: "外部资料不能代你创建片单。",
+            status: "error",
+          });
+          continue;
+        }
+        const cand = p.output as Partial<CueCollectionProposalPayload> | undefined;
+        if (cand && cand.title && Array.isArray(cand.items) && cand.items.length > 0) {
+          collectionProposals.push({
+            id: callId,
+            ready: isReady,
+            payload: {
+              title: cand.title,
+              description: cand.description ?? "",
+              items: cand.items,
+            },
+          });
+          orderedBlocks.push({ kind: "collectionProposal", index: collectionProposals.length - 1 });
+        }
+        continue;
+      }
+
+      if (name === "rememberPreference" && p.state === "output-available") {
+        const result = p.output as { ok?: boolean; op?: string; message?: string; status?: string; receipt?: CueChangeReceipt; retired?: boolean } | undefined;
+        if (result?.status === "unchanged" || result?.retired) continue;
+        if (result?.ok) {
+          if (!profileEvents.some(event => event.id === "preference")) {
+            profileEvents.push({ id: "preference", ...(result.receipt && { receipt: result.receipt }), label: result.op === "forget" ? "已忘记这条偏好"
+              : result.op === "correct" ? "已更正观影偏好" : "已记住观影偏好" });
+            orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
+          }
+        } else if (result?.message) {
+          appendToolStep({ id: callId, label: "没有修改长期偏好", detail: result.message, status: "error" });
+        }
+        continue;
+      }
+
+      if ((name === "manageCueFile" || name === "updateAcquisitionPreferences") && p.state === "output-available") {
+        const out = p.output as {
+          ok?: boolean;
+          saved?: boolean;
+          blocked?: boolean;
+          reason?: string;
+          message?: string;
+          summary?: string;
+          path?: string;
+          kind?: CueWorkspaceFileRecord["kind"];
+          op?: string;
+          title?: string;
+          changeSummary?: string;
+        } | undefined;
+        if (name === "manageCueFile" && out?.ok === true && !out.blocked && typeof out.path === "string" && out.path) {
+          profileEvents.push({ id: callId, label: out.path === "SOUL.md" ? "已更新聊天风格"
+            : out.op === "delete" ? "已忘记这条偏好" : "已更新观影偏好" });
+          orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
+        } else if (name === "updateAcquisitionPreferences" && out?.ok === true && !out.blocked) {
+          profileEvents.push({ id: callId, label: "已更新选源偏好" });
+          orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
+        } else {
+          const reason = out?.message || out?.reason;
+          const errorByCode: Record<string, string> = {
+            stale_token: "文件已有新版，请重新查阅后再修改。",
+            locked: "记忆档案已锁定，不会被自动改写。",
+            invalid_path: "文件路径不正确。",
+            not_found: "找不到这份档案。",
+          };
+          appendToolStep({
+            id: callId,
+            label: "更新影伴档案未生效",
+            detail: errorByCode[reason ?? ""] ?? "这次没有修改你的设置。",
+            status: "error",
+          });
+        }
+        continue;
+      }
+
+      if ((name === "updateCueProfile" || name === "updateMuseProfile") && p.state === "output-available") {
+        const out = p.output as {
+          ok?: boolean;
+          blocked?: boolean;
+          reason?: string;
+          filename?: string;
+          title?: string;
+          changeSummary?: string;
+        } | undefined;
+        if (out?.ok !== false && !out?.blocked && out?.title) {
+          profileEvents.push({ id: callId, label: out.filename === "SOUL.md" ? "已更新聊天风格" : "已更新观影偏好" });
+          orderedBlocks.push({ kind: "profileEvent", index: profileEvents.length - 1 });
+        } else {
+          appendToolStep({
+            id: callId,
+            label: "更新影伴档案未生效",
+            detail: out?.reason ?? "被安全策略拦截",
+            status: "error",
+          });
+        }
+        continue;
+      }
+
+      if (name === "saveUserMemory" && p.state === "output-available") {
+        const out = p.output as { ok?: boolean; blocked?: boolean; reason?: string; key?: string; content?: string } | undefined;
+        if (out?.ok !== false && !out?.blocked && out?.key && out.content) {
+          memoryEvents.push({ id: callId, kind: "saved", key: out.key, content: out.content });
+          orderedBlocks.push({ kind: "memoryEvent", index: memoryEvents.length - 1 });
+        } else {
+          appendToolStep({
+            id: callId,
+            label: "保存偏好记忆未生效",
+            detail: out?.reason ?? "被安全策略拦截",
+            status: "error",
+          });
+        }
+        continue;
+      }
+
+      if (name === "deleteUserMemory" && p.state === "output-available") {
+        const out = p.output as { ok?: boolean; blocked?: boolean; reason?: string; key?: string; content?: string | null } | undefined;
+        if (out?.ok !== false && !out?.blocked && out?.key) {
+          memoryEvents.push({
+            id: callId,
+            kind: "deleted",
+            key: out.key,
+            ...(typeof out.content === "string" && out.content.trim() ? { content: out.content.trim() } : {}),
+          });
+          orderedBlocks.push({ kind: "memoryEvent", index: memoryEvents.length - 1 });
+        } else {
+          appendToolStep({
+            id: callId,
+            label: "删除偏好记忆未生效",
+            detail: out?.reason ?? "被安全策略拦截",
+            status: "error",
+          });
+        }
+        continue;
+      }
+
+      // Skip retired historical space tools silently without dead `/spaces` links
+      if (name === "proposeSpace" || name === "upsertSpace") {
+        continue;
+      }
+
+      if (name === "requestUserConfirmation") {
+        const req = p.input as Partial<CueConfirmCardInput> | undefined;
+        if (req && req.title && req.action && req.tmdbId) {
+          legacyConfirms.push({
+            id: callId,
+            input: {
+              action: req.action,
+              tmdbId: req.tmdbId,
+              mediaType: req.mediaType ?? "movie",
+              title: req.title,
+              year: req.year,
+              posterPath: req.posterPath ?? null,
+              reason: req.reason ?? "确认后执行",
+            },
+            output:
+              p.state === "output-available"
+                ? (p.output as { confirmed?: boolean; ok?: boolean; message?: string } | undefined)
+                : undefined,
+          });
+          orderedBlocks.push({ kind: "legacyConfirm", index: legacyConfirms.length - 1 });
+        }
+        continue;
+      }
+
+      const softReadFailed = p.state === "output-available" &&
+        ((name === "viewCueFile" && result?.ok === false) ||
+          (name === "webSearchMedia" && result?.status?.startsWith("upstream_")) ||
+          (name === "readWebPage" && !(p.output as { content?: string } | null)?.content));
+      const stepStatus: "running" | "done" | "error" =
+        p.state === "output-error" || softReadFailed
+          ? "error"
+          : p.state === "output-available"
+            ? "done"
+            : "running";
+      const labels = TOOL_LABELS[name] ?? { running: "正在核对信息…", done: "相关资料" };
+      const sources = stepStatus === "done" ? extractCueWebSources(name, p.output) : [];
+      appendToolStep({
+        id: callId,
+        label: stepStatus === "running" ? labels.running : labels.done,
+        detail:
+          stepStatus === "error"
+            ? (name === "viewCueFile" ? "未找到影伴档案" : "暂时没能核实")
+            : stepStatus === "done"
+              ? cueClueDetail(name, p.output)
+              : null,
+        status: stepStatus,
+        hasEvidence: stepStatus === "done" && cueClueHasEvidence(name, p.output),
+        ...(sources.length ? { sources } : {}),
+      });
+    }
+  }
+
+  const preferences = message.metadata?.cueRecall;
+  const hasRunningStep = isStreamingThis && toolSteps.some((s) => s.status === "running");
+  const consolidatedBlocks: OrderedBlock[] = orderedBlocks.filter((b) => b.kind !== "toolSteps");
+  if (toolSteps.length > 0 || preferences?.length) {
+    const clueBlock: OrderedBlock = { kind: "toolSteps", steps: toolSteps };
+    const lastTextIdx = consolidatedBlocks.reduce((acc, b, i) => (b.kind === "text" ? i : acc), -1);
+    if (hasRunningStep) {
+      if (lastTextIdx >= 0) {
+        consolidatedBlocks.splice(lastTextIdx + 1, 0, clueBlock);
+      } else {
+        consolidatedBlocks.push(clueBlock);
+      }
+    } else {
+      const cardKinds = new Set([
+        "choice",
+        "approval",
+        "collectionProposal",
+        "userChoice",
+        "receipt",
+        "profileEvent",
+        "memoryEvent",
+        "legacyConfirm",
+      ]);
+      const firstCardIdx = consolidatedBlocks.findIndex((b) => cardKinds.has(b.kind));
+      if (lastTextIdx >= 0) {
+        consolidatedBlocks.splice(lastTextIdx + 1, 0, clueBlock);
+      } else if (firstCardIdx >= 0) {
+        consolidatedBlocks.splice(firstCardIdx, 0, clueBlock);
+      } else {
+        consolidatedBlocks.push(clueBlock);
+      }
+    }
+  }
+  const firstClue = consolidatedBlocks.findIndex((b) => b.kind === "toolSteps");
+  const hasVisibleContent = consolidatedBlocks.some((b) => b.kind !== "stepBoundary");
+  if (!isStreamingThis && !hasVisibleContent) {
+    return null;
+  }
+
+  return (
+    <div className="group/msg assistant">
+      <ReplyFace message={message} busy={isStreamingThis} latest={isLatestAssistant} />
+      <div className="answer">
+      {channelBadge ? (
+        <span className="px-2 text-[11px] text-[var(--m2-ink-3)]">{channelBadge} · 影伴回复</span>
+      ) : null}
+
+      {isStreamingThis && !hasVisibleContent ? (
+        <div className="whisper" role="status" aria-live="polite" aria-atomic="true">
+          <i aria-hidden="true" className="motion-safe:animate-pulse" />
+          <span className="min-w-0 truncate">{liveLabel || "正在思考…"}</span>
+        </div>
+      ) : null}
+
+      {consolidatedBlocks.map((block, blockIndex) => {
+        switch (block.kind) {
+          case "text":
+            return (
+              <div
+                key={`text-${blockIndex}`}
+                className="cue-text max-w-full [overflow-wrap:anywhere] [&_a]:text-[var(--m2-accent-text)] [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--m2-rule)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--m2-ink-2)] [&_li]:my-1 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_strong]:font-semibold [&_strong]:text-[var(--m2-ink)] [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
+              >
+                <Streamdown mode={isStreamingThis ? "streaming" : "static"} isAnimating={isStreamingThis}>
+                  {textBlocks[block.index]}
+                </Streamdown>
+              </div>
+            );
+          case "receipt":
+            return <CueReceipt key={`receipt-${blockIndex}`} {...block} storageId={storageId} />;
+          case "toolSteps":
+            return <CueWhisper key={`steps-${blockIndex}`} steps={block.steps} streaming={isStreamingThis && !approvalCards.length}
+              preferences={blockIndex === firstClue ? preferences : undefined} onManageMemory={onManageMemory} onToggle={onToggle} />;
+          case "userChoice": {
+            const card = userChoiceCards[block.index]!;
+            return (
+              <CueUserChoiceCard
+                key={card.toolCallId}
+                toolCallId={card.toolCallId}
+                state={card.state}
+                input={card.input}
+                output={card.output}
+                isHistorical={isHistoricalAssistant}
+                busy={busy}
+                needsContinuationRetry={Boolean(card.needsContinuationRetry)}
+                onSelect={(option) => onSelectUserChoice(card.toolCallId, option)}
+                onRetryContinuation={() => onRetryUserChoice(card.toolCallId)}
+              />
+            );
+          }
+          case "choice": {
+            const card = choiceCards[block.index]!;
+            return (
+              <CueChoiceCard
+                key={card.id}
+                payload={card.payload}
+                busy={busy}
+                onRequestFromChoice={onRequestFromChoice}
+              />
+            );
+          }
+          case "profileEvent": {
+            const ev = profileEvents[block.index]!;
+            if (ev.receipt) return <PreferenceReceipt key={ev.receipt.version} receipt={ev.receipt} busy={busy} />;
+            return (
+              <Link key={ev.id} href="/settings?tab=cue"
+                className="inline-flex items-center gap-2 text-xs text-[var(--m2-ink-2)] no-underline hover:underline">
+                <Check size={14} aria-hidden className="text-[var(--m2-accent-text)]" />
+                {ev.label}
+              </Link>
+            );
+          }
+          case "memoryEvent": {
+            const ev = memoryEvents[block.index]!;
+            return (
+              <span key={ev.id} className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m2-paper-2)] px-3 py-1.5 text-xs text-[var(--m2-ink-2)]">
+                <Brain size={11} className="text-[var(--m2-accent-text)]" aria-hidden="true" />
+                {ev.kind === "saved" ? (
+                  <>
+                    <span>已记住：{ev.content}</span>
+                    {undoneMemoryKeys[ev.key] ? (
+                      <span className="ml-1 text-[11px] text-[var(--m2-ink-3)]">已撤销</span>
+                    ) : (
+                      <button type="button" onClick={() => onUndoMemory(ev.key)} className="ml-1 inline-flex cursor-pointer items-center gap-0.5 text-[11px] text-[var(--m2-ink-3)] hover:text-[var(--m2-ink)]">
+                        <Undo2 size={10} aria-hidden="true" />撤销
+                      </button>
+                    )}
+                  </>
+                ) : <span>{ev.content ? `已忘掉旧偏好：${ev.content}` : "已忘掉一条旧偏好"}</span>}
+              </span>
+            );
+          }
+          case "collectionProposal": {
+            const proposal = collectionProposals[block.index]!;
+            return (
+              <CollectionProposalCard
+                key={proposal.id}
+                proposal={proposal.payload}
+                ready={proposal.ready}
+                storageId={storageId}
+                isDemo={isDemo}
+                onToast={onToast}
+              />
+            );
+          }
+          case "legacyConfirm": {
+            const confirm = legacyConfirms[block.index]!;
+            return <LegacyConfirmationBadge key={confirm.id} input={confirm.input} output={confirm.output} />;
+          }
+          case "stepBoundary":
+            return null;
+          case "approval":
+            return (
+              <div key={`approval-${blockIndex}`} className="w-full">
+                <CueApprovalDeck
+                  items={block.items}
+                  isHistoricalMessage={isHistoricalAssistant}
+                  isActiveStream={isStreamingThis}
+                  drives={drives}
+                  defaultStorageId={storageId}
+                  disabled={busy}
+                  onApprove={onApprove}
+                  onReject={onReject}
+                  onRetryInterrupted={onRetryInterrupted}
+                />
+              </div>
+            );
+        }
+      })}
+
+      {canConfigureSources && !isDemo && isLatestAssistant && !isHistoricalAssistant && setup && (
+        <SourceSetupLink state={setup} storageId={storageId} />
+      )}
+      {/* Touch-friendly subtle message footer actions */}
+      {!isStreamingThis ? (
+        <div className="flex items-center gap-1.5 pl-1 opacity-75 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/msg:opacity-100 focus-within:opacity-100">
+          {isLatestAssistant && !hasAction ? (
+            <button
+              type="button"
+              onClick={onRegenerate}
+              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-ink)] sm:h-7"
+            >
+              <RefreshCw size={11} aria-hidden="true" />
+              重新生成
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={onDelete}
+            className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] text-[var(--m2-ink-3)] hover:bg-[var(--m2-paper-2)] hover:text-[var(--m2-danger)] sm:h-7"
+          >
+            <Trash2 size={11} aria-hidden="true" />
+            删除
+          </button>
+        </div>
+      ) : null}
+      </div>
+    </div>
+  );
+}
+export { CueMessageBubble as MuseMessageBubble };
+
+/** Interactive `CollectionProposalCard`: living collection proposal → 1-click save to `/api/feed/collections` → `/feed` link */
+function CollectionProposalCard({
+  proposal,
+  ready,
+  storageId,
+  isDemo,
+  onToast,
+}: {
+  proposal: CueCollectionProposalPayload;
+  ready: boolean;
+  storageId?: string | undefined;
+  isDemo: boolean;
+  onToast: (msg: string) => void;
+}) {
+  const { openMediaSheet } = useCinemaOverlay();
+  const [phase, setPhase] = useState<"proposed" | "saving" | "saved">("proposed");
+
+  const handleSave = async () => {
+    if (!ready || phase !== "proposed") return;
+    if (isDemo) {
+      setPhase("saved");
+      onToast(`演示模式已预览保存片单「${proposal.title}」`);
+      return;
+    }
+    setPhase("saving");
+    try {
+      const res = await fetch(FEED_COLLECTIONS_API, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: proposal.title,
+          description: proposal.description,
+          items: proposal.items,
+          ...(storageId ? { storageId } : {}),
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        message?: string;
+      };
+      if (!res.ok || json.ok === false) {
+        setPhase("proposed");
+        onToast(json.error ?? json.message ?? "保存片单失败，请稍后重试");
+        return;
+      }
+      setPhase("saved");
+      onToast(`已将「${proposal.title}」保存到动态页活体片单`);
+    } catch {
+      setPhase("proposed");
+      onToast("保存片单失败，请检查网络连接");
+    }
+  };
+
+  const feedHref = storageId ? `/feed?w=${encodeURIComponent(storageId)}` : "/feed";
+
+  return (
+    <div className="w-full max-w-[580px] rounded-[22px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] p-5 shadow-[var(--m2-shadow-subtle)]">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--m2-accent-text)]">
+            <LayoutGrid size={12} aria-hidden="true" />
+            {phase === "saved" ? "已收入活体片单" : ready ? "专属片单提案" : "正在编排片单提案…"}
+          </div>
+          <div className="mt-1 text-[16px] font-semibold text-[var(--m2-ink)]">{proposal.title}</div>
+          {proposal.description ? (
+            <p className="m-0 mt-1 text-xs leading-relaxed text-[var(--m2-ink-2)]">{proposal.description}</p>
+          ) : null}
+        </div>
+        <span className="m2-tabular shrink-0 rounded-full bg-[var(--m2-paper-2)] px-2.5 py-1 text-[11px] text-[var(--m2-ink-3)]">
+          {proposal.items.length} 部
+        </span>
+      </div>
+
+      <div className="mt-3.5 flex flex-col divide-y divide-[var(--m2-rule-subtle)]">
+        {proposal.items.slice(0, 8).map((item) => {
+          const poster = item.posterPath ? tmdbImageUrl(item.posterPath, "w342") : null;
+          return (
+            <button
+              key={`${item.mediaType}-${item.tmdbId}`}
+              type="button"
+              onClick={() => openMediaSheet({ tmdbId: item.tmdbId, mediaType: item.mediaType })}
+              className="flex w-full cursor-pointer items-center gap-3 py-2.5 text-left transition-colors first:pt-0 last:pb-0 hover:opacity-90"
+            >
+              {poster ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={poster}
+                  alt={item.title}
+                  className="h-12 w-8 shrink-0 rounded-[5px] bg-[var(--m2-paper-2)] object-cover"
+                />
+              ) : (
+                <div className="flex h-12 w-8 shrink-0 items-center justify-center rounded-[5px] bg-[var(--m2-paper-2)] text-[var(--m2-ink-3)]">
+                  <Film size={13} aria-hidden="true" />
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="flex items-baseline gap-1.5">
+                  <span className="truncate text-[13px] font-medium text-[var(--m2-ink)]">{item.title}</span>
+                  {item.year ? (
+                    <span className="m2-tabular shrink-0 text-[11px] text-[var(--m2-ink-3)]">{item.year}</span>
+                  ) : null}
+                </div>
+                {item.note ? (
+                  <div className="mt-0.5 truncate text-xs text-[var(--m2-ink-2)]">{item.note}</div>
+                ) : null}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="mt-4 flex items-center justify-end gap-2 border-t border-[var(--m2-rule-subtle)] pt-3.5">
+        {phase === "saved" ? (
+          <Link
+            href={feedHref}
+            className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--m2-cta-bg)] px-4 text-xs font-semibold text-[var(--m2-cta-ink)] hover:bg-[var(--m2-cta-hover)]"
+          >
+            前往动态查看 →
+          </Link>
+        ) : (
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={!ready || phase === "saving"}
+            onClick={() => void handleSave()}
+            className="h-9 px-4"
+          >
+            {phase === "saving" ? (
+              <>
+                <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                正在保存…
+              </>
+            ) : !ready ? (
+              <>
+                <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                影伴编排中…
+              </>
+            ) : (
+              <>
+                <Sparkles size={13} aria-hidden="true" />
+                保存片单
+              </>
+            )}
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function CueUserChoiceCard({
+  state,
+  input,
+  output,
+  isHistorical,
+  busy,
+  needsContinuationRetry,
+  onSelect,
+  onRetryContinuation,
+}: {
+  toolCallId: string;
+  state: string;
+  input: AskUserChoiceInput;
+  output?: AskUserChoiceOutput | undefined;
+  isHistorical: boolean;
+  busy: boolean;
+  needsContinuationRetry?: boolean;
+  onSelect: (option: AskUserChoiceOption) => void;
+  onRetryContinuation?: () => void;
+}) {
+  const answered = state === "output-available" && Boolean(output?.selectedId);
+  const canInteract = state === "input-available" && !isHistorical && !busy;
+  const skipped = !answered && isHistorical;
+  const [focusedIdx, setFocusedIdx] = useState(0);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  return (
+    <div
+      className="w-full max-w-[580px] rounded-[22px] border border-[var(--m2-rule)] bg-[var(--m2-paper-1)] p-5 shadow-[var(--m2-shadow-subtle)]"
+      role="radiogroup"
+      aria-label={input.question}
+    >
+      <div className="mb-3.5 flex items-center justify-between gap-3">
+        <h2 className="m-0 text-[15px] font-semibold text-[var(--m2-ink)]">{input.question}</h2>
+        {answered || skipped ? (
+          <span className="m2-tabular shrink-0 text-xs text-[var(--m2-ink-3)]">
+            {answered ? "已选择" : "已跳过"}
+          </span>
+        ) : null}
+      </div>
+
+      <div className="flex flex-col gap-1.5">
+        {input.options.map((opt, idx) => {
+          const isPicked = answered && output?.selectedId === opt.id;
+          const poster = opt.posterPath ? tmdbImageUrl(opt.posterPath, "w342") : null;
+          return (
+            <button
+              key={opt.id}
+              ref={(el) => {
+                optionRefs.current[idx] = el;
+              }}
+              type="button"
+              role="radio"
+              aria-checked={isPicked || (canInteract && idx === focusedIdx)}
+              tabIndex={canInteract ? (idx === focusedIdx ? 0 : -1) : -1}
+              disabled={!canInteract}
+              onClick={() => onSelect(opt)}
+              onKeyDown={(e) => {
+                if (!canInteract || input.options.length === 0) return;
+                if (e.key === "ArrowDown" || e.key === "ArrowRight") {
+                  e.preventDefault();
+                  const next = (idx + 1) % input.options.length;
+                  setFocusedIdx(next);
+                  optionRefs.current[next]?.focus();
+                } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  const prev = (idx - 1 + input.options.length) % input.options.length;
+                  setFocusedIdx(prev);
+                  optionRefs.current[prev]?.focus();
+                }
+              }}
+              className={`flex w-full items-center gap-3 rounded-[14px] border p-3 text-left transition-[background-color,border-color,opacity] duration-150 ${
+                isPicked
+                  ? "border-[var(--m2-accent)]/50 bg-[var(--m2-accent-soft)]"
+                  : canInteract
+                    ? "cursor-pointer border-[var(--m2-rule-subtle)] bg-[var(--m2-paper)]/60 hover:border-[var(--m2-rule-strong)] hover:bg-[var(--m2-paper-2)]"
+                    : "border-transparent bg-[var(--m2-paper)]/40 opacity-55"
+              }`}
+            >
+              {poster ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={poster}
+                  alt={opt.label}
+                  className="h-[52px] w-[36px] shrink-0 rounded-[6px] bg-[var(--m2-paper-2)] object-cover"
+                />
+              ) : null}
+
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[13px] font-semibold text-[var(--m2-ink)]">{opt.label}</div>
+                {opt.description ? (
+                  <div className="mt-0.5 line-clamp-2 text-xs text-[var(--m2-ink-2)]">{opt.description}</div>
+                ) : null}
+              </div>
+
+              {isPicked ? (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--m2-accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--m2-accent-ink)]">
+                  <Check size={11} aria-hidden="true" />
+                  已选
+                </span>
+              ) : canInteract ? (
+                <span className="shrink-0 text-xs font-medium text-[var(--m2-accent-text)]">选择</span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+
+      {needsContinuationRetry && !busy && onRetryContinuation ? (
+        <div className="mt-3 flex items-center justify-between gap-2 border-t border-[var(--m2-rule-subtle)] pt-3 text-xs text-[var(--m2-ink-2)]">
+          <span>上次续流中断，你的选择已保留。</span>
+          <button
+            type="button"
+            onClick={onRetryContinuation}
+            className="cursor-pointer rounded-full bg-[var(--m2-paper-2)] px-3 py-1 font-medium text-[var(--m2-ink)] hover:bg-[var(--m2-paper-3)]"
+          >
+            继续生成回复
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}

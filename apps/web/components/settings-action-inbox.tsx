@@ -1,60 +1,61 @@
-import Link from "next/link";
+"use client";
+
+import { use } from "react";
 import { AlertTriangle, CircleAlert, Rocket } from "lucide-react";
-import type { SettingsAttentionItem, AttentionKind } from "../lib/settings-attention";
+import type { SettingsAttentionItem } from "../lib/settings-attention";
+import type { SettingsTabId } from "../lib/settings-tabs-model";
 import { DismissAttentionButton } from "./dismiss-attention-button";
 
-/**
- * Settings-page Action Inbox. Empty => render nothing (quiet is a feature).
- *
- * 视觉契约：卡片永远是标准面板底色；严重级别只通过左侧 3px 信号条 +
- * 条目图标色表达（info=绿/warning=琥珀/blocker=红）。「有新版本」是
- * 信息级（info）——它是新闻，不是警告。
- */
-const KIND_ICON: Record<AttentionKind, typeof Rocket> = {
+export function sectionReminders(
+  items: SettingsAttentionItem[],
+  tab: SettingsTabId,
+  viewer: boolean,
+  syncAvailable = true,
+) {
+  return [...new Map(items.filter(({ kind }) => {
+    if (kind === "update_available") return tab === "update";
+    if (kind === "frozen_drive") return tab === (viewer ? (syncAvailable ? "sync" : "playback") : "drives");
+    if (viewer) return false;
+    return tab === (kind === "missing_llm" ? "cue" : "drives");
+  }).map(item => [item.id, item])).values()];
+}
+
+// Badges and the active section share one streamed server read. A late
+// reminder never creates an otherwise unavailable tab.
+export function SectionAttention({ pending, tab, viewer, syncAvailable = true, badge = false }: {
+  pending: Promise<SettingsAttentionItem[]>; tab: SettingsTabId; viewer: boolean; syncAvailable?: boolean; badge?: boolean;
+}) {
+  const items = sectionReminders(use(pending), tab, viewer, syncAvailable);
+  if (!items.length) return null;
+  return badge
+    ? <span className="m2-attention-count" aria-label={items.length + " 项需要处理"}>{items.length}</span>
+    : <SettingsActionInbox items={items} viewer={viewer} syncAvailable={syncAvailable} />;
+}
+
+const ATTENTION_ICONS: Record<SettingsAttentionItem["kind"], typeof Rocket> = {
   update_available: Rocket,
   frozen_drive: AlertTriangle,
   missing_llm: CircleAlert,
   search_source_unreachable: CircleAlert,
 };
 
-const KIND_CLASS: Record<AttentionKind, string> = {
-  update_available: "kind-info",
-  frozen_drive: "kind-blocker",
-  missing_llm: "kind-warning",
-  search_source_unreachable: "kind-warning",
-};
-
-export function SettingsActionInbox({ items }: { items: SettingsAttentionItem[] }) {
-  if (items.length === 0) return null;
-
-  return (
-    <section className="settings-card attention-inbox" aria-labelledby="settings-attention-title">
-      <div className="attention-inbox-heading" id="settings-attention-title">
-        <strong>需要处理（{items.length}）</strong>
-        <span className="sub">点开即视为已读，条目可单独删除</span>
-      </div>
-      <div className="attention-inbox-list">
-        {items.map((item) => {
-          const Icon = KIND_ICON[item.kind];
-          return (
-            <div key={item.id} className={`attention-item ${KIND_CLASS[item.kind]}`}>
-              <div className="attention-item-copy">
-                <Icon className="attention-item-icon" size={16} aria-hidden />
-                <div>
-                  <div className="attention-item-title">{item.title}</div>
-                  <div className="attention-item-body">{item.body}</div>
-                </div>
-              </div>
-              <div className="attention-item-actions">
-                <Link className="primary-button attention-item-action" href={item.href}>
-                  {item.actionLabel}
-                </Link>
-                <DismissAttentionButton id={item.id} />
-              </div>
-            </div>
-          );
-        })}
-      </div>
-    </section>
-  );
+export function SettingsActionInbox({ items, viewer = false, syncAvailable = true }: {
+  items: SettingsAttentionItem[]; viewer?: boolean; syncAvailable?: boolean;
+}) {
+  if (!items.length) return null;
+  return <section className="m2-section-attention" aria-label="需要处理">
+    {items.map(item => {
+      const Icon = ATTENTION_ICONS[item.kind];
+      const missingSyncTarget = viewer && !syncAvailable && item.kind === "frozen_drive";
+      return <div key={item.id} data-severity={item.severity}>
+        <Icon size={17} aria-hidden />
+        <div>
+          <strong>{item.title}</strong>
+          <small>{missingSyncTarget ? "请联系影院持有人重新登录后在「多端同步」恢复该网盘。" : item.body}</small>
+        </div>
+        {!missingSyncTarget && <a href={item.href} id={"attention-" + item.id}>{item.actionLabel}</a>}
+        <DismissAttentionButton id={item.id} />
+      </div>;
+    })}
+  </section>;
 }

@@ -3,6 +3,7 @@ import { agentApiGuard } from "../../../../lib/agent-api/guard";
 import { acquireMedia, type AcquireInput } from "../../../../lib/agent-api/acquire";
 import { assertNotDemoFromEnv } from "../../../../lib/demo-mode";
 import { getOwnerAccountId } from "../../../../lib/agent-api/owner";
+import { isRemoteAcquisitionReceipt } from "../../../../lib/sync/acquisition-router";
 
 export async function POST(request: NextRequest) {
   await connection();
@@ -29,11 +30,14 @@ export async function POST(request: NextRequest) {
   const accountId = await getOwnerAccountId();
   const result = await acquireMedia(body, accountId);
 
+  if (result.code) {
+    return NextResponse.json({ error: result.code, message: result.message }, { status: 409 });
+  }
   if (result.status === "ambiguous") {
     return NextResponse.json(result, { status: 409 });
   }
   if (result.status === "not_found") {
     return NextResponse.json(result, { status: 404 });
   }
-  return NextResponse.json(result);
+  return NextResponse.json(result, { status: isRemoteAcquisitionReceipt(result) ? 202 : 200 });
 }

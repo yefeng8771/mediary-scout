@@ -27,6 +27,10 @@ export interface Account {
 
 /** A login session row; the signed httpOnly cookie carries its id. */
 export interface Session {
+  /** Legacy sessions without both fields cannot unlock a public entrance. */
+  remoteEntry?: "opentunnel" | "proxy";
+  remoteOrigin?: string;
+  remoteDevice?: string;
   id: string;
   accountId: string;
   expiresAt: string;
@@ -53,6 +57,23 @@ export interface ConnectedStorage {
   frozenReason: string | null;
   frozenAt: string | null;
   createdAt: string;
+}
+
+/** Local access requires the credential fields that can actually open this
+ * drive. A synced, unshared metadata row may also have status "active". */
+export function hasUsableCredential(provider: string, payload: unknown): boolean {
+  if (typeof payload === "string") {
+    try { payload = JSON.parse(payload); } catch { return false; }
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+  const blob = payload as Record<string, unknown>;
+  const has = (key: string) => typeof blob[key] === "string" && blob[key].trim().length > 0;
+  switch (provider) {
+    case "guangya": case "tianyi": return has("accessToken") && has("refreshToken");
+    case "pan123": return has("token");
+    case "pan115": case "quark": case "uc": return has("cookie");
+    default: return false;
+  }
 }
 
 /** Upsert payload — nullable directory CIDs are optional at call sites. */

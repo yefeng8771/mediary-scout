@@ -1,5 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FREE_LLM_PRESET } from "@media-track/workflow";
+import { CONNECTOR_REGISTRY_KEY } from "./connector-registry";
+import { connectorFixture } from "./connector-test-fixtures";
 
 vi.mock("./demo-mode", () => ({ isDemoMode: vi.fn(() => false) }));
 vi.mock("./update-view-server", () => ({ loadUpdateView: vi.fn(async () => ({ available: null, current: { label: "v2026.09.28", tag: "v2026.09.28" } })) }));
@@ -13,10 +15,7 @@ vi.mock("./workflow-runtime", () => ({
     source: "db",
   })),
   getWorkflowRepository: vi.fn(),
-  isMultiUserEnabled: vi.fn(() => false),
   resolveIsDesktop: vi.fn(() => false),
-  PANSOU_BASE_URL_SETTING_KEY: "pansou_base_url",
-  PANSOU_HEALTH_SETTING_KEY: "pansou_last_probe",
   UNAUTHENTICATED_ACCOUNT_ID: "acct_unauthenticated",
 }));
 
@@ -33,7 +32,6 @@ import {
   getCurrentAccountId,
   getLlmConfig,
   getWorkflowRepository,
-  isMultiUserEnabled,
   resolveAgentModelConfig,
   resolveIsDesktop,
 } from "./workflow-runtime";
@@ -69,7 +67,10 @@ function makeRepository(drives: Drive[], accounts: Record<string, { isOwner: boo
 const T_OLD = "2026-07-01T00:00:00.000Z";
 const T_MID = "2026-07-02T00:00:00.000Z";
 
+afterEach(() => vi.unstubAllEnvs());
+
 beforeEach(() => {
+  vi.stubEnv("PANSOU_BASE_URL", undefined);
   vi.clearAllMocks();
   (isDemoMode as ReturnType<typeof vi.fn>).mockReturnValue(false);
   (getCurrentAccountId as ReturnType<typeof vi.fn>).mockResolvedValue("acct_default");
@@ -86,7 +87,6 @@ beforeEach(() => {
   });
   (loadUpdateView as ReturnType<typeof vi.fn>).mockResolvedValue(VIEW_LATEST);
   (resolveIsDesktop as ReturnType<typeof vi.fn>).mockReturnValue(false);
-  (isMultiUserEnabled as ReturnType<typeof vi.fn>).mockReturnValue(false);
   // clearAllMocks 会连声明处的实现一起清掉,这里补回默认值:没配自建搜索源。
   (getAccountScopedSettings as ReturnType<typeof vi.fn>).mockReturnValue({
     getSetting: async () => null,
@@ -154,21 +154,10 @@ describe("loadSettingsAttentionSummary — per-account state", () => {
     expect(refrozen.count).toBe(1);
   });
 
-  it("update item is owner-only in multi-user, implicit owner in single-user", async () => {
+  it("single-user owner sees the update item", async () => {
     (loadUpdateView as ReturnType<typeof vi.fn>).mockResolvedValue(VIEW_UPDATE);
-
-    const single = await loadSettingsAttentionSummary({});
-    expect(single.items.some((i) => i.kind === "update_available")).toBe(true);
-
-    (isMultiUserEnabled as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    (getCurrentAccountId as ReturnType<typeof vi.fn>).mockResolvedValue("acct_bob");
-    makeRepository([], { acct_bob: { isOwner: false } });
-    const member = await loadSettingsAttentionSummary({});
-    expect(member.items.some((i) => i.kind === "update_available")).toBe(false);
-
-    makeRepository([], { acct_bob: { isOwner: true } });
-    const owner = await loadSettingsAttentionSummary({});
-    expect(owner.items.some((i) => i.kind === "update_available")).toBe(true);
+    const summary = await loadSettingsAttentionSummary({});
+    expect(summary.items.some((i) => i.kind === "update_available")).toBe(true);
   });
 
   it("never writes for the unauthenticated sentinel (same invariant as markSettingsAttentionSeen)", async () => {
@@ -195,20 +184,7 @@ describe("loadSettingsAttentionSummary — per-account state", () => {
     });
   });
 
-  it("non-owners never trigger the update view (badge polls every 8s; loadUpdateView can hit the updater)", async () => {
-    (loadUpdateView as ReturnType<typeof vi.fn>).mockResolvedValue(VIEW_UPDATE);
-    (isMultiUserEnabled as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    (getCurrentAccountId as ReturnType<typeof vi.fn>).mockResolvedValue("acct_bob");
 
-    makeRepository([], { acct_bob: { isOwner: false } });
-    await loadSettingsAttentionSummary({});
-    expect(loadUpdateView).not.toHaveBeenCalled();
-
-    // 站主仍照常读取发布视图。
-    makeRepository([], { acct_bob: { isOwner: true } });
-    await loadSettingsAttentionSummary({});
-    expect(loadUpdateView).toHaveBeenCalledWith({ updaterStatus: false });
-  });
 
   it("still offers the update badge on desktop when a newer release exists (links to the update tab)", async () => {
     (loadUpdateView as ReturnType<typeof vi.fn>).mockResolvedValue(VIEW_UPDATE);
@@ -227,66 +203,26 @@ describe("loadSettingsAttentionSummary — per-account state", () => {
     expect(repository.setAccountSetting).not.toHaveBeenCalled();
   });
 
-  /** 自建搜索源告警的数据来源必须是**存下来的**探活结论,不能现打网络:
-   *  这个函数在徽章轮询路径上,每 8s 跑一次。 */
-  it("warns for an env-injected source even when the DB setting is empty", async () => {
-    // compose 用 PANSOU_BASE_URL 注入自带容器,DB 是空的。只看 DB 会把 env-only
-    // 场景误判成未配置,于是 recordPanSouHealth 写了 unhealthy、徽章却不亮。
-    const settings = new Map<string, string>([
-      // 注意:pansou_base_url 留空(env 注入场景),只有健康结论被写下。
-      ["pansou_last_probe", "unhealthy"],
-    ]);
-    (getAccountScopedSettings as ReturnType<typeof vi.fn>).mockReturnValue({
-      getSetting: async (key: string) => settings.get(key) ?? null,
-    });
-
-    const summary = await loadSettingsAttentionSummary();
-
-    const item = summary.items.find((i) => i.kind === "search_source_unreachable");
-    expect(item).toBeDefined();
-  });
-
-  it("warns from the STORED probe verdict, without probing the network", async () => {
-    const settings = new Map<string, string>([
-      ["pansou_base_url", "http://192.168.1.10:8899"],
-      // 真实合约只有 "ok" | "unhealthy" | ""(workflow-runtime.ts);"unreachable"
-      // 不是写入方会存的值。用真值让测试与生产行为对齐,免得将来收紧校验时碎掉。
-      ["pansou_last_probe", "unhealthy"],
-    ]);
-    (getAccountScopedSettings as ReturnType<typeof vi.fn>).mockReturnValue({
-      getSetting: async (key: string) => settings.get(key) ?? null,
-    });
+  it.each([
+    [true, "fault", true],
+    [false, "fault", false],
+    [true, "ok", false],
+    [true, "degraded", false],
+    [true, undefined, false],
+  ] as const)("uses stored connector health only (enabled=%s, status=%s)", async (enabled, status, warn) => {
+    const { repository } = makeRepository([]);
+    await repository.setAccountSetting("acct_default", CONNECTOR_REGISTRY_KEY, JSON.stringify({
+      v: 1, rev: 1, items: [connectorFixture({ enabled, status })],
+    }));
     const fetchSpy = vi.spyOn(globalThis, "fetch");
-    makeRepository([]);
-
-    const summary = await loadSettingsAttentionSummary({});
-
-    expect(summary.items.map((i) => i.kind)).toContain("search_source_unreachable");
-    expect(fetchSpy).not.toHaveBeenCalled();
-    fetchSpy.mockRestore();
-  });
-
-  it("stays quiet when the stored verdict is ok", async () => {
-    const settings = new Map<string, string>([
-      ["pansou_base_url", "http://192.168.1.10:8899"],
-      ["pansou_last_probe", "ok"],
-    ]);
-    (getAccountScopedSettings as ReturnType<typeof vi.fn>).mockReturnValue({
-      getSetting: async (key: string) => settings.get(key) ?? null,
-    });
-    makeRepository([]);
-    const summary = await loadSettingsAttentionSummary({});
-    expect(summary.items.map((i) => i.kind)).not.toContain("search_source_unreachable");
-  });
-
-  it("stays quiet for a custom source that has never been probed (老用户不该被假警报打扰)", async () => {
-    const settings = new Map<string, string>([["pansou_base_url", "http://192.168.1.10:8899"]]);
-    (getAccountScopedSettings as ReturnType<typeof vi.fn>).mockReturnValue({
-      getSetting: async (key: string) => settings.get(key) ?? null,
-    });
-    makeRepository([]);
-    const summary = await loadSettingsAttentionSummary({});
-    expect(summary.items.map((i) => i.kind)).not.toContain("search_source_unreachable");
+    try {
+      const summary = await loadSettingsAttentionSummary();
+      const item = summary.items.find((entry) => entry.kind === "search_source_unreachable");
+      expect(Boolean(item)).toBe(warn);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it("demo mode returns empty without touching the repository", async () => {

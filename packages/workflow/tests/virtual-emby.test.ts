@@ -13,8 +13,14 @@ import {
   handleVirtualEmbyRequest,
   hashPassword,
   loadVirtualEmbyPlayableCounts,
+  loadVirtualEmbySettingsSummary,
+  normalizeSubtitleScopeKey,
+  resolveScopedPlayback,
   regenerateVirtualEmbyToken,
   setVirtualEmbyEnabled,
+  subtitleDefaultsSettingKey,
+  type ConnectedStorage,
+  type LocalSubtitle,
   type MediaTitle,
   type TrackedSeason,
   type VirtualEmbyContext,
@@ -246,6 +252,32 @@ function statusOf(res: Awaited<ReturnType<typeof handleVirtualEmbyRequest>>): nu
 }
 
 describe("Virtual Emby Server", () => {
+  it("uses a per-item ticket for the local player with the server off, including proxy and failover", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repository);
+    await setVirtualEmbyEnabled(repository, false);
+    const ctx: VirtualEmbyContext = {
+      repository,
+      resolveDownloadLink: vi.fn(async ({ fileId, storage }) => ({
+        url: "https://media.example/" + fileId, headers: {}, supportsRedirect: storage.provider === "pan115",
+      })),
+    };
+    const itemId = "mov_550";
+    const ticket = createVirtualEmbyPlaybackToken({ masterToken: ownerToken, itemId, accountId: DEFAULT_ACCOUNT_ID });
+    expect(await resolveScopedPlayback({ itemId, ticket }, ctx)).toMatchObject({ kind: "redirect", location: "https://media.example/f_115_fc" });
+    expect(await resolveScopedPlayback({ itemId, ticket, mediaSourceId: encodeEmbyMediaSourceId("cs_quark", "f_qk_fc") }, ctx))
+      .toMatchObject({ kind: "proxy", fileId: "f_qk_fc" });
+    expect(await resolveScopedPlayback({ itemId, ticket, excludeCopyKeys: new Set(["cs_115::f_115_fc"]) }, ctx))
+      .toMatchObject({ kind: "proxy", fileId: "f_qk_fc" });
+    expect(statusOf(await handleVirtualEmbyRequest(makeReq("GET", "/System/Info/Public"), ctx))).toBe(404);
+    expect(statusOf(await handleVirtualEmbyRequest(makeReq("GET", "/Videos/mov_550/stream", { token: ticket }), ctx))).toBe(404);
+    expect(statusOf(await resolveScopedPlayback({ itemId: "mov_551", ticket }, ctx))).toBe(401);
+    expect(statusOf(await resolveScopedPlayback({ itemId, ticket: ownerToken }, ctx))).toBe(401);
+    await regenerateVirtualEmbyToken(repository, DEFAULT_ACCOUNT_ID);
+    expect(statusOf(await resolveScopedPlayback({ itemId, ticket }, ctx))).toBe(401);
+    expect(ctx.resolveDownloadLink).toHaveBeenCalledTimes(3);
+  });
+
   it("returns 404 for all endpoints when disabled", async () => {
     const repo = new InMemoryWorkflowRepository();
     const res = await handleVirtualEmbyRequest(makeReq("GET", "/System/Info/Public"), {
@@ -495,6 +527,23 @@ describe("Virtual Emby Server", () => {
       expect(items[0]?.UserData.PlaybackPositionTicks).toBe(18_000_000_000);
     }
 
+    const resumeMovies = () => handleVirtualEmbyRequest(makeReq("GET", "/Users/u1/Items/Resume", { token: ownerToken }), ctx);
+    await handleVirtualEmbyRequest(makeReq("POST", "/Users/u1/PlayedItems/mov_550", { token: ownerToken }), ctx);
+    await handleVirtualEmbyRequest(makeReq("POST", "/Sessions/Playing/Progress", {
+      token: ownerToken, body: { ItemId: "mov_550", PositionTicks: 30_000_000 },
+    }), ctx);
+    expect(await resumeMovies()).toMatchObject({ body: { Items: [] } });
+    await handleVirtualEmbyRequest(makeReq("POST", "/Sessions/Playing/Progress", {
+      token: ownerToken, body: { ItemId: "mov_550", PositionTicks: 150_000_000 },
+    }), ctx);
+    expect(await resumeMovies()).toMatchObject({ body: { Items: [] } });
+    await handleVirtualEmbyRequest(makeReq("POST", "/Sessions/Playing/Progress", {
+      token: ownerToken, body: { ItemId: "mov_550", PositionTicks: 300_000_000 },
+    }), ctx);
+    expect(await resumeMovies()).toMatchObject({ body: { Items: [{
+      Id: "mov_550", UserData: { Played: false, PlaybackPositionTicks: 300_000_000, PlayCount: 1 },
+    }] } });
+
     // Mark S01E01 played → NextUp returns S01E02!
     const played = await handleVirtualEmbyRequest(
       makeReq("POST", "/Users/u1/PlayedItems/ep_tv_1399_1_1", { token: ownerToken }),
@@ -714,6 +763,14 @@ describe("Virtual Emby Server", () => {
       series: 1,
       episodes: 2,
     });
+    const readCopies = vi.spyOn(repo, "listEpisodeCopiesForSeasons");
+    const summary = await loadVirtualEmbySettingsSummary(repo, DEFAULT_ACCOUNT_ID);
+    expect(readCopies).toHaveBeenCalledTimes(1);
+    expect(summary).toMatchObject({
+      movies: 2, series: 1, episodes: 2,
+      publicCounts: { movies: 1, series: 1, episodes: 2 },
+    });
+    readCopies.mockRestore();
 
     const remoteMovies = await handleVirtualEmbyRequest(
       makeReq("GET", "/Users/u1/Items", {
@@ -740,12 +797,16 @@ describe("Virtual Emby Server", () => {
       expect(sources[0]?.Name).not.toContain("代理");
     }
 
-    // Direct stream hit on a known Quark-only movie returns 403 (LAN-only) without calling resolveDownloadLink!
+    // A public path cannot proxy the Quark-only movie. The refusal should
+    // describe the available private paths without contacting the drive.
     const remoteQuarkStream = await handleVirtualEmbyRequest(
       makeReq("GET", "/Videos/mov_999/stream", { token: ownerToken }),
       { repository: repo, resolveDownloadLink: resolveLink, allowProxyStreams: false },
     );
     expect(statusOf(remoteQuarkStream)).toBe(403);
+    expect(remoteQuarkStream).toMatchObject({
+      kind: "json", body: { error: expect.stringMatching(/LAN.*Tailscale.*private relay/i) },
+    });
     expect(resolveLink).not.toHaveBeenCalled();
 
     // Belt-and-suspenders: even if a redirect-provider resolver returns supportsRedirect=false on remote, refuse with 403
@@ -1038,6 +1099,142 @@ describe("Virtual Emby Server", () => {
       brokenDbCtx,
     );
     expect(statusOf(pbWhileDbDown)).toBe(200);
+  });
+
+  it("honors persisted account_settings subtitle_defaults for IsDefault and DefaultSubtitleStreamIndex on PlaybackInfo and Item detail", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+
+    await repo.upsertLocalSubtitle({
+      id: "lsub_aaaa11112222333344445555",
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 0,
+      episodeCode: "MOVIE",
+      fileName: "Fight.Club.1999.chs.ass",
+      storageKey: "abc/movie_550/movie/lsub_aaaa11112222333344445555.ass",
+      ext: "ass",
+      codec: "ass",
+      language: "chi",
+      title: "简体中文",
+      isForced: false,
+      isHearingImpaired: false,
+      sizeBytes: 32000,
+      sha256: "sha_chi",
+      source: "assrt",
+      createdAt: "2026-11-29T00:00:00.000Z",
+    });
+    await repo.upsertLocalSubtitle({
+      id: "lsub_bbbb11112222333344445555",
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 0,
+      episodeCode: "MOVIE",
+      fileName: "Fight.Club.1999.en.sup",
+      storageKey: "abc/movie_550/movie/lsub_bbbb11112222333344445555.sup",
+      ext: "sup",
+      codec: "pgssub",
+      language: "eng",
+      title: "English",
+      isForced: false,
+      isHearingImpaired: false,
+      sizeBytes: 120000,
+      sha256: "sha_sup",
+      source: "upload",
+      createdAt: "2026-11-29T00:01:00.000Z",
+    });
+
+    // Persist explicit preference for the English .sup track (overrides auto Chinese heuristic!)
+    await repo.setAccountSetting(
+      DEFAULT_ACCOUNT_ID,
+      subtitleDefaultsSettingKey("movie", 550),
+      JSON.stringify({
+        [normalizeSubtitleScopeKey(0, "MOVIE")]: "lsub_bbbb11112222333344445555",
+      }),
+    );
+
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      resolveDownloadLink: async () => ({
+        url: "https://cdn.example/video.mkv",
+        headers: {},
+        supportsRedirect: true,
+        expiresAtMs: Date.now() + 60_000,
+      }),
+    };
+
+    type StreamCheck = { Index: number; DeliveryUrl: string; IsDefault: boolean };
+    type SourceCheck = { DefaultSubtitleStreamIndex?: number; MediaStreams: StreamCheck[] };
+
+    const pb = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(pb)).toBe(200);
+    if (pb.kind === "json") {
+      const sources = (pb.body as { MediaSources: SourceCheck[] }).MediaSources;
+      expect(sources.length).toBeGreaterThanOrEqual(1);
+      for (const ms of sources) {
+        const supTrack = ms.MediaStreams.find((s) =>
+          s.DeliveryUrl.includes("lsub_bbbb11112222333344445555"),
+        );
+        const chiTrack = ms.MediaStreams.find((s) =>
+          s.DeliveryUrl.includes("lsub_aaaa11112222333344445555"),
+        );
+        expect(supTrack?.IsDefault).toBe(true);
+        expect(chiTrack?.IsDefault).toBe(false);
+        expect(ms.DefaultSubtitleStreamIndex).toBe(supTrack?.Index);
+      }
+    }
+
+    // Item detail endpoint also reflects the persisted default
+    const detail = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/mov_550", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(detail)).toBe(200);
+    if (detail.kind === "json") {
+      const sources = (detail.body as { MediaSources: SourceCheck[] }).MediaSources;
+      const ms = sources[0]!;
+      const supTrack = ms.MediaStreams.find((s) =>
+        s.DeliveryUrl.includes("lsub_bbbb11112222333344445555"),
+      );
+      const chiTrack = ms.MediaStreams.find((s) =>
+        s.DeliveryUrl.includes("lsub_aaaa11112222333344445555"),
+      );
+      expect(supTrack?.IsDefault).toBe(true);
+      expect(chiTrack?.IsDefault).toBe(false);
+      expect(ms.DefaultSubtitleStreamIndex).toBe(supTrack?.Index);
+    }
+
+    // If the saved default ID no longer exists, gracefully falls back to Chinese heuristic
+    await repo.setAccountSetting(
+      DEFAULT_ACCOUNT_ID,
+      subtitleDefaultsSettingKey("movie", 550),
+      JSON.stringify({
+        [normalizeSubtitleScopeKey(0, "MOVIE")]: "lsub_deleted_missing_00000000",
+      }),
+    );
+    const pbFallback = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(pbFallback)).toBe(200);
+    if (pbFallback.kind === "json") {
+      const sources = (pbFallback.body as { MediaSources: SourceCheck[] }).MediaSources;
+      const ms = sources[0]!;
+      const chiTrack = ms.MediaStreams.find((s) =>
+        s.DeliveryUrl.includes("lsub_aaaa11112222333344445555"),
+      );
+      const supTrack = ms.MediaStreams.find((s) =>
+        s.DeliveryUrl.includes("lsub_bbbb11112222333344445555"),
+      );
+      expect(chiTrack?.IsDefault).toBe(true);
+      expect(supTrack?.IsDefault).toBe(false);
+      expect(ms.DefaultSubtitleStreamIndex).toBe(chiTrack?.Index);
+    }
   });
 
   it("exposes cinema-grade TMDB metadata, pre-play duration/bitrate, per-episode stills, season posters, and HMAC-signed person portraits with zero live TMDB calls on library browse", async () => {
@@ -1463,6 +1660,304 @@ describe("Virtual Emby Server", () => {
     expect(poster.kind).toBe("redirect");
     if (poster.kind === "redirect") {
       expect(poster.tmdbImage).toEqual({ size: "w500", fileName: "fc-poster.jpg" });
+    }
+  });
+
+  it("applies the same resume floor to Filters=IsResumable as Resume for movies and episodes", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    const ctx: VirtualEmbyContext = { repository: repo, resolveDownloadLink: vi.fn() };
+    const ticks = 10_000_000;
+    // Sub-floor movie (3s / 7200s) and resumable episode (120s / 1440s)
+    await repo.upsertPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+      positionTicks: 3 * ticks,
+      durationTicks: 7200 * ticks,
+      played: false,
+      playCount: 0,
+      lastPlayedAt: "2026-12-01T00:00:00.000Z",
+    });
+    await repo.upsertPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 1399,
+      mediaType: "tv",
+      seasonNumber: 1,
+      episodeNumber: 1,
+      positionTicks: 120 * ticks,
+      durationTicks: 1440 * ticks,
+      played: false,
+      playCount: 0,
+      lastPlayedAt: "2026-12-01T00:01:00.000Z",
+    });
+
+    const filtered = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items", {
+        token: ownerToken,
+        query: { Recursive: "true", Filters: "IsResumable" },
+      }),
+      ctx,
+    );
+    const resume = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items/Resume", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(filtered)).toBe(200);
+    expect(statusOf(resume)).toBe(200);
+    const filteredIds = filtered.kind === "json"
+      ? (filtered.body as { Items: Array<{ Id: string }> }).Items.map((i) => i.Id)
+      : [];
+    const resumeIds = resume.kind === "json"
+      ? (resume.body as { Items: Array<{ Id: string }> }).Items.map((i) => i.Id)
+      : [];
+    expect(resumeIds).toEqual(["ep_tv_1399_1_1"]);
+    expect(filteredIds).toEqual(resumeIds);
+  });
+
+  it("persists manual PlayedItems toggles even when repo omits getPlaybackProgress", async () => {
+    const base = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(base);
+    const repoWithoutGet = Object.create(base) as InMemoryWorkflowRepository;
+    Object.defineProperty(repoWithoutGet, "getPlaybackProgress", { value: undefined });
+    const ctx: VirtualEmbyContext = { repository: repoWithoutGet, resolveDownloadLink: vi.fn() };
+
+    const mark = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/u1/PlayedItems/mov_550", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(mark)).toBe(200);
+    expect(await base.getPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+    })).toMatchObject({ played: true, playCount: 1 });
+
+    const unmark = await handleVirtualEmbyRequest(
+      makeReq("DELETE", "/Users/u1/PlayedItems/mov_550", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(unmark)).toBe(200);
+    expect(await base.getPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+    })).toMatchObject({ played: false, positionTicks: 0 });
+  });
+
+  it("emits base-relative /Videos/ DirectStreamUrl, Path, and DeliveryUrl to prevent /emby/emby duplication (EMBY-TICKET-02)", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    const localSub: LocalSubtitle = {
+      id: "lsub_emby02_0000111122223333",
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 0,
+      episodeCode: "MOVIE",
+      fileName: "Fight.Club.1999.zh-Hans.srt",
+      storageKey: "sub_emby02.srt",
+      ext: "srt",
+      codec: "subrip",
+      language: "chi",
+      title: "简体中文",
+      isForced: false,
+      isHearingImpaired: false,
+      sizeBytes: 128,
+      sha256: "e".repeat(64),
+      source: "upload",
+      createdAt: "2026-12-28T00:00:00.000Z",
+    };
+    const origListLocal = repo.listLocalSubtitles?.bind(repo);
+    repo.listLocalSubtitles = async (input) => {
+      if (input.tmdbId === 550 && input.mediaType === "movie") return [localSub];
+      return origListLocal ? origListLocal(input) : [];
+    };
+
+    const resolveDownloadLink = vi.fn(async ({ storage, fileId, userAgent }: { storage: ConnectedStorage; fileId: string; userAgent?: string }) => ({
+      url: `https://cdn.example.invalid/${storage.provider}/${fileId}`,
+      headers: userAgent ? { "User-Agent": userAgent } : {},
+      supportsRedirect: storage.provider === "pan115",
+    }));
+    const ctx: VirtualEmbyContext = { repository: repo, resolveDownloadLink };
+
+    const pb = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(pb)).toBe(200);
+    const detail = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Items/mov_550", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(detail)).toBe(200);
+
+    type SourceDto = {
+      DirectStreamUrl: string;
+      Path: string;
+      MediaStreams: Array<{ DeliveryUrl: string }>;
+    };
+    const pbSources = (pb.kind === "json" ? (pb.body as { MediaSources: SourceDto[] }).MediaSources : []);
+    const detailSources = (detail.kind === "json" ? (detail.body as { MediaSources: SourceDto[] }).MediaSources : []);
+    expect(pbSources.length).toBeGreaterThan(0);
+    expect(detailSources.length).toBeGreaterThan(0);
+
+    for (const ms of [...pbSources, ...detailSources]) {
+      expect(ms.DirectStreamUrl).toMatch(/^\/Videos\/mov_550\/stream\?/);
+      expect(ms.DirectStreamUrl).not.toContain("/emby/");
+      expect(ms.Path).toBe(ms.DirectStreamUrl);
+      expect(ms.MediaStreams.length).toBeGreaterThan(0);
+      for (const stream of ms.MediaStreams) {
+        expect(stream.DeliveryUrl).toMatch(/^\/Videos\/mov_550\/.+\/Subtitles\/\d+\/0\/Stream\.srt\?/);
+        expect(stream.DeliveryUrl).not.toContain("/emby/");
+      }
+      // Client configured with `http://nas:3300/emby` concatenates baseUrl + DirectStreamUrl cleanly without /emby/emby/.
+      const joined = new URL(`http://nas:3300/emby${ms.DirectStreamUrl}`);
+      expect(joined.pathname).toBe("/emby/Videos/mov_550/stream");
+      expect(joined.pathname).not.toContain("/emby/emby");
+      const streamRes = await handleVirtualEmbyRequest(
+        {
+          method: "GET",
+          pathSegments: joined.pathname.split("/").filter(Boolean),
+          query: joined.searchParams,
+          headers: new Headers({ "user-agent": "Filmly/1.2.7" }),
+        },
+        ctx,
+      );
+      expect(["redirect", "proxy"]).toContain(streamRes.kind);
+    }
+
+    // Legacy duplicated /emby/emby/Videos/:id/stream still normalizes cleanly for cached client URLs.
+    const firstUrl = new URL(`http://nas:3300/emby/emby${pbSources[0]!.DirectStreamUrl}`);
+    const legacyRes = await handleVirtualEmbyRequest(
+      {
+        method: "GET",
+        pathSegments: firstUrl.pathname.split("/").filter(Boolean),
+        query: firstUrl.searchParams,
+        headers: new Headers({ "user-agent": "Filmly/1.2.7" }),
+      },
+      ctx,
+    );
+    expect(legacyRes.kind).toBe("redirect");
+  });
+
+  it("handles POST /Users/{uid}/Items/{itemId}/UserData as non-mutating readback preserving R6.01 writer/close guards (EMBY-TICKET-02)", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken, guestToken } = await seedCatalog(repo);
+    const onProgressBoundary = vi.fn();
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      resolveDownloadLink: vi.fn(),
+      onProgressBoundary,
+    };
+
+    // Start an active named playback session and advance to 300s.
+    await handleVirtualEmbyRequest(
+      makeReq("POST", "/Sessions/Playing", {
+        token: ownerToken,
+        body: { ItemId: "mov_550", PlaySessionId: "sess-emby02", PositionTicks: 0, RunTimeTicks: 7200 * 10_000_000 },
+      }),
+      ctx,
+    );
+    await handleVirtualEmbyRequest(
+      makeReq("POST", "/Sessions/Playing/Progress", {
+        token: ownerToken,
+        body: {
+          ItemId: "mov_550",
+          PlaySessionId: "sess-emby02",
+          SequenceNumber: 1,
+          PositionTicks: 300 * 10_000_000,
+          RunTimeTicks: 7200 * 10_000_000,
+        },
+      }),
+      ctx,
+    );
+    onProgressBoundary.mockClear();
+
+    // Filmly-style 60s UserData heartbeats with stale/conflicting fields must NOT mutate progress or retire the writer.
+    for (const body of [
+      { Played: true, PlaybackPositionTicks: 0, PlayCount: 5 },
+      { Played: false, PlaybackPositionTicks: 100 * 10_000_000, IsFavorite: true },
+      {},
+    ]) {
+      const res = await handleVirtualEmbyRequest(
+        makeReq("POST", "/Users/u1/Items/mov_550/UserData", { token: ownerToken, body }),
+        ctx,
+      );
+      expect(statusOf(res)).toBe(200);
+      expect(res.kind).toBe("json");
+      if (res.kind === "json") {
+        expect(res.body).toMatchObject({
+          PlaybackPositionTicks: 300 * 10_000_000,
+          Played: false,
+          PlayCount: 0,
+        });
+      }
+    }
+    expect(onProgressBoundary).not.toHaveBeenCalled();
+
+    // Unknown item returns 404; another account cannot read owner's item (404); scoped pt_ token rejected (401).
+    expect(statusOf(await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/u1/Items/mov_999999/UserData", { token: ownerToken, body: {} }),
+      ctx,
+    ))).toBe(404);
+    expect(statusOf(await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/u2/Items/mov_550/UserData", { token: guestToken, body: {} }),
+      ctx,
+    ))).toBe(404);
+    const scopedToken = createVirtualEmbyPlaybackToken({
+      accountId: DEFAULT_ACCOUNT_ID,
+      itemId: "mov_550",
+      masterToken: ownerToken,
+    });
+    expect(statusOf(await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/u1/Items/mov_550/UserData", { token: scopedToken, body: {} }),
+      ctx,
+    ))).toBe(401);
+
+    // The active writer remains intact: a subsequent progress update advances to 360s,
+    // and an isolated Stopped from another session still cannot clear/overwrite it.
+    await handleVirtualEmbyRequest(
+      makeReq("POST", "/Sessions/Playing/Stopped", {
+        token: ownerToken,
+        body: { ItemId: "mov_550", PlaySessionId: "stale-other", PositionTicks: 0, RunTimeTicks: 7200 * 10_000_000 },
+      }),
+      ctx,
+    );
+    await handleVirtualEmbyRequest(
+      makeReq("POST", "/Sessions/Playing/Progress", {
+        token: ownerToken,
+        body: {
+          ItemId: "mov_550",
+          PlaySessionId: "sess-emby02",
+          SequenceNumber: 2,
+          PositionTicks: 360 * 10_000_000,
+          RunTimeTicks: 7200 * 10_000_000,
+        },
+      }),
+      ctx,
+    );
+    expect(await repo.getPlaybackProgress({
+      accountId: DEFAULT_ACCOUNT_ID,
+      tmdbId: 550,
+      mediaType: "movie",
+      seasonNumber: 1,
+      episodeNumber: 1,
+    })).toMatchObject({ positionTicks: 360 * 10_000_000, played: false });
+
+    // Works for episodes, series, seasons, and library folders as well.
+    for (const itemId of ["ep_tv_1399_1_1", "tv_1399", "sea_tv_1399_1", EMBY_LIBRARY_IDS.movies]) {
+      const r = await handleVirtualEmbyRequest(
+        makeReq("POST", `/Users/u1/Items/${itemId}/UserData`, { token: ownerToken, body: {} }),
+        ctx,
+      );
+      expect(statusOf(r)).toBe(200);
     }
   });
 });

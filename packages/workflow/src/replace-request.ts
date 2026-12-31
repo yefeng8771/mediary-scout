@@ -1,10 +1,16 @@
+import { episodePartsFromCode, reconcileEpisodeAiring } from "./domain.js";
+import { airDateParts, todayInShanghai } from "./episode-airing.js";
 import type { LanguageModel } from "ai";
 import type { QueueClaimOptions, TrackedSeasonState, WorkflowRepository } from "./repository.js";
+import { formatReportPushText } from "./notification-report.js";
+import { currentEpisodeCodes, loadEpisodeCopies } from "./queries.js";
 import { claimNextQueuedRun } from "./repository.js";
-import type { AuditEvent, EpisodeState, TrackedSeason } from "./domain.js";
+import type { AuditEvent, EpisodeCopy, EpisodeState, NotificationEvent, NotificationReport, TrackedSeason } from "./domain.js";
+import { shortDriveLabel } from "./storage-brand-labels.js";
 import { syncSeasonAgainstMetadata } from "./season-sync.js";
 import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "./ports.js";
 import type { JevJudge } from "./jev-judge.js";
+import type { SubtitleProviderConfig } from "./multi-subtitle-provider.js";
 import type { RunAcquisitionV2Request, RunAcquisitionV2Result } from "./acquisition-v2/orchestrator.js";
 import type { TitleResearchOptions } from "./acquisition-v2/title-research.js";
 import { resourceLinkKey } from "./acquisition-v2/resource-link.js";
@@ -59,14 +65,25 @@ export type ReplaceRequestOrigin = "patrol" | "user";
  *  untracked between the read and the reservation (see queueReplaceRequest). */
 const QUEUE_ATTEMPTS = 3;
 
-export async function queueReplaceRequest(input: {
+/** The application owns discovery and drive configuration. Keep the guard at the
+ * reservation boundary so both user and unattended replacement paths use it. */
+export type ReplacementAcquisitionGuard<Code extends string = string> = (work: UserMessageScope) => Promise<
+  { allowed: true } | { allowed: false; code?: Code; message: string }
+>;
+
+type QueueReplaceResult<Code extends string> =
+  | { status: "queued" | "already_running" | "not_tracked"; workflowRunId: string | null }
+  | { status: "unsupported"; workflowRunId: null; code?: Code; message: string };
+
+export async function queueReplaceRequest<Code extends string>(input: {
   repository: WorkflowRepository;
   work: UserMessageScope;
   now?: () => string;
   createWorkflowRunId?: () => string;
   /** Default "user". Recorded on the queued audit event. */
   origin?: ReplaceRequestOrigin;
-}): Promise<{ status: "queued" | "already_running" | "not_tracked"; workflowRunId: string | null }> {
+  checkAcquisition?: ReplacementAcquisitionGuard<Code>;
+}): Promise<QueueReplaceResult<Code>> {
   const now = input.now ?? (() => new Date().toISOString());
   const workflowRunId = input.createWorkflowRunId?.() ?? crypto.randomUUID();
   const queuedAt = now();
@@ -75,6 +92,14 @@ export async function queueReplaceRequest(input: {
     // The lowest season is the lock: the run is reserved on it, title-level exclusive.
     const lock = states[0];
     if (!lock) return { status: "not_tracked", workflowRunId: null };
+    const gate = await input.checkAcquisition?.(input.work);
+    if (gate && !gate.allowed) {
+      const active = (await input.repository.listActiveWorkflowRuns({ accountId: input.work.accountId, connectedStorageId: lock.connectedStorageId }))
+        .find((run) => run.workflowRun.kind === "replace_request" && run.title.id === input.work.titleKey &&
+          userMessageDrive(run.connectedStorageId) === input.work.drive);
+      if (active) return { status: "already_running", workflowRunId: active.workflowRun.id };
+      return { status: "unsupported", workflowRunId: null, message: gate.message, ...(gate.code ? { code: gate.code } : {}) };
+    }
     const reservation = await input.repository.reserveWorkflowRun({
       accountId: lock.accountId,
       ...(lock.connectedStorageId != null ? { connectedStorageId: lock.connectedStorageId } : {}),
@@ -131,6 +156,9 @@ const ORPHANED_MESSAGE_GRACE_MS = 10 * 60 * 1000;
 export async function enqueueUrgentReplaceRequests(input: {
   repository: WorkflowRepository;
   now?: () => string;
+  checkAcquisition?: ReplacementAcquisitionGuard;
+  /** Application admission may coordinate the reservation across installations. */
+  queueWork?: (work: UserMessageScope, queueLocal: () => Promise<QueueReplaceResult<string>>) => Promise<QueueReplaceResult<string>>;
 }): Promise<number> {
   const nowIso = (input.now ?? (() => new Date().toISOString()))();
   // A worker that died between claiming messages and finishing them leaves them in
@@ -144,12 +172,17 @@ export async function enqueueUrgentReplaceRequests(input: {
   // releaseAfterFailure), so a broken setup (dead LLM key, missing library dir) is never
   // retried here every few seconds; 现在处理 makes the work urgent again.
   for (const work of await input.repository.listWorksWithPendingMessages({ urgentOnly: true })) {
-    const result = await queueReplaceRequest({ repository: input.repository, work, ...(input.now ? { now: input.now } : {}) });
+    const queueLocal = () => queueReplaceRequest({
+      repository: input.repository, work, ...(input.now ? { now: input.now } : {}),
+      ...(input.checkAcquisition ? { checkAcquisition: input.checkAcquisition } : {}),
+    });
+    const result = await (input.queueWork ? input.queueWork(work, queueLocal) : queueLocal());
     if (result.status === "queued") n += 1;
-    // Nothing of the work is tracked on its drive any more: no run can ever take these
-    // messages, so stop scanning them every tick (untracking withdraws them; this covers
-    // whatever slipped past that).
-    if (result.status === "not_tracked") await input.repository.clearUserMessagesUrgent({ ...work, now: nowIso });
+    // Either the work was untracked or its drive/search source is not ready.
+    // Leave pending messages for patrol rather than scanning them on every idle tick.
+    if (result.status === "not_tracked" || (result.status === "unsupported" && result.code !== "held_by_peer")) {
+      await input.repository.clearUserMessagesUrgent({ ...work, now: nowIso });
+    }
   }
   return n;
 }
@@ -220,16 +253,23 @@ export async function runQueuedReplaceRequest(
   let replacement: RunAcquisitionV2Result["replacement"];
   let workflowStatus: WorkflowStatus;
   /** Set once the run succeeded: writes the lock run's terminal record (see HeldLockRun). */
-  let finishLockRun: (() => Promise<void>) | undefined;
+  let finishLockRun:
+    | ((transformNotifications?: (notifications: NotificationEvent[]) => Promise<NotificationEvent[]>) => Promise<void>)
+    | undefined;
   /** A TV message this run carries names no (in-scope) episode: its episodes are read
    *  from the words, so the reply says whether any came out (see UserMessageReply.unidentified). */
   let untaggedTvMessage = false;
+  let replaceContextForFailure: NotificationReport["replaceContext"] | undefined;
+  let originalTargets: OriginalCopyTarget[] = [];
+  let requestedEpisodeCodes: string[] = [];
+  let workStatesSnapshot: TrackedSeasonState[] = [];
   // The config of the model this run ENDED UP using (per-account resolver may
   // override the base) — captured for the failure handler's free-tier copy.
   let resolvedLlmConfig: { baseURL?: string; modelId?: string } | undefined;
   try {
     messages = await repository.claimUserMessages({ ...work, runId, now: now() });
     const states = await workStates(repository, work);
+    workStatesSnapshot = states;
     if (!states.some((s) => s.season.id === claimed.season.id)) {
       throw new Error(`REPLACE_REQUEST_NOT_TRACKED: ${work.titleKey} is no longer tracked on this drive`);
     }
@@ -243,8 +283,28 @@ export async function runQueuedReplaceRequest(
     // old tag or a 待换 row of a season untracked since would only be refused by the
     // sandbox; the stale 待换 rows are dropped for good.
     const inScope = episodeScope(movie, states);
+    // A stale explicit selection must never become an untagged "infer from prose" job.
+    const targeted = !movie && messages.length > 0 && messages.every(m => m.episodeTags.length > 0) &&
+      (queuedBy(claimed.workflowRun.auditEvents) === "user" || messages.some(isCueEpisodeMessage));
+    const explicitCue = targeted && messages.every(isCueEpisodeMessage);
+    if (targeted && !messages.some(m => m.episodeTags.some(inScope))) {
+      throw new Error("REPLACE_REQUEST_NOT_TRACKED: selected season is no longer tracked");
+    }
+    // A fill may have waited offline while another device acquired the episode.
+    // Never turn a satisfied fill into a request to reject that new copy.
+    let alreadyHere = new Set<string>();
+    if (messages.some(m => isCueFill(m.id))) {
+      const titleStates = (await repository.listTrackedSeasonStates({ accountId: work.accountId, connectedStorageId: null }))
+        .filter(s => s.title.id === work.titleKey);
+      alreadyHere = currentEpisodeCodes(titleStates, await loadEpisodeCopies(repository, titleStates.map(s => s.season.id)));
+    }
+    const outstanding = messages.filter(m => !isCueFill(m.id) || !m.episodeTags.every(tag => alreadyHere.has(tag)));
+    if (messages.length && !outstanding.length) {
+      await repository.finishUserMessages({ runId, reply: { runId, oldFiles: [], results: [] }, now: now() });
+    }
+    messages = outstanding;
     const allPending = await repository.listPendingReplacements(work);
-    pendingRows = allPending.filter((p) => inScope(p.episode));
+    pendingRows = allPending.filter(p => inScope(p.episode) && (!explicitCue || messages.some(m => m.episodeTags.includes(p.episode))));
     const stale = allPending.filter((p) => !inScope(p.episode)).map((p) => p.episode);
     if (stale.length > 0) await repository.removePendingReplacements({ ...work, episodes: stale });
     const pending = pendingRows.map((p) => p.episode);
@@ -285,6 +345,9 @@ export async function runQueuedReplaceRequest(
     sources = await repository.listEpisodeSources(work);
     const userRequest: UserRequest = {
       requestedEpisodes,
+      ...(targeted ? { episodeFiles: new Map(states.flatMap(s => s.episodes.map(e =>
+        [e.episodeCode, e.verifiedFileIds.flatMap(id => [id, `${work.drive}::${id}`])] as const,
+      ))) } : {}),
       prompt: {
         messages: messages.map((m) => ({ body: m.body, episodeTags: m.episodeTags.filter(inScope), createdAt: m.createdAt })),
         rejected: rejected.map((r) => ({ episode: r.episode, label: r.label, sizeBytes: r.sizeBytes, reason: r.reason })),
@@ -348,11 +411,38 @@ export async function runQueuedReplaceRequest(
     // message always means the film.
     untaggedTvMessage = !movie && userRequest.prompt.messages.some((m) => m.episodeTags.length === 0);
 
+    // Snapshot exact original target copy identities before execution so post-execution
+    // verification never confuses another drive's copy (e.g. 123) for the original (e.g. 115).
+    requestedEpisodeCodes = movie ? ["MOVIE"] : [...requestedEpisodes];
+    const existingCopies = await loadEpisodeCopies(repository, states.map((s) => s.season.id));
+    const connectedStorages = await repository.listConnectedStorages(work.accountId);
+    const driveLabelById = new Map(connectedStorages.map((s) => [s.id, shortDriveLabel(s.label ?? s.provider)]));
+    originalTargets = buildOriginalCopyTargets({
+      movie,
+      requestedEpisodes,
+      copies: existingCopies,
+      driveLabelById,
+      preferredStorageId: claimed.connectedStorageId,
+    });
+    const distinctMessageIds = [...new Set([
+      ...messages.map((m) => m.id),
+      ...pendingRows.map((p) => p.messageId),
+    ].filter((id) => id.trim().length > 0))];
+    const replaceContext: NonNullable<NotificationReport["replaceContext"]> = {
+      requestId: runId, requestedAt: Date.parse(claimed.workflowRun.startedAt),
+      ...(requestedEpisodeCodes.length && requestedEpisodeCodes.length <= 200 && { episodeTags: requestedEpisodeCodes }),
+      ...(distinctMessageIds.length === 1 ? { messageId: distinctMessageIds[0]! } : {}),
+      // Never assume the original copy survives until post-execution verification completes.
+      originalStatus: "unverified",
+    };
+    replaceContextForFailure = replaceContext;
+
     // A patrol-queued run reports into the daily digest; a 待换 re-check with no new
     // message that replaced nothing is routine (see stampReplaceNotification).
     const notice = {
       trigger: queuedBy(claimed.workflowRun.auditEvents) === "patrol" ? ("scheduled" as const) : ("user" as const),
       routineIfNothingReplaced: messages.length === 0,
+      replaceContext,
     };
     const deps = await resolveWorkerDeps(input.resolveAccountContext, claimed.accountId, claimed.connectedStorageId, input);
     resolvedLlmConfig = deps.llmConfig;
@@ -364,6 +454,7 @@ export async function runQueuedReplaceRequest(
       accountId: claimed.accountId,
       connectedStorageId: claimed.connectedStorageId,
       ...optionalDeps(deps),
+      ...(deps.metadataProvider ? { metadataProvider: deps.metadataProvider } : {}),
       workflowRun: { id: runId, startedAt: claimed.workflowRun.startedAt, finishedAt: null },
       userRequest,
       notice,
@@ -383,7 +474,7 @@ export async function runQueuedReplaceRequest(
       workflowStatus = result.status;
       finishLockRun = result.finishLockRun;
     } else {
-      const seasons = await syncedSeasons(states, claimed.title.tmdbId, input.syncSeasonMetadata);
+      const seasons = await syncedSeasons(states, claimed.title.tmdbId, targeted ? undefined : input.syncSeasonMetadata, now());
       const result = await runReplaceRequestV2AndPersist({
         ...common,
         title: claimed.title,
@@ -433,6 +524,7 @@ export async function runQueuedReplaceRequest(
         // success path (see stampReplaceNotification / the `notice.trigger` above); a user
         // request keeps its individual "user" push.
         notificationTrigger: queuedBy(claimed.workflowRun.auditEvents) === "patrol" ? "scheduled" : "user",
+        ...(replaceContextForFailure ? { replaceContext: replaceContextForFailure } : {}),
         ...(resolvedLlmConfig === undefined ? {} : { llmConfig: resolvedLlmConfig }),
         ...(input.onAuthErrorFreeze === undefined ? {} : { onAuthErrorFreeze: input.onAuthErrorFreeze }),
       });
@@ -525,9 +617,26 @@ export async function runQueuedReplaceRequest(
     }
     return { status: "ran", workflowRunId: runId, workflowStatus };
   } finally {
+    // Reconcile verified original copy state and live DB pending state INSIDE the single
+    // final terminal write so the lock run's terminal record remains the very last write.
+    const transformNotifications = async (notifications: NotificationEvent[]): Promise<NotificationEvent[]> => {
+      try {
+        return await reconcileReplaceNotifications({
+          notifications,
+          repository,
+          work,
+          states: workStatesSnapshot,
+          originalTargets,
+          requestedEpisodeCodes,
+        });
+      } catch (reconcileError) {
+        console.error(`[user-message] run ${runId} could not reconcile replaceContext: ${String(reconcileError)}`);
+        return notifications;
+      }
+    };
     // Retried once like the other writes of this run: a run left `running` holds its work
     // (the patrol, untracking) until crash recovery at the next worker start.
-    await finishLockRun?.().catch(() => finishLockRun?.());
+    await finishLockRun?.(transformNotifications).catch(() => finishLockRun?.(transformNotifications));
   }
 }
 
@@ -604,16 +713,26 @@ async function syncedSeasons(
   states: TrackedSeasonState[],
   tmdbId: number,
   sync: SeasonMetadataSync | undefined,
+  checkedAt: string,
 ): Promise<Array<{ season: TrackedSeason; episodes: EpisodeState[] }>> {
   const out: Array<{ season: TrackedSeason; episodes: EpisodeState[] }> = [];
   for (const state of states) {
     let entry = { season: state.season, episodes: state.episodes };
     if (sync) {
       try {
-        const meta = await sync({ tmdbId, seasonNumber: state.season.seasonNumber });
+        const meta = await sync({ tmdbId, seasonNumber: state.season.seasonNumber, accountId: state.accountId });
         if (meta) {
           const synced = syncSeasonAgainstMetadata({ ...entry, latestAiredEpisode: meta.latestAiredEpisode, totalEpisodes: meta.totalEpisodes });
-          entry = { season: synced.season, episodes: synced.episodes };
+          const season = { ...synced.season, latestAiredEpisode: meta.latestAiredEpisode };
+          delete season.summaryAiredEpisode;
+          if (meta.summaryAiredEpisode !== undefined) season.summaryAiredEpisode = meta.summaryAiredEpisode;
+          const today = todayInShanghai(new Date(checkedAt));
+          const fallback = { ...season, latestAiredEpisode: season.summaryAiredEpisode ?? season.latestAiredEpisode };
+          entry = { season, episodes: synced.episodes.map(ep => {
+            const date = meta.airDates?.get(episodePartsFromCode(ep.episodeCode).episodeNumber);
+            const row = date && airDateParts(date) ? { ...ep, airDate: date, airDateCheckedAt: checkedAt } : ep;
+            return reconcileEpisodeAiring(row, fallback, today);
+          }) };
         }
       } catch {
         // Metadata sync is best-effort; fall back to stored counts.
@@ -622,6 +741,134 @@ async function syncedSeasons(
     out.push(entry);
   }
   return out;
+}
+
+interface OriginalCopyTarget {
+  episodeCode: string;
+  storageId: string;
+  fileIds: string[];
+  driveLabel?: string;
+  sizeBytes?: number;
+}
+
+function buildOriginalCopyTargets(input: {
+  movie: boolean;
+  requestedEpisodes: readonly string[];
+  copies: readonly EpisodeCopy[];
+  driveLabelById: ReadonlyMap<string, string>;
+  preferredStorageId: string | null;
+}): OriginalCopyTarget[] {
+  const targetCodes = input.movie ? ["MOVIE"] : input.requestedEpisodes;
+  const targets: OriginalCopyTarget[] = [];
+  for (const code of targetCodes) {
+    const codeCopies = input.copies.filter((c) => c.episodeCode === code && c.fileIds.length > 0);
+    if (codeCopies.length === 0) continue;
+    let chosen: EpisodeCopy | undefined;
+    if (input.preferredStorageId) {
+      const preferred = codeCopies.filter((c) => c.storageId === input.preferredStorageId);
+      if (preferred.length === 1) chosen = preferred[0];
+    }
+    if (!chosen) {
+      const distinctDrives = [...new Set(codeCopies.map((c) => c.storageId))];
+      if (distinctDrives.length === 1) {
+        const sameDriveCopies = codeCopies.filter((c) => c.storageId === distinctDrives[0]);
+        if (sameDriveCopies.length === 1) chosen = sameDriveCopies[0];
+      }
+    }
+    if (!chosen) continue;
+    const driveLabel = input.driveLabelById.get(chosen.storageId);
+    const sizeBytes =
+      typeof chosen.sizeBytes === "number" && Number.isFinite(chosen.sizeBytes) && chosen.sizeBytes > 0
+        ? chosen.sizeBytes
+        : undefined;
+    targets.push({
+      episodeCode: code,
+      storageId: chosen.storageId,
+      fileIds: [...chosen.fileIds],
+      ...(driveLabel ? { driveLabel } : {}),
+      ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+    });
+  }
+  return targets;
+}
+
+function verifyOriginalCopyTargets(
+  targets: readonly OriginalCopyTarget[],
+  afterCopies: readonly EpisodeCopy[],
+  requestedCodes: readonly string[],
+): Pick<NonNullable<NotificationReport["replaceContext"]>, "originalStatus" | "originalDriveLabel" | "originalSizeBytes"> {
+  if (requestedCodes.length === 0 || targets.length === 0 || targets.length < requestedCodes.length) {
+    return { originalStatus: "unverified" };
+  }
+  let allPresent = true;
+  let allMissing = true;
+  const drives = new Set<string>();
+  const sizes: number[] = [];
+  for (const target of targets) {
+    if (target.driveLabel) drives.add(target.driveLabel);
+    const matching = afterCopies.filter(
+      (c) => c.episodeCode === target.episodeCode && c.storageId === target.storageId,
+    );
+    const liveCopy = matching.find(
+      (c) =>
+        c.fileStatus !== "missing_on_drive" &&
+        c.fileIds.some((id) => target.fileIds.includes(id)),
+    );
+    if (liveCopy) {
+      allMissing = false;
+      const sz = liveCopy.sizeBytes ?? target.sizeBytes;
+      if (typeof sz === "number" && Number.isFinite(sz) && sz > 0) sizes.push(sz);
+    } else {
+      allPresent = false;
+    }
+  }
+  const driveLabel = drives.size === 1 ? [...drives][0] : undefined;
+  if (allPresent) {
+    return {
+      originalStatus: "present",
+      ...(driveLabel ? { originalDriveLabel: driveLabel } : {}),
+      ...(targets.length === 1 && sizes.length === 1 ? { originalSizeBytes: sizes[0]! } : {}),
+    };
+  }
+  if (allMissing) {
+    return {
+      originalStatus: "missing",
+      ...(driveLabel ? { originalDriveLabel: driveLabel } : {}),
+    };
+  }
+  return { originalStatus: "unverified" };
+}
+
+async function reconcileReplaceNotifications(input: {
+  notifications: NotificationEvent[];
+  repository: WorkflowRepository;
+  work: UserMessageScope;
+  states: readonly TrackedSeasonState[];
+  originalTargets: readonly OriginalCopyTarget[];
+  requestedEpisodeCodes: readonly string[];
+}): Promise<NotificationEvent[]> {
+  const { notifications, repository, work, states, originalTargets, requestedEpisodeCodes } = input;
+  if (!notifications.some((n) => n.report?.replaceContext)) return notifications;
+  const afterCopies = await loadEpisodeCopies(repository, states.map((s) => s.season.id));
+  const verifiedOriginal = verifyOriginalCopyTargets(originalTargets, afterCopies, requestedEpisodeCodes);
+  const [livePendingRows, liveMessages] = await Promise.all([
+    repository.listPendingReplacements(work),
+    repository.listUserMessages(work),
+  ]);
+  const hasPending = livePendingRows.length > 0 || liveMessages.some((m) => m.status === "pending");
+  return notifications.map((n) => {
+    if (!n.report?.replaceContext) return n;
+    const { originalDriveLabel: _prevDrive, originalSizeBytes: _prevSize, ...restCtx } = n.report.replaceContext;
+    const nextReport: NotificationReport = {
+      ...n.report,
+      replaceContext: {
+        ...restCtx,
+        ...verifiedOriginal,
+        hasPending,
+      },
+    };
+    return { ...n, report: nextReport, body: formatReportPushText(nextReport) };
+  });
 }
 
 /** Who queued the run (the queued audit event's origin); "user" when unknown. */
@@ -635,6 +882,15 @@ function messageFor(messages: UserMessage[], episode: string): UserMessage | und
   return messages.find((m) => m.episodeTags.includes(episode)) ?? messages[0];
 }
 
+// The mobile receiver prefixes order IDs with msg_order_. This purpose survives
+// sync, a worker restart and edits to the human-readable reason.
+export function isCueFill(id: string) {
+  return id.startsWith("msg_cue_fill_") || id.startsWith("msg_order_cue_fill_");
+}
+export function isCueEpisodeMessage(message: UserMessage) {
+  return isCueFill(message.id) || message.id.startsWith("msg_cue_replace_") || message.id.startsWith("msg_order_cue_replace_");
+}
+
 /** The per-account options the runners take, present only when resolved. */
 function optionalDeps(deps: Awaited<ReturnType<typeof resolveWorkerDeps>>): {
   preferredLanguage?: string;
@@ -642,6 +898,7 @@ function optionalDeps(deps: Awaited<ReturnType<typeof resolveWorkerDeps>>): {
   selectionPreference?: string;
   storageProvider?: string;
   assrtToken?: string;
+  subtitleConfig?: SubtitleProviderConfig;
   jevJudge?: JevJudge;
   agentMemory?: boolean;
   titleResearch?: TitleResearchOptions;
@@ -653,6 +910,7 @@ function optionalDeps(deps: Awaited<ReturnType<typeof resolveWorkerDeps>>): {
     ...(deps.selectionPreference ? { selectionPreference: deps.selectionPreference } : {}),
     ...(deps.storageProvider === undefined ? {} : { storageProvider: deps.storageProvider }),
     ...(deps.assrtToken === undefined ? {} : { assrtToken: deps.assrtToken }),
+    ...(deps.subtitleConfig === undefined ? {} : { subtitleConfig: deps.subtitleConfig }),
     ...(deps.jevJudge === undefined ? {} : { jevJudge: deps.jevJudge }),
     ...(deps.agentMemory === undefined ? {} : { agentMemory: deps.agentMemory }),
     // A replacement run searches and transfers like any other — without this the

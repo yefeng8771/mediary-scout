@@ -1,12 +1,16 @@
 "use client";
 
-import { useEffect, useRef, useState, useTransition } from "react";
-import { useRouter } from "next/navigation";
+import { useEffect, useRef, useState, useTransition, type ReactNode } from "react";
+import { Film } from "lucide-react";
+import { useRouter } from "../../lib/use-router";
+import { Picker, Row, SettingsDialog } from "./companion-ui";
 import { checkForUpdatesAction, saveAutoUpdateAction, startUpdateAction } from "../../app/update-actions";
 import { AUTO_UPDATE_HOURS } from "../../lib/auto-update-schedule";
 import { copyText } from "../../lib/copy-text";
 import { ACTIVE_UPDATER_PHASES as ACTIVE } from "../../lib/update-state";
 import type { UpdaterStatus } from "../../lib/updater-client";
+import { Button } from "../ui/button";
+import { Switch } from "../ui/switch";
 
 const PROGRESS: Record<string, number> = { waiting: 5, backing_up: 15, building: 50, switching: 80, verifying: 92 };
 
@@ -58,24 +62,34 @@ export function UpdateNowButton({ tag, initial }: { tag: string | null; initial:
 
   if (running && status) {
     return (
-      <div className="update-progress" role="status">
-        <div className="update-muted">{message || status.message}</div>
-        <div className="update-bar">
-          <i style={{ width: `${shown.current}%` }} />
+      <div className="release-progress" role="status">
+        <div className="text-xs text-[var(--m2-ink-2)]">{message || status.message}</div>
+        <div
+          role="progressbar"
+          aria-valuenow={shown.current}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          className="h-2 w-full overflow-hidden rounded-full bg-[var(--m2-progress-track)]"
+        >
+          <div
+            className="h-full rounded-full bg-[var(--m2-accent)] transition-[width] duration-300"
+            style={{ width: `${shown.current}%` }}
+          />
         </div>
       </div>
     );
   }
   if (!tag) return null;
   return (
-    <div className="update-now">
-      <button
+    <div className="release-start">
+      <Button
         type="button"
-        className="primary-button"
+        variant="primary"
+        className="button"
         disabled={pending}
         onClick={() => {
-          startTransition(() => {
-            void startUpdateAction(tag).then(
+          startTransition(async () => {
+            await startUpdateAction(tag).then(
               (result) => {
                 // Started, or "busy": another tab or a scheduled update already started one.
                 // Either way switch to the progress card and let the poller fetch the real
@@ -98,14 +112,17 @@ export function UpdateNowButton({ tag, initial }: { tag: string | null; initial:
         }}
       >
         立即更新
-      </button>
-      {message ? <span className="update-muted">{message}</span> : null}
+      </Button>
+      {message ? <span className="text-xs text-[var(--m2-ink-2)]">{message}</span> : null}
     </div>
   );
 }
 
 /** 「每天自动更新」 and its hour (Beijing time). Every change saves both values at once. */
-export function AutoUpdateSwitch({ initial }: { initial: { enabled: boolean; time: string } }) {
+export function AutoUpdateSwitch({ initial, canRetry = true }: {
+  initial: { enabled: boolean; time: string; paused?: boolean };
+  canRetry?: boolean;
+}) {
   const [enabled, setEnabled] = useState(initial.enabled);
   const [time, setTime] = useState(initial.time);
   const [note, setNote] = useState("");
@@ -132,74 +149,78 @@ export function AutoUpdateSwitch({ initial }: { initial: { enabled: boolean; tim
     });
   };
 
-  return (
-    <div className="update-auto-row">
-      <label className="service-toggle">
-        <input
-          type="checkbox"
-          role="switch"
-          checked={enabled}
-          disabled={pending}
-          onChange={(event) => save({ enabled: event.target.checked, time })}
-        />
-        每天自动更新
-      </label>
-      <select
-        className="setting-control"
-        value={time}
-        disabled={pending}
-        aria-label="自动更新的时间（北京时间）"
-        onChange={(event) => save({ enabled, time: event.target.value })}
-      >
-        {AUTO_UPDATE_HOURS.map((hour) => (
-          <option key={hour} value={hour}>
-            {hour}
-          </option>
-        ))}
-      </select>
-      <span className="update-faint">北京时间</span>
-      {note ? <span className="update-muted">{note}</span> : null}
-    </div>
-  );
+  return <>
+    <Row name="每日自动更新" hint="按北京时间检查，有获取任务在进行时会等它结束。同版本连续两次失败后暂停。">
+      <Switch checked={enabled} disabled={pending} onCheckedChange={checked => save({ enabled: checked, time })} aria-label="每日自动更新" />
+    </Row>
+    {enabled && <Row name="检查时间">
+      <Picker label="自动更新的时间（北京时间）" options={AUTO_UPDATE_HOURS.map(hour => [hour, hour] as const)}
+        value={time} disabled={pending} onChange={next => save({ enabled, time: next })} />
+    </Row>}
+    {initial.paused && enabled && <p className="notice warn" role="status">
+      {canRetry ? "此版本已暂停自动更新。点「立即更新」重试并恢复。" : "此版本已暂停自动更新。请先恢复更新助手或处理当前异常后重试。"}
+    </p>}
+    {note && <p className="m2-pref-note" role="status">{note}</p>}
+  </>;
+}
+
+export function ReleaseNotes({ children }: { children: ReactNode }) {
+  const [open, show] = useState(false);
+  return <>
+    <Row name="更新日志" icon={Film} onClick={() => show(true)} />
+    {open && <SettingsDialog title="更新日志" onClose={() => show(false)}>{children}</SettingsDialog>}
+  </>;
+}
+
+export function UpdateFailure({ message, log }: { message: string; log: string }) {
+  const [open, show] = useState(false);
+  return <div className="notice warn" data-tone="warn">
+    <p>{message}</p>
+    {log && <button type="button" className="textbtn shrink-0" onClick={() => show(true)}>查看详情</button>}
+    {open && <SettingsDialog title="更新详情" onClose={() => show(false)}>
+      <pre className="whitespace-pre-wrap break-all text-xs">{log}</pre>
+    </SettingsDialog>}
+  </div>;
+}
+
+function checkButtonLabel(pending: boolean, failed: boolean): string {
+  if (pending) return "检查中…";
+  if (failed) return "重新检查";
+  return "检查更新";
+}
+
+function copyButtonLabel(copied: boolean | undefined): string {
+  if (copied === true) return "已复制";
+  if (copied === false) return "复制失败，请手动复制";
+  return "复制命令";
 }
 
 export function CheckUpdatesButton() {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
-  return (
-    <button
-      type="button"
-      className="ghost-button"
-      disabled={pending}
-      onClick={() => {
-        startTransition(() => {
-          void checkForUpdatesAction().then(
-            () => router.refresh(),
-            () => undefined,
-          );
-        });
-      }}
-    >
-      {pending ? "检查中…" : "检查更新"}
-    </button>
-  );
+  const [failed, fail] = useState(false);
+  return <Button className="button" disabled={pending} onClick={() => startTransition(async () => {
+    fail(false);
+    try { await checkForUpdatesAction(); router.refresh(); }
+    catch { fail(true); }
+  })}>{checkButtonLabel(pending, failed)}</Button>;
 }
 
 export function CopyCommandButton({ command }: { command: string }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<boolean>();
   return (
-    <button
+    <Button
       type="button"
-      className="ghost-button"
+      className="button"
       onClick={() => {
         void copyText(command).then((ok) => {
           setCopied(ok);
-          if (ok) window.setTimeout(() => setCopied(false), 1500);
+          if (ok) window.setTimeout(() => setCopied(undefined), 1500);
         });
       }}
     >
-      {copied ? "已复制" : "复制"}
-    </button>
+      {copyButtonLabel(copied)}
+    </Button>
   );
 }
 

@@ -24,7 +24,7 @@
 | **ORM** | 无 — 原始 `pg` 连接 + SQL |
 | **测试** | Vitest (TS, `vitest.config.ts`) + Python unittest (`tests/`) |
 | **部署** | Docker Compose (web + PG + PanSou 三容器) |
-| **网络穿透** | 可选 Cloudflare Tunnel |
+| **远程访问** | Tailscale 私有组网（`docker-compose.yml` 仅保留默认关闭的 `--profile tunnel` 历史兼容项） |
 | **代理** | CF Worker 提供内置 TMDB 代理 (开箱即用) |
 | **包管理** | npm workspaces (monorepo) |
 
@@ -488,7 +488,7 @@ Agent 自主决策:
 4. **搜索预算**: TV 最多 8 次 hard cap，Movie 8+2 弹性
 5. **Episode 代码系统**: `S01E01` 格式，Agent 通过文件名语义判断映射，不持久化 file→episode 映射
 6. **Provider-ahead**: Agent 主动标记超过 TMDB 已播集的超前剧集
-7. **Multi-user**: 按 `account_id` 隔离，每个用户绑定自己的网盘凭据
+7. **Single-user**: 单实例使用 `acct_default`，播放器与后台工作流统一归属默认账号
 8. **Demo Mode**: 内置只读演示，Mock 数据流展示完整获取流程
 
 ---
@@ -1664,9 +1664,9 @@ flowchart TD
 
 1. `cp .env.example .env`
 2. `docker compose up -d`
-3. 打开 `http://<host>:3000`（仅限本机/局域网；**默认单用户模式无登录鉴权**——auth gate 仅在 `MEDIA_TRACK_MULTI_USER=1` 时生效，见 `apps/web/proxy.ts:4-18`，故**切勿把 :3000 裸暴露公网**）→ 设置页扫码绑定网盘 → 配置 LLM → 开始使用
+3. 打开 `http://<host>:3000`（仅限本机/局域网；**局域网免密、远程请求需有效 session**；设置访问密码后外网可登录，见 `apps/web/proxy.ts`。不要把服务端口直接暴露公网）→ 设置页扫码绑定网盘 → 配置 LLM → 开始使用
 
-支持 Tailscale (内网穿透) 和 Cloudflare Tunnel (公网 HTTPS) 两种外网访问方式。
+推荐使用 Tailscale 私有网络进行远程访问（不推荐公网暴露 Web 或用公网 CDN 隧道承载视频流）。
 
 ---
 

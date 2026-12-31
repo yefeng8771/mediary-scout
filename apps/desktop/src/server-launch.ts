@@ -12,21 +12,30 @@ export function pickFreePort(): Promise<number> {
   });
 }
 
-export function buildServerEnv(input: { port: number; sqlitePath: string; baseEnv: NodeJS.ProcessEnv }): NodeJS.ProcessEnv {
+export function buildServerEnv(input: { port: number; sqlitePath: string; baseEnv: NodeJS.ProcessEnv; packaged?: boolean }): NodeJS.ProcessEnv {
+  const base = { ...input.baseEnv };
+  if (input.packaged) {
+    delete base.MEDIARY_SYNC_URL;
+    delete base.LEASE_PUBLIC_KEYS;
+    delete base.MEDIARY_SYNC_TEST_BUILD;
+  }
   return {
     // Real-product adapter DEFAULTS (mirror the container's docker-compose env) so a
-    // fresh desktop performs real acquisitions instead of running the fake executor +
-    // demo search. Placed BEFORE the baseEnv spread so a developer can override them
-    // (e.g. MEDIA_TRACK_STORAGE_ADAPTER=fake) from the launching shell.
+    // fresh desktop is ready for real integrations rather than fake data. Resource
+    // patrols require an installed source. The launching shell can override these
+    // defaults via baseEnv (e.g. MEDIA_TRACK_STORAGE_ADAPTER=fake).
     // storage=115 is "live storage mode"; the actual brand (115/quark/guangya) is
     // resolved per-drive from the DB. agent=vercel-ai is required whenever storage=115
-    // or workflow=pansou (validateRuntimeConfig); the LLM model is built lazily from
+    // or workflow=connector (validateRuntimeConfig); the LLM model is built lazily from
     // per-account DB settings, so a keyless/driveless desktop still BOOTS and idles.
     MEDIA_TRACK_SEARCH_PROVIDER: "tmdb",
-    MEDIA_TRACK_WORKFLOW_ADAPTER: "pansou",
+    MEDIA_TRACK_WORKFLOW_ADAPTER: "connector",
     MEDIA_TRACK_STORAGE_ADAPTER: "115",
     MEDIA_TRACK_AGENT_ADAPTER: "vercel-ai",
-    ...input.baseEnv,
+    // Personal desktop machines frequently route public domains through Surge / Clash / Mihomo
+    // Fake-IP (198.18.0.0/15); safe-external-url still blocks all private/LAN literals & local names.
+    MEDIARY_ALLOW_PROXY_FAKE_IP: "1",
+    ...base,
     // Desktop-ESSENTIAL keys — always win over baseEnv (a stray env must never
     // redirect the DB path or the chosen port, or break the spawned-as-Node contract).
     ELECTRON_RUN_AS_NODE: "1",
@@ -34,9 +43,9 @@ export function buildServerEnv(input: { port: number; sqlitePath: string; baseEn
     PORT: String(input.port),
     MEDIA_TRACK_SQLITE_PATH: input.sqlitePath,
     MEDIA_TRACK_DATA_DIR: path.dirname(input.sqlitePath),
-    // Desktop shell identity — the settings UI reads this (resolveIsDesktop) to
-    // show honest PanSou copy: unlike compose, desktop bundles NO PanSou container.
+    // Desktop shell identity, including desktop-specific update handling.
     MEDIA_TRACK_DESKTOP: "1",
+    MEDIARY_SYNC_DESKTOP_PIPE: "1",
   };
 }
 
@@ -72,4 +81,30 @@ export function resolveServerEntry(input: { isPackaged: boolean; resourcesPath: 
   return input.isPackaged
     ? `${input.resourcesPath}/app/apps/web/server.js`
     : `${input.repoRoot}/apps/web/.next/standalone/apps/web/server.js`;
+}
+
+/**
+ * On packaged macOS builds, spawning the main GUI executable with ELECTRON_RUN_AS_NODE=1
+ * causes LaunchServices to register the background Next.js child as a second Foreground
+ * Dock app ("exec" terminal icon). Spawning the bundled LSUIElement Helper executable
+ * keeps the exact same Electron-as-Node runtime/ABI while suppressing the stray Dock icon.
+ */
+export function resolveServerExecutable(input: {
+  platform: NodeJS.Platform;
+  isPackaged: boolean;
+  execPath: string;
+  existsSync: (filePath: string) => boolean;
+}): string {
+  if (input.platform !== "darwin" || !input.isPackaged) return input.execPath;
+  const base = path.posix.basename(input.execPath);
+  const helper = path.posix.resolve(
+    path.posix.dirname(input.execPath),
+    "..",
+    "Frameworks",
+    `${base} Helper.app`,
+    "Contents",
+    "MacOS",
+    `${base} Helper`,
+  );
+  return input.existsSync(helper) ? helper : input.execPath;
 }

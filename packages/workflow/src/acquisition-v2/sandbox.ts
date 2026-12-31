@@ -7,10 +7,13 @@ import {
 } from "../planning-search-gate.js";
 import type { AssrtCandidate, AssrtSubtitleFile, AssrtProviderPort } from "../subtitle-provider.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js";
+import type { WebResourceQuery } from "../ports.js";
 import type { SimTreeFile, StorageV2, TransferAttemptResult } from "./storage-115-simulator.js";
 import { isSystemicTransferBlockMessage } from "./transfer-block.js";
 import { animeSearchTabooWarnings, type SearchProfile } from "./search-profile.js";
 import type { AuditEvent } from "../domain.js";
+import type { EpisodeFileBindingInput, VerifiedEpisodeBinding } from "../episode-binding.js";
+import { MAX_VIRTUAL_EMBY_SUBTITLE_BYTES } from "../virtual-emby-subtitles.js";
 import { isMergedSourceEvidenceUsable, type MergedSourceHealth } from "../resource-source-health.js";
 import { JEV_UNCERTAIN_LEGEND, jevAllDroppedWarning, jevUncertaintyFlag } from "../jev-judge.js";
 import {
@@ -23,10 +26,16 @@ import {
   type AgentMemoryStore,
   type AgentMemoryWrite,
 } from "../agent-memory.js";
-import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
+import type { LocalSubtitleEvidence, LocalSubtitleLandingPort, LocalSubtitleLandResult } from "../local-subtitles.js";
 import { candidateDriveLabel } from "./resource-link.js";
 
-/** Quality / subtitle / source tokens that PanSou share titles almost never carry,
+type SubtitleTransfer = Omit<LocalSubtitleLandResult, "savedSubtitles" | "ambiguous" | "unmatched">;
+
+function subtitleMiss(error: string): SubtitleTransfer {
+  return { status: "failed", landedCount: 0, deduplicatedCount: 0, skippedCount: 0, landedFilenames: [], episodes: [], error };
+}
+
+/** Quality / subtitle / source tokens that share titles almost never carry,
  *  so appending them collapses recall (实测归零). Case-insensitive; word-ish so
  *  "1080p" / "WEB-DL" / "BluRay" match as units. 中字/国语/双语/字幕 are CJK so they
  *  match anywhere. */
@@ -34,14 +43,14 @@ const QUALITY_SUBTITLE_TOKEN =
   /\b(?:4k|2160p|1080p|720p|hdr|dv|remux|web-?dl|bluray|bdrip)\b|蓝光|中字|国语|双语|字幕/gi;
 
 const STRIP_NOTICE =
-  "已从关键词移除画质/字幕词(如 4K/1080p/蓝光/中字/字幕):PanSou 是通配符匹配,加这些只会把召回打成子集或归零,raw 裸标题召回最全。已改用裸标题搜索。";
+  "已从关键词移除画质/字幕词(如 4K/1080p/蓝光/中字/字幕):分享标题搜索通常是通配符匹配,加这些只会把召回打成子集或归零,raw 裸标题召回最全。已改用裸标题搜索。";
 
 /** Threshold for large snapshot digestion hint (病3). */
 const LARGE_SNAPSHOT_DIGEST_THRESHOLD = 10;
 
 /** 预搜(raw 预热)拿到**不可用**结果(unreachable / protocol_error 快照,或 provider
  *  直接抛错)时的退避重试间隔。生产实测源抖动多在 60 秒内自愈(2026-09 前那次持续
- *  11 天的 PanSou 抖动也是间歇的),5 秒窗口的救率高;重试仍坏就落首搜那份,不无限
+ *  搜索源的抖动也是间歇的),5 秒窗口的救率高;重试仍坏就落首搜那份,不无限
  *  重试。degraded / healthy 都是可用证据,一律不重试(重试只为救「真的拿不到」,不为
  *  救「次优」——重试结果可能更坏,不得把可用结果换掉)。只作用于预搜路径——agent 的
  *  searchResources 不自动重试(dedup 只信健康快照已给它自愈能力,agent 自己会
@@ -55,29 +64,12 @@ export const PRESEARCH_RETRY_DELAY_MS = 5000;
 const REPLACEMENT_NOT_IN_TARGET_NOTE =
   "新文件不在目标目录(季目录/电影目录)里:还在暂存,或移进去后又被删掉了。不算完成替换,本轮记为未找到,留待下次巡检。";
 
-/** 缓存快照能否当「已搜过」(dedup 的信任判据)。只有 healthy(含老快照缺字段)可信;
- *  unreachable / protocol_error / degraded 都不信,跳过缓存重打真实源。
- *
- *  degraded 不信的理由:它是 fallback 救回的「部分证据」——主源仍坏,重搜很可能
- *  拿回更全的结果;而且它的语义本身就是「证据不完整」,拿去当「已搜过、不会再变」
- *  自相矛盾。代价是一次多余的重搜(罕见且低频),换来坏快照不再永久钉死关键词。
- *
- *  与 reportNoCoverage 的证据闸( isMergedSourceEvidenceUsable,degraded 算可用)
- *  是两道边界,别互相抄:那边管「能不能报缺」——把 degraded 也拦会再也报不出真实
- *  的「没有资源」;这边只管「缓存可不可信」。 */
+/** Only complete searches support negative conclusions or suppress a repeat query. */
 function isSnapshotHealthTrusted(snapshot: ResourceSnapshotV2): boolean {
   return (snapshot.sourceHealth?.status ?? "healthy") === "healthy";
 }
 
-/** 快照算不算「有可用证据」——预搜重试的触发判据与落点择优都用它。
- *  unreachable / protocol_error(或 provider 直接抛错)才是「真的拿不到」;degraded /
- *  healthy(含老快照缺字段)都是可用证据,与 fallback-provider、reportNoCoverage 证据
- *  闸( isSourceUsable / isMergedSourceEvidenceUsable)同一套「degraded=可用」分类学。
- *  degraded 是 fallback 救回的可用快照(有候选):重试只为救「真的拿不到」,不为救
- *  「次优」——重试结果可能更坏,不得把可用结果换掉。
- *
- *  与 isSnapshotHealthTrusted(healthy-only,dedup 信任闸)是两道边界,别互相抄:
- *  那边管「缓存能不能当已搜过」,这边只管「结果值不值得为它退避重试/换掉手里的证据」。 */
+/** Keep a partial reply at pre-warm: it may contain valid candidates. */
 function isSnapshotEvidenceUsable(snapshot: ResourceSnapshotV2): boolean {
   return isMergedSourceEvidenceUsable(snapshot.sourceHealth);
 }
@@ -89,16 +81,24 @@ function isSnapshotEvidenceUsable(snapshot: ResourceSnapshotV2): boolean {
  *
  * 同一条教义见 transfer-block.ts：把系统故障报成「暂未找到资源」是拿资源
  * 给系统问题背锅（别甩锅）。unreachable 与 protocol_error 分开措辞，因为用户的
- * 处置动作不同（源挂了/网络不通 vs 地址填错了、那头根本不是 PanSou）。
+ * 处置动作不同（源挂了/网络不通 vs 地址指向了错误的服务）。
  */
 function sourceHealthWarning(health: MergedSourceHealth | undefined): string | undefined {
   if (!health || health.status === "healthy") return undefined;
+  if (health.errorCode === "EXA_RATE_LIMIT") return "Exa 本次已限流，不要反复重试。现有证据不足以断定没有资源。";
+  if (health.errorCode === "EXA_UNAVAILABLE") return "Exa 本次查询失败。可以换用已有片源，无法判断时如实说明。";
+  if (health.errorCode === "NO_SEARCH_SOURCE") {
+    return `${health.message ?? "未配置资源搜索服务。"} 本次未搜索，不能据此判定「没有资源」。`;
+  }
+  if (health.status === "unhealthy") return health.message;
   const sources = health.unhealthySources.length > 0 ? health.unhealthySources.join("、") : "未知";
   switch (health.status) {
+    case "skipped":
+      return `搜索源「${sources}」没有适用的查询条件或可用通道。本次未能搜索，不能据此判断没有资源。`;
     case "degraded":
-      return `搜索源「${sources}」本次未响应,只有部分源答复:本次结果是不完整证据。已返回的候选照常可用,可以正常筛选转存;但不要因为没搜到就下「没有资源」的结论,更不要据此 reportNoCoverage——缺的那部分源可能正好有。`;
+      return `搜索源「${sources}」只完成了部分查询:本次结果是不完整证据。已返回的候选照常可用,可以正常筛选转存;但不要因为没搜到就下「没有资源」的结论,更不要据此 reportNoCoverage——缺的那部分源可能正好有。`;
     case "protocol_error":
-      return `搜索源「${sources}」返回了无法解析的响应:配置的地址可能指向的根本不是 PanSou(填错地址/被网关或登录页拦截)。本次等于没搜,「没有资源」这个结论不被这份证据支持,不要 reportNoCoverage;请如实说明是搜索源配置有问题。`;
+      return `搜索源「${sources}」返回了无法解析的响应：地址可能指向了错误的服务，或被网关或登录页拦截。本次等于没搜，不能据此判定「没有资源」，不要 reportNoCoverage；请如实说明是搜索源配置有问题。`;
     case "unreachable":
       return `搜索源「${sources}」本次连不上,一个候选都没能取回。这是搜索源故障,不是这部片子没有资源:「没有资源」这个结论不被这份证据支持,不要 reportNoCoverage;请如实说明是搜索源不可用。`;
   }
@@ -241,7 +241,7 @@ function stripQualitySubtitleTokens(keyword: string): { keyword: string; strippe
  */
 export interface TaskSandboxOptions {
   provider: ResourceProviderV2;
-  /** Max distinct PanSou searches per task (the system's search budget). */
+  /** Max distinct searches per task (the system's search budget). */
   searchBudget?: number;
   /** 预搜退避重试的等待毫秒数(默认 PRESEARCH_RETRY_DELAY_MS)。测试注入 0。 */
   presearchRetryDelayMs?: number;
@@ -304,6 +304,7 @@ export interface TaskSandboxOptions {
    *  per-episode outcomes. Absent = the replace tools refuse. */
   replace?: {
     requestedEpisodes: string[];
+    episodeFiles?: ReadonlyMap<string, readonly string[]>;
     /** Whether the run carries at least one user message (false = a pending-only
      *  re-check of 待换 episodes). With a message and nothing requested at all,
      *  declareFinish refuses until the agent has identified at least one episode. */
@@ -348,6 +349,8 @@ export interface TaskSandboxOptions {
    *  run (never deleted, moved, renamed or flattened away), without the replace
    *  tools. The sandbox has no file↔episode map, so it protects all of them. */
   protectExistingFiles?: boolean;
+  /** Set only for explicit repair. Old ids can still appear in stale directory listings. */
+  repairBlocked?: ReadonlySet<string>;
   /** Listings of the staging directory use this maxDepth. A recovery sets
    *  JANITOR_LIST_DEPTH. Absent: the storage default (ordinary runs). */
   stagingListDepth?: number;
@@ -429,6 +432,8 @@ export class TaskSandbox {
   private readonly searchCountByKeyword = new Map<string, number>();
   private readonly observedSnapshots = new Map<string, ResourceSnapshotV2>();
   private readonly obtainedCodes = new Set<string>();
+  private readonly episodeBindings = new Map<string, VerifiedEpisodeBinding>();
+  private readonly boundFileOwners = new Map<string, Set<string>>();
   /** Set when the agent landed a movie via the 中文字幕 last-resort fallback (no
    *  confirmed 中字). Surfaced in finish() → notification 可能无中文字幕(兜底). */
   private subtitleFallbackUsed = false;
@@ -444,6 +449,13 @@ export class TaskSandbox {
   /** Pre-warmed assrt candidates (id + title + lang), like rawSnapshot for video.
    *  Reassigned by primeSubtitleSnapshot, so NOT readonly. */
   private subtitleSnapshot: AssrtCandidate[] | null = null;
+  /** In acquisition runs, only the agent's confirmed videos can receive backups. */
+  private readonly subtitlePending: Set<string> | undefined;
+  private readonly subtitleCovered = new Set<string>();
+  private readonly subtitleAttempts = new Set<string>();
+  private subtitleLanguage: string | undefined;
+  private existingSubtitles: LocalSubtitleEvidence[] = [];
+  private subtitleQueue: Promise<unknown> = Promise.resolve();
   /** 病3: 待消化的上一大快照（换词搜索时提醒一次，随即清空）。 */
   private pendingDigest: { keyword: string; count: number } | null = null;
   /** 病4: 本任务的审计事件（no_coverage 上报/dedup 重复/禁忌词警告）。runner 持久化到 workflowRun.auditEvents。 */
@@ -462,13 +474,14 @@ export class TaskSandbox {
   private readonly replace: TaskSandboxOptions["replace"];
   private readonly isRejected: TaskSandboxOptions["isRejected"];
   private readonly protectExistingFiles: boolean;
+  private readonly repairBlocked: ReadonlySet<string> | undefined;
   private readonly stagingListDepth: number | undefined;
   /** Set once captureProtectedFiles has listed the target dirs (see assertRejectedFirst). */
   private protectedCaptured = false;
   /** Replace runs: every file in a target dir when the run started (the user's
    *  current copy — it must survive the run), keyed by id, with its dir label
    *  ("Season 01", or "" for the movie dir). Only these can be rejected. */
-  private readonly protectedFiles = new Map<string, { file: SimTreeFile; dirLabel: string }>();
+  private readonly protectedFiles = new Map<string, { file: SimTreeFile; dirLabel: string; season?: number }>();
   /** Episodes already reported this run, with the outcome recorded. */
   private readonly reportedEpisodes = new Map<string, "replaced" | "not_found">();
   /** Episodes the agent rejected via rejectCurrentSource (in order). */
@@ -502,10 +515,15 @@ export class TaskSandbox {
    *  backs one episode: E24 can never be reported replaced by E13's file. A backing file
    *  can no longer be deleted this run (see deleteFiles). */
   private readonly fileBackedEpisode = new Map<string, string>();
-  /** Ids from a moveToSeason that threw MOVE_NOT_DONE and that a later successful
+  /** Staging files already shown to the agent; one lagging list is not proof of absence. */
+  private readonly knownStagingFileIds = new Set<string>();
+  /** File ids whose requested move is still unverified and that a later successful
    *  move or deleteFiles has not cleared. The harness reads this and will not
    *  delete staging while it is non-empty — those files may be the only copies. */
   private readonly unmovedFileIds = new Set<string>();
+  /** Target dir for an acknowledged move whose immediate read-back lagged; a later
+   *  listing of that target dir confirms arrival and clears the cleanup hold. */
+  private readonly pendingMoveTargetByFileId = new Map<string, string>();
   /** Set only when discardStaging returns. A recovery finish is not permission
    *  to delete the leftover; the harness coverage read of finish() is not either. */
   private leftoverDiscarded = false;
@@ -527,6 +545,7 @@ export class TaskSandbox {
     );
     this.movieDir = options.targetMovieDirectoryId;
     this.need = [...(options.need ?? [])];
+    this.subtitlePending = options.need ? new Set() : undefined;
     this.titleTerms = options.titleTerms ?? [];
     this.subtitleProvider = options.subtitleProvider;
     this.localSubtitlePort = options.localSubtitlePort;
@@ -535,19 +554,36 @@ export class TaskSandbox {
     this.isRejected = options.isRejected;
     this.linkOf = options.linkOf;
     this.protectExistingFiles = options.protectExistingFiles === true;
+    this.repairBlocked = options.repairBlocked;
     this.stagingListDepth = options.stagingListDepth;
   }
 
   /** A listing. The staging directory of a recovery is walked to the depth the
    *  janitor already verified; every other directory keeps the storage default. */
-  private listTreeOf(directoryId: string): Promise<SimTreeFile[]> {
+  private async listTreeOf(directoryId: string): Promise<SimTreeFile[]> {
     if (!this.storage) {
       throw new Error("SANDBOX: no storage configured");
     }
-    if (directoryId === this.stagingDirectoryId && this.stagingListDepth !== undefined) {
-      return this.storage.listTree({ directoryId, maxDepth: this.stagingListDepth });
+    const isStaging = directoryId === this.stagingDirectoryId;
+    const files = await this.storage.listTree({
+      directoryId,
+      ...(isStaging && this.stagingListDepth !== undefined ? { maxDepth: this.stagingListDepth } : {}),
+    });
+    if (isStaging) {
+      for (const file of files) this.knownStagingFileIds.add(file.id);
+    } else {
+      const arrived: string[] = [];
+      for (const file of files) {
+        if (this.pendingMoveTargetByFileId.get(file.id) === directoryId) {
+          this.pendingMoveTargetByFileId.delete(file.id);
+          this.unmovedFileIds.delete(file.id);
+          this.knownStagingFileIds.delete(file.id);
+          arrived.push(file.id);
+        }
+      }
+      if (arrived.length > 0) this.markKept(arrived);
     }
-    return this.storage.listTree({ directoryId });
+    return files;
   }
 
   /** Every scoped target directory (all seasons + the movie) — the union used for
@@ -711,20 +747,30 @@ export class TaskSandbox {
    *  close the transfer gate before this episode was ever replaced. */
   private countsAsObtained(token: string): boolean {
     if (!this.obtainedCodes.has(token)) return false;
+    if (this.repairBlocked && !this.episodeBindings.get(token)?.files.some(f => f.role === "video")) return false;
     return !this.replaceGuardedEpisodes().has(token) || this.reportedEpisodes.get(token) === "replaced";
+  }
+
+  get webAccess() { return this.provider.web; }
+
+  async searchWebResources({ title, ...web }: WebResourceQuery & { title?: string | undefined }) {
+    const access = this.provider.web;
+    if (!access) throw new Error("Public search is not enabled for this task");
+    const result = await this.searchResources(title ?? this.titleTerms[0] ?? "", web);
+    return { ...result, webPages: access.pages() };
   }
 
   /** Search one keyword. Repeats are deduped (no extra provider hit); distinct
    *  searches are capped by the budget. Every observed snapshot is recorded so a
    *  later transferCandidate can be bound to a snapshot seen in THIS task. */
-  async searchResources(keyword: string): Promise<SearchToolResult> {
-    // C5 guardrail: PanSou wildcard-matches share titles, which almost never carry
+  async searchResources(keyword: string, web?: WebResourceQuery): Promise<SearchToolResult> {
+    // C5 guardrail: search sources often wildcard-match share titles, which almost never carry
     // 画质/字幕 markers — so a quality/subtitle-laden keyword collapses recall to a
     // subset or to ZERO (实测 铁拳教育 84→+1080p=0, 奥本海默 185→+中字=0). Strip those
     // tokens so the bare title is what gets searched, and tell the
     // agent the words were dropped (raw recalls the most). Not a hard reject — it
     // does not second-guess the agent's title choice, only removes proven-dead noise.
-    const stripped = stripQualitySubtitleTokens(keyword);
+    const stripped = web || this.provider.web?.only ? { keyword: keyword.trim(), stripped: false } : stripQualitySubtitleTokens(keyword);
     const effectiveKeyword = stripped.keyword;
     // Nothing left to search ("1080p 中字" is all quality/subtitle words). Refused
     // before the budget and the provider, like the budget-exhausted case.
@@ -735,7 +781,11 @@ export class TaskSandbox {
       };
     }
 
-    const normalized = normalizeSearchKeyword(effectiveKeyword);
+    // The same title can have separate evidence from installed sources,
+    // public highlights, individual channels and page reads.
+    const term = normalizeSearchKeyword(effectiveKeyword);
+    const normalized = web && (!this.provider.web?.only || web.channel || web.pageIds)
+      ? JSON.stringify(["web", term, web.channel, web.pageIds]) : term;
     const notice = stripped.stripped ? STRIP_NOTICE : undefined;
 
     // 病2b: anime taboo-keyword validator (warnings only, before dedup).
@@ -766,7 +816,7 @@ export class TaskSandbox {
     // searching a keyword that was pre-warmed.
     //
     // 但 dedup 只信任健康快照:缓存不健康(unreachable/protocol_error/degraded)时
-    // 不算「已搜过」,落到下方真实搜索重打 provider。事故原形:PanSou 抖动时的
+    // 不算「已搜过」,落到下方真实搜索重打 provider。事故原形:搜索源抖动时的
     // 「双源全挂 0 候选快照」被 dedup 永久钉死关键词,agent 复搜根本没打到已恢复的
     // 源,一次瞬断被放大成「该片候选池永久丢失」(《猛攻》4K 大文件全程没被搜出)。
     const cachedSnapshot = this.snapshotByKeyword.get(normalized);
@@ -826,12 +876,13 @@ export class TaskSandbox {
     // the note that flips the agent into last-resort subtitle-fallback mode.
     let snapshot: ResourceSnapshotV2;
     try {
-      snapshot = await this.provider.search(effectiveKeyword);
+      snapshot = web ? await this.provider.search(effectiveKeyword, web) : await this.provider.search(effectiveKeyword);
     } catch (error) {
       this.logSearch(effectiveKeyword, { outcome: "error", note: error instanceof Error ? error.message : String(error) });
       throw error;
     }
-    this.logSearch(effectiveKeyword, { outcome: "ok", snapshot });
+    this.logSearch(web ? "Exa " + (web.pageIds ? "读页 " + web.pageIds.join(",") : (web.channel ?? "") + " " + effectiveKeyword)
+      : effectiveKeyword, { outcome: "ok", snapshot });
     this.snapshotByKeyword.set(normalized, snapshot);
     // 钉词只在成功缓存快照之后:provider 抛错不留痕(不进 seenKeywords、不占预算),
     // agent 重试同词自然走真搜——重试真实失败是合理行为,而不是被 duplicate 裸
@@ -867,16 +918,14 @@ export class TaskSandbox {
 
     // Task 9: 源不健康 → 明确告诉 agent 证据不完整。没有这一步,源挂掉与「确实
     // 没有」在 agent 眼里同形(都是空候选),它只会 reportNoCoverage。
-    const healthWarning = sourceHealthWarning(snapshot.sourceHealth);
-    if (healthWarning) {
+    const health = snapshot.sourceHealth;
+    const healthWarning = sourceHealthWarning(health);
+    if (health && healthWarning) {
+      const detail = health.status === "unhealthy" ? health.message : health.unhealthySources.join("、") || "未知";
       this.auditEvents.push({
         type: "search_source_unhealthy",
-        message: `搜索「${effectiveKeyword}」时搜索源不健康(${snapshot.sourceHealth!.status}): ${snapshot.sourceHealth!.unhealthySources.join("、") || "未知"}`,
-        data: {
-          keyword: effectiveKeyword,
-          status: snapshot.sourceHealth!.status,
-          unhealthySources: snapshot.sourceHealth!.unhealthySources,
-        },
+        message: `搜索「${effectiveKeyword}」时搜索源不健康(${health.status}): ${detail}`,
+        data: { keyword: effectiveKeyword, ...health },
       });
     }
     const searchWarnings = healthWarning ? [...tabooWarnings, healthWarning] : [...tabooWarnings];
@@ -888,7 +937,7 @@ export class TaskSandbox {
     // 没叫过、也不在其 searchResources 返回里),那种「仍在你此前的返回里」是假的。
     if (cachedUntrusted) {
       const oldCount = cachedSnapshot.candidates.length;
-      const oldSources = cachedSnapshot.sourceHealth?.unhealthySources.join("、") ?? "";
+      const oldSources = cachedSnapshot.sourceHealth?.unhealthySources?.join("、") ?? "";
       searchWarnings.unshift(
         `上次搜索「${effectiveKeyword}」的缓存快照来自不健康的搜索源(${cachedSnapshot.sourceHealth?.status ?? "未知"}${oldSources ? `：${oldSources}` : ""}),不予采信;本次已重搜真实源,以下为新结果。` +
           (oldCount > 0 ? `若你此前已读过该快照,上次有 ${oldCount} 条候选可对照;未读过则请以本次结果为准。` : ""),
@@ -1205,8 +1254,13 @@ export class TaskSandbox {
     if (!this.storage || !this.stagingDirectoryId) {
       throw new Error("SANDBOX: no storage/staging handle configured");
     }
-    // Resolve every target up front; reject an unknown/unscoped season before any move.
+    // Resolve every target up front; reject an unknown/unscoped season or conflicting
+    // target assignments before any move.
+    const seenTargetByFileId = new Map<string, string>();
     const resolved = input.moves.map((move) => {
+      if (this.replace?.episodeFiles && !this.replace.requestedEpisodes.some(code => this.seasonOfEpisode(code) === move.season)) {
+        throw new Error(`SANDBOX_NO_SEASON_DIR: season ${move.season} was not requested`);
+      }
       const targetDir = this.resolveTargetDir(move.season);
       if (!targetDir) {
         throw new Error(
@@ -1215,7 +1269,19 @@ export class TaskSandbox {
             : `SANDBOX_NO_SEASON_DIR: no scoped directory for season ${move.season} (out of this task's season scope)`,
         );
       }
-      return { season: move.season, targetDir, fileIds: move.fileIds };
+      const uniqueIds: string[] = [];
+      for (const fileId of move.fileIds) {
+        const existingTarget = seenTargetByFileId.get(fileId);
+        if (existingTarget !== undefined) {
+          if (existingTarget !== targetDir) {
+            throw new Error(`SANDBOX_CONFLICTING_MOVE_TARGETS: ${fileId}`);
+          }
+          continue;
+        }
+        seenTargetByFileId.set(fileId, targetDir);
+        uniqueIds.push(fileId);
+      }
+      return { season: move.season, targetDir, fileIds: uniqueIds };
     });
     // Validate ALL fileIds against the current staging snapshot before any move.
     // A budget refusal here never reaches the move loop, so it has to hold the
@@ -1234,6 +1300,16 @@ export class TaskSandbox {
     const stagingIds = new Set(stagingTree.map((file) => file.id));
     const outOfScope = resolved.flatMap((move) => move.fileIds).filter((fileId) => !stagingIds.has(fileId));
     if (outOfScope.length > 0) {
+      // Still refuse the write against a stale listing. But the whole batch is
+      // aborted: hold previously observed or materialized staging files instead of
+      // letting cleanup destroy their only copies. Unknown ids never pin staging.
+      for (const { fileIds } of resolved) {
+        for (const id of fileIds) {
+          if (this.knownStagingFileIds.has(id) || this.filePlace.get(id) === "staging") {
+            this.unmovedFileIds.add(id);
+          }
+        }
+      }
       throw new Error(`SANDBOX_FILES_NOT_IN_STAGING: ${outOfScope.join(",")}`);
     }
     // A movie's staging IS its movie dir, so the old film sits "in staging" too.
@@ -1243,31 +1319,56 @@ export class TaskSandbox {
     for (const fileId of resolved.flatMap((move) => move.fileIds)) {
       this.unmovedFileIds.add(fileId);
     }
+    const seasons: Record<number, SimTreeFile[]> = {};
     // Execute each move (the system does the per-file moves under the hood).
     // A failure — a 115 budget refusal in particular — must come back saying the
     // files did not move. The agent otherwise marks the episodes obtained and the
     // only copies sit in staging (2026-09-27, 14 episodes).
     for (const move of resolved) {
-      // null = moveFiles threw before any list. A returned list, even a short one,
-      // is the ids already in the season; only the rest are still only in staging.
+      if (move.fileIds.length === 0) continue;
       let landed: readonly string[] | null = null;
+      let acknowledged: readonly string[] = [];
       try {
         const moved = await this.storage.moveFiles({ fileIds: move.fileIds, targetDirectoryId: move.targetDir });
-        landed = moved.moved;
+        acknowledged = moved.moved;
+        // An acknowledgement is not proof of landing. Reuse the season read-back
+        // here so cleanup cannot run in between, or delete on a lagging/failed read.
+        if (this.storage.moveResultNeedsReadback && move.season !== undefined && moved.moved.length > 0) {
+          const tree = await this.listTreeOf(move.targetDir);
+          seasons[move.season] = tree;
+          const visible = new Set(tree.map(({ id }) => id));
+          landed = moved.moved.filter((id) => visible.has(id));
+        } else {
+          landed = moved.moved;
+        }
         // A movie's target IS staging, so those files were already kept at landing.
-        // 115 can answer ok:false and return moved: [] — those files are still in staging.
-        if (move.targetDir !== this.stagingDirectoryId) this.markKept(moved.moved);
-        if (moved.moved.length !== move.fileIds.length) {
-          throw new Error(`moveFiles moved ${moved.moved.length} of ${move.fileIds.length}`);
+        if (move.targetDir !== this.stagingDirectoryId) {
+          this.markKept(landed);
+          for (const id of landed) {
+            this.knownStagingFileIds.delete(id);
+            this.pendingMoveTargetByFileId.delete(id);
+          }
+        }
+        if (landed.length !== move.fileIds.length) {
+          throw new Error(`moveFiles verified ${landed.length} of ${move.fileIds.length}`);
         }
         for (const fileId of move.fileIds) {
           this.unmovedFileIds.delete(fileId);
+          this.pendingMoveTargetByFileId.delete(fileId);
         }
       } catch (error) {
         const landedIds = new Set(landed ?? []);
+        const ackIds = new Set(acknowledged);
         for (const fileId of move.fileIds) {
-          if (landedIds.has(fileId)) this.unmovedFileIds.delete(fileId);
-          else this.unmovedFileIds.add(fileId);
+          if (landedIds.has(fileId)) {
+            this.unmovedFileIds.delete(fileId);
+            this.pendingMoveTargetByFileId.delete(fileId);
+          } else {
+            this.unmovedFileIds.add(fileId);
+            if (move.targetDir !== this.stagingDirectoryId && ackIds.has(fileId)) {
+              this.pendingMoveTargetByFileId.set(fileId, move.targetDir);
+            }
+          }
         }
         const reason = error instanceof Error ? error.message : String(error);
         const missed = landed === null ? move.fileIds : move.fileIds.filter((fileId) => !landedIds.has(fileId));
@@ -1276,10 +1377,9 @@ export class TaskSandbox {
         );
       }
     }
-    // Force-reread every touched target season + staging for one-shot verification.
-    const seasons: Record<number, SimTreeFile[]> = {};
+    // Return the read-back from every touched target season and a fresh staging view.
     for (const move of resolved) {
-      if (move.season !== undefined) {
+      if (move.season !== undefined && !Object.hasOwn(seasons, move.season)) {
         seasons[move.season] = await this.listTreeOf(move.targetDir);
       }
     }
@@ -1315,7 +1415,19 @@ export class TaskSandbox {
     const { deleted } = await this.storage.deleteFiles({ directoryId, fileIds: input.fileIds });
     this.markThrown(deleted);
     for (const fileId of deleted) {
+      this.knownStagingFileIds.delete(fileId);
       this.unmovedFileIds.delete(fileId);
+      this.pendingMoveTargetByFileId.delete(fileId);
+      for (const [code, binding] of this.episodeBindings) {
+        if (!binding.files.some((file) => file.fileId === fileId)) continue;
+        const files = binding.files.filter((file) => file.fileId !== fileId);
+        const owners = this.boundFileOwners.get(fileId); owners?.delete(code); if (owners?.size === 0) this.boundFileOwners.delete(fileId);
+        if (!files.some((file) => file.role === "video")) {
+          this.episodeBindings.delete(code);
+          for (const file of files) { const otherOwners = this.boundFileOwners.get(file.fileId); otherOwners?.delete(code); if (otherOwners?.size === 0) this.boundFileOwners.delete(file.fileId); }
+          this.auditEvents.push({ type: "episode_binding_pruned", message: `Deleted video files pruned the binding for ${code}; obtained mark retained`, data: { code, deletedFileId: fileId } });
+        } else this.episodeBindings.set(code, { ...binding, files });
+      }
     }
     return { deleted, directory: await this.listTreeOf(directoryId) };
   }
@@ -1346,25 +1458,128 @@ export class TaskSandbox {
    *  the mark; which episodes that transfer carried stays the agent's judgment. The
    *  mark still neither counts toward coverage nor leaves the sandbox in finish()
    *  until reportReplacement records the episode replaced (see countsAsObtained). */
-  async markObtained(input: { codes: string[]; subtitleFallback?: boolean }): Promise<{ confirmed: string[] }> {
-    if (this.replace && this.succeededCandidates.size === 0) {
-      const guarded = this.replaceGuardedEpisodes();
-      const early = input.codes.filter((code) => guarded.has(code));
-      if (early.length > 0) {
-        throw new Error(
-          `SANDBOX_REPLACEMENT_NOT_LANDED: ${early.join(",")} — the user wants these replaced and nothing has landed this run; the OLD file does not count. Mark them only after the NEW file is in place`,
-        );
+  async markObtained(input: { codes?: string[]; episodes?: EpisodeFileBindingInput[]; subtitleFallback?: boolean }): Promise<{
+    confirmed: string[]; bound: string[]; unbound: string[];
+    droppedSubtitleIds?: Array<{ fileId: string; code: string; reason: string }>;
+    notice?: string;
+  }> {
+    const codes = input.codes ?? [];
+    const episodes = input.episodes ?? [];
+    if (codes.length === 0 && episodes.length === 0) throw new Error("SANDBOX_MARK_EMPTY: pass codes or episodes");
+    const episodeCodes = episodes.map((episode) => episode.code);
+    if (this.repairBlocked && (codes.length || episodes.some(ep => !this.need.includes(ep.code) || !ep.videoFileIds.length))) {
+      throw new Error("SANDBOX_REPAIR_BINDING_REQUIRED: bind the missing episodes to newly transferred videoFileIds");
+    }
+    if (this.replace?.episodeFiles) this.assertEpisodeTokens([...codes, ...episodeCodes]);
+    const movie = this.isMovieRun();
+    for (const code of episodeCodes) {
+      if (movie ? code !== "MOVIE" : this.seasonOfEpisode(code) === undefined) {
+        throw new Error(`SANDBOX_EPISODE_OUT_OF_SCOPE: ${code}`);
       }
     }
-    for (const code of input.codes) {
-      this.obtainedCodes.add(code);
+    if (new Set(episodeCodes).size !== episodeCodes.length) throw new Error("SANDBOX_BINDING_DUPLICATE_CODE: a code may appear only once per call");
+    const guarded = this.replaceGuardedEpisodes();
+    if (this.replace && this.succeededCandidates.size === 0) {
+      const early = [...codes, ...episodeCodes].filter((code) => guarded.has(code));
+      if (early.length > 0) throw new Error(`SANDBOX_REPLACEMENT_NOT_LANDED: ${early.join(",")} — the user wants these replaced and nothing has landed this run; the OLD file does not count. Mark them only after the NEW file is in place`);
     }
-    // Movie 中文字幕软兜底: the agent landed a raw-name match without a confirmed
-    // 中文 sub track (budget exhausted). Sticky so finish() can flag 可能无中字.
-    if (input.subtitleFallback) {
-      this.subtitleFallbackUsed = true;
+    const pending = new Map<string, VerifiedEpisodeBinding>();
+    const pendingOwners = new Map<string, Set<string>>();
+    const droppedSubtitleIds: Array<{ fileId: string; code: string; reason: string }> = [];
+    const trees = new Map<number | null, Map<string, SimTreeFile>>();
+    for (const episode of episodes) {
+      const season = movie ? null : this.seasonOfEpisode(episode.code) ?? null;
+      if (season !== null && !this.seasonDirs.get(season)) throw new Error(`SANDBOX_NO_SEASON_DIR: no scoped directory for season ${season}`);
+      if (!this.storage) throw new Error("SANDBOX: no storage configured");
+      if (!trees.has(season)) {
+        const directoryId = movie ? this.movieDir : this.seasonDirs.get(season!);
+        if (!directoryId) throw new Error(movie ? "SANDBOX_NO_MOVIE_DIR" : `SANDBOX_NO_SEASON_DIR: no scoped directory for season ${season}`);
+        trees.set(season, new Map((await this.listTreeOf(directoryId)).map((file) => [file.id, file])));
+      }
     }
-    return { confirmed: input.codes };
+    const reboundCodes = new Set(episodeCodes);
+    for (const episode of episodes) {
+      const season = movie ? null : this.seasonOfEpisode(episode.code)!;
+      const scene = trees.get(season)!;
+      const videoIds = [...new Set(episode.videoFileIds)];
+      const videos: SimTreeFile[] = [];
+      for (const id of videoIds) {
+        if (this.repairBlocked && (!this.materializedBy.has(id) || this.protectedFiles.has(id) || this.repairBlocked.has(id))) {
+          throw new Error("SANDBOX_REPAIR_OLD_FILE: search for a new copy and verify the transferred file in the target");
+        }
+        if (guarded.has(episode.code) && this.protectedFiles.has(id)) throw new Error(`SANDBOX_BINDING_OLD_FILE: ${id} cannot prove a replacement`);
+        const file = scene.get(id);
+        if (!file) throw new Error(`SANDBOX_BINDING_FILE_NOT_IN_TARGET: ${id}${this.unmovedFileIds.has(id) ? " (still in staging; moveToSeason first)" : " (still in staging? moveToSeason first)"}`);
+        if (!file.isVideo) throw new Error(`SANDBOX_BINDING_NOT_VIDEO: ${id}`);
+        if (!(file.sizeBytes > 0)) throw new Error(`SANDBOX_BINDING_EMPTY_FILE: ${id}`);
+        for (const owner of this.boundFileOwners.get(id) ?? []) {
+          if (reboundCodes.has(owner)) continue;
+          const ownerBinding = this.episodeBindings.get(owner);
+          if (!(episode.multiEpisodeFile === true && ownerBinding?.multiEpisodeFile === true && ownerBinding.season === season)) throw new Error(`SANDBOX_BINDING_FILE_REUSED: ${id} already backs ${owner}`);
+        }
+        for (const owner of pendingOwners.get(id) ?? []) {
+          const other = episodes.find((item) => item.code === owner);
+          if (!(episode.multiEpisodeFile === true && other?.multiEpisodeFile === true && season === (movie ? null : this.seasonOfEpisode(owner)))) throw new Error(`SANDBOX_BINDING_FILE_REUSED: ${id} already backs ${owner}`);
+        }
+        videos.push(file);
+      }
+      const subtitles: SimTreeFile[] = [];
+      for (const id of [...new Set(episode.subtitleFileIds ?? [])]) {
+        const file = scene.get(id);
+        let reason: string | null = null;
+        if (!file) reason = "not_in_target";
+        else if (!file.isSubtitle) reason = "not_subtitle";
+        else if (/\.sup$/i.test(file.path)) reason = "bitmap_subtitle";
+        else if (file.sizeBytes > MAX_VIRTUAL_EMBY_SUBTITLE_BYTES) reason = "too_large";
+        else if (this.storage?.driveOfFile && videos.length > 0 && !videos.some((video) => this.storage?.driveOfFile?.(video.id) === this.storage?.driveOfFile?.(id))) reason = "cross_drive";
+        else if (
+          [...(this.boundFileOwners.get(id) ?? [])].some((owner) => {
+            if (reboundCodes.has(owner)) return false;
+            const ownerBinding = this.episodeBindings.get(owner);
+            return !(episode.multiEpisodeFile === true && ownerBinding?.multiEpisodeFile === true && ownerBinding.season === season);
+          })
+        ) reason = "already_claimed";
+        else if (
+          [...(pendingOwners.get(id) ?? [])].some((owner) => {
+            const other = episodes.find((item) => item.code === owner);
+            return !(episode.multiEpisodeFile === true && other?.multiEpisodeFile === true && season === (movie ? null : this.seasonOfEpisode(owner)));
+          })
+        ) reason = "already_claimed";
+        if (reason) { droppedSubtitleIds.push({ fileId: id, code: episode.code, reason }); continue; }
+        subtitles.push(file!);
+      }
+      const binding: VerifiedEpisodeBinding = {
+        code: episode.code, season, multiEpisodeFile: episode.multiEpisodeFile === true,
+        files: [...videos.map((file) => ({ fileId: file.id, role: "video" as const, path: file.path, sizeBytes: file.sizeBytes })), ...subtitles.map((file) => ({ fileId: file.id, role: "subtitle" as const, path: file.path, sizeBytes: file.sizeBytes }))],
+      };
+      pending.set(episode.code, binding);
+      for (const file of [...videos, ...subtitles]) { const owners = pendingOwners.get(file.id) ?? new Set<string>(); owners.add(episode.code); pendingOwners.set(file.id, owners); }
+    }
+    // Nothing mutates until all hard video checks succeed.
+    for (const episode of episodes) for (const file of this.episodeBindings.get(episode.code)?.files ?? []) {
+      const owners = this.boundFileOwners.get(file.fileId); owners?.delete(episode.code); if (owners?.size === 0) this.boundFileOwners.delete(file.fileId);
+    }
+    for (const [code, binding] of pending) {
+      this.episodeBindings.set(code, binding); this.obtainedCodes.add(code);
+      for (const file of binding.files) { const owners = this.boundFileOwners.get(file.fileId) ?? new Set<string>(); owners.add(code); this.boundFileOwners.set(file.fileId, owners); }
+    }
+    for (const code of codes) this.obtainedCodes.add(code);
+    if (input.subtitleFallback) this.subtitleFallbackUsed = true;
+    const confirmed = [...new Set([...codes, ...episodeCodes])];
+    if (this.subtitleSnapshot?.length && this.subtitlePending) {
+      const scoped = confirmed.filter(code => this.need.includes(code) || pending.has(code));
+      // A replacement can be identified only after the agent reads an untagged request.
+      // Recheck at mark time too: another device may have supplied a subtitle meanwhile.
+      const current = await this.inspectExistingSubtitles(scoped);
+      this.existingSubtitles = this.existingSubtitles.filter(row => !scoped.includes(row.episodeCode)).concat(current);
+      for (const code of scoped) {
+        if (this.subtitleCovered.has(code) || (!guarded.has(code) && current.some(row => row.episodeCode === code))) {
+          this.subtitlePending.delete(code);
+        } else this.subtitlePending.add(code);
+      }
+    }
+    const notice = episodes.length === 0 && !movie && this.storage ? "已记录集数；未提供文件绑定时系统只能按文件名推断播放索引，番剧/非标准命名可能缺失。建议改用 episodes 提交 videoFileIds。" : undefined;
+    return { confirmed, bound: [...pending.keys()], unbound: codes.filter((code) => !pending.has(code)), ...(droppedSubtitleIds.length ? { droppedSubtitleIds } : {}), ...(notice ? { notice } : {}) };
   }
 
   /** TV/anime clean-up: wipe THIS task's staging dir wholesale after the agent has
@@ -1476,7 +1691,7 @@ export class TaskSandbox {
 
   /** The honest coverage picture from the obtained marks — the workflow decides what
    *  to persist. Also the loop's own end-of-run summary, so never gated. */
-  async finish(): Promise<{ coverageMet: boolean; obtained: string[]; missing: string[]; subtitleFallback: boolean }> {
+  async finish(): Promise<{ coverageMet: boolean; obtained: string[]; missing: string[]; subtitleFallback: boolean; bindings: VerifiedEpisodeBinding[] }> {
     // Report the agent's marks beyond just need∩marked — a coherent full pack
     // often delivers episodes BEYOND the aired cursor (the need), and those
     // provider-ahead marks must survive finish() so syncSeasonNeed records them as
@@ -1513,6 +1728,9 @@ export class TaskSandbox {
       obtained,
       missing: this.missingNeed(),
       subtitleFallback: this.subtitleFallbackUsed,
+      bindings: obtained
+        .map((code) => this.episodeBindings.get(code))
+        .filter((binding): binding is VerifiedEpisodeBinding => Boolean(binding)),
     };
   }
 
@@ -1527,9 +1745,7 @@ export class TaskSandbox {
    *  counting only seenKeywords refused a well-behaved agent's honest report on
    *  a truly-uncovered title and forced wasted turns (the 病1-style dead tail).
    *
-   *  Task 10: 光有搜索还不够——那些搜索还得是有效证据。证据基整体不健康时上报
-   *  被机械拒绝(SANDBOX_SOURCE_UNHEALTHY),因为「没有资源」这个结论不被一份
-   *  全是故障源的证据支持。只拦「全不健康」,不拦「部分不健康」。 */
+   *  Partial searches may supply useful hits but cannot prove absence. */
   async reportNoCoverage(reason: string): Promise<{ reason: string; searchesPerformed: number }> {
     const evidenceKeywords = new Set([...this.seenKeywords, ...this.snapshotByKeyword.keys()]);
     if (evidenceKeywords.size === 0) {
@@ -1537,26 +1753,26 @@ export class TaskSandbox {
         "SANDBOX_NO_PROVIDER_EVIDENCE: cannot report no-coverage before any real search ran (§9 infrastructure failure)",
       );
     }
-    // Task 10: 整个证据基都不健康 → 「没有资源」不是这份证据支持得起的结论。
-    // Task 9 已经把这件事告诉 agent 了,但那只是劝告;LLM 有时就是会无视警告,
-    // 于是源挂了 6 天、用户一直读到「暂未找到可用资源」。所以这里必须是机械的。
-    //
-    // 别甩锅(同 transfer-block.ts 的 systemicBlock):把系统故障报成「暂未找到
-    // 资源」是拿资源给系统问题背锅。这里只拦「全不健康」——只要有一份快照可用
-    // (healthy 或 degraded),就说明确实有源答过话,那是合法的「确实没有」,放行。
     const snapshots = [...this.snapshotByKeyword.values()];
-    const unusable = snapshots.filter((snapshot) => !isMergedSourceEvidenceUsable(snapshot.sourceHealth));
+    const publicFailure = this.incompleteWebSearch();
+    if (publicFailure) throw new Error("SANDBOX_SOURCE_UNHEALTHY: " + publicFailure.message);
+    const unusable = snapshots.filter(s => !isSnapshotHealthTrusted(s));
     if (snapshots.length > 0 && unusable.length === snapshots.length) {
       const unhealthySources = [
         ...new Set(unusable.flatMap((snapshot) => snapshot.sourceHealth?.unhealthySources ?? [])),
       ];
       const sources = unhealthySources.length > 0 ? unhealthySources.join("、") : "未知";
       const statuses = [...new Set(unusable.map((snapshot) => snapshot.sourceHealth!.status))].join("/");
+      const errorCodes = [...new Set(unusable.flatMap(({ sourceHealth }) => sourceHealth?.errorCode ? [sourceHealth.errorCode] : []))];
+      const incomplete = unusable.some(s => s.sourceHealth?.status === "skipped" || s.sourceHealth?.status === "degraded");
       this.auditEvents.push({
         type: "no_coverage_refused_source_unhealthy",
-        message: `拒绝无覆盖上报:证据基 ${snapshots.length} 份快照全部来自不健康的搜索源(${statuses}): ${sources}`,
-        data: { reason, status: statuses, unhealthySources, snapshotCount: snapshots.length },
+        message: `拒绝无覆盖上报:证据基 ${snapshots.length} 份快照均不完整，搜索源(${statuses}): ${sources}`,
+        data: { reason, status: statuses, unhealthySources, errorCodes, snapshotCount: snapshots.length },
       });
+      if (incomplete) throw new Error(
+        `SANDBOX_SOURCE_UNHEALTHY: 搜索源「${sources}」未完成查询。已返回的候选仍可用，但不能断言「没有资源」。请如实说明查询不完整。`,
+      );
       throw new Error(
         `SANDBOX_SOURCE_UNHEALTHY: 搜索源「${sources}」本次全程故障(${statuses}),你手上这 ${snapshots.length} 份快照没有一份是有效证据。「没有资源」这个结论不被这份证据支持,已拒绝上报——不要再改措辞重试。请直接结束本次任务并如实说明是搜索源故障(不是这部片子没有资源):本轮按「搜索源不可用」收尾,资源留待源恢复后重试。`,
       );
@@ -1613,7 +1829,7 @@ export class TaskSandbox {
     if ((!this.replace && !this.protectExistingFiles) || !this.storage) return;
     for (const [season, directoryId] of this.seasonDirs) {
       const dirLabel = `Season ${String(season).padStart(2, "0")}`;
-      for (const file of await this.listTreeOf(directoryId)) this.protectedFiles.set(file.id, { file, dirLabel });
+      for (const file of await this.listTreeOf(directoryId)) this.protectedFiles.set(file.id, { file, dirLabel, season });
     }
     if (this.movieDir !== undefined) {
       for (const file of await this.listTreeOf(this.movieDir)) {
@@ -1707,6 +1923,9 @@ export class TaskSandbox {
   private assertEpisodeTokens(episodes: string[]): void {
     const movieRun = this.isMovieRun();
     for (const episode of episodes) {
+      if (this.replace?.episodeFiles && !this.replace.requestedEpisodes.includes(episode)) {
+        throw new Error(`SANDBOX_EPISODE_NOT_REQUESTED: ${episode}`);
+      }
       if (movieRun) {
         if (episode === "MOVIE") continue;
       } else {
@@ -1805,7 +2024,12 @@ export class TaskSandbox {
     const reason = input.reason.slice(0, 200);
     const items = withFiles.flatMap((group) =>
       group.fileIds.map((id) => {
-        const { file, dirLabel: dir } = this.protectedFiles.get(id)!;
+        const { file, dirLabel: dir, season } = this.protectedFiles.get(id)!;
+        const owners = this.replace?.episodeFiles;
+        if (owners && (season !== this.seasonOfEpisode(group.episode) ||
+            (!owners.get(group.episode)?.includes(id) && [...owners.values()].some(ids => ids.includes(id))))) {
+          throw new Error(`SANDBOX_FILE_OUT_OF_SCOPE: ${id} belongs to another episode`);
+        }
         const path = dir ? `${dir}/${file.path}` : file.path;
         return {
           episode: group.episode,
@@ -2193,8 +2417,21 @@ export class TaskSandbox {
     }
   }
 
+  /** A successful list of pages cannot make a failed read of those pages
+   * a verified miss. Look at the current evidence, even if the model simply
+   * ends its turn. A successful retry replaces the failed cache entry. */
+  private incompleteWebSearch(): AuditEvent | undefined {
+    if (!this.provider.web || this.transferAttempted || this.obtainedCodes.size) return;
+    const snapshots = [...this.snapshotByKeyword.values()];
+    if (snapshots.some(s => s.candidates.length)) return;
+    const failure = snapshots.find(s => s.sourceHealth?.errorCode?.startsWith("EXA_"))?.sourceHealth;
+    if (!failure) return;
+    return { type: "web_search_incomplete", message: sourceHealthWarning(failure)!, data: { ...failure } };
+  }
+
   auditTrail(): AuditEvent[] {
-    return [...this.auditEvents];
+    const failure = this.incompleteWebSearch();
+    return failure ? [...this.auditEvents, failure] : [...this.auditEvents];
   }
 
   /** Append an external harness audit event (e.g. multi-drive staging cleanup). */
@@ -2226,7 +2463,8 @@ export class TaskSandbox {
     } catch (error) {
       searchError = error;
     }
-    if (snapshot === undefined || !isSnapshotEvidenceUsable(snapshot)) {
+    if (snapshot === undefined || (snapshot.sourceHealth?.status !== "skipped" && snapshot.sourceHealth?.errorCode !== "NO_SEARCH_SOURCE" &&
+      snapshot.sourceHealth?.errorCode !== "EXA_RATE_LIMIT" && !isSnapshotEvidenceUsable(snapshot))) {
       await new Promise((resolve) => setTimeout(resolve, this.presearchRetryDelayMs));
       try {
         const retried = await this.provider.search(keyword);
@@ -2249,6 +2487,13 @@ export class TaskSandbox {
       throw searchError;
     }
     this.logSearch(keyword, { outcome: "ok", snapshot });
+    if (snapshot.sourceHealth?.errorCode === "NO_SEARCH_SOURCE") {
+      this.auditEvents.push({
+        type: "search_source_unhealthy",
+        message: snapshot.sourceHealth.message ?? "未配置资源搜索服务。",
+        data: { keyword, ...snapshot.sourceHealth },
+      });
+    }
 
     // Record in dedup map so agent re-searching this keyword hits dedup
     this.snapshotByKeyword.set(normalized, snapshot);
@@ -2265,11 +2510,11 @@ export class TaskSandbox {
    *  Free, repeatable, does NOT consume search budget. Each row is id + title,
    *  plus · 发布 YYYY-MM-DD when postedAt is known, then · 近 30 天转过… when
    *  linkHistory is set (truncated at 120 if excessive). */
-  viewResourceSnapshot(): { snapshotId?: string; document: string; candidateCount: number } {
+  viewResourceSnapshot(input?: { offset?: number; limit?: number }): { snapshotId?: string; document: string; candidateCount: number; totalCount: number; shownRange: { from: number; to: number } | null; hasMore: boolean; nextOffset?: number; webPages?: Array<{ id: number; title: string }> } {
     if (!this.rawSnapshot) {
       return {
         document: "No raw snapshot available. Call primeRawSnapshot first.",
-        candidateCount: 0,
+        candidateCount: 0, totalCount: 0, shownRange: null, hasMore: false,
       };
     }
 
@@ -2277,19 +2522,26 @@ export class TaskSandbox {
     // or a drop-band row the containment floor kept because its title contains the
     // target's name. Kept and flagged so the agent looks twice.
     // Same presenter as searchResources: one story, two read paths.
-    const visibleIndicesList = selectRawSnapshotVisibleIndices(this.rawSnapshot.candidates);
+    const paginated = input?.offset !== undefined;
+    const candidatesBeforePresentation = this.rawSnapshot.candidates;
+    const total = candidatesBeforePresentation.length;
+    const limit = Math.min(200, Math.max(1, input?.limit ?? 120));
+    const offset = Math.max(0, input?.offset ?? 0);
+    const visibleIndicesList = paginated
+      ? Array.from({ length: Math.max(0, Math.min(limit, total - offset)) }, (_, index) => offset + index)
+      : selectRawSnapshotVisibleIndices(candidatesBeforePresentation);
     const visibleIndicesSet = new Set(visibleIndicesList);
     const view = presentSnapshotForAgent(this.rawSnapshot, visibleIndicesSet);
     const snapshotId = view.snapshot.id;
     const candidates = view.snapshot.candidates;
-    const total = candidates.length;
-    const truncated = visibleIndicesList.map((idx) => candidates[idx]!);
-    const remaining = total - truncated.length;
+    const truncated = visibleIndicesList.map((idx) => candidates[idx]!).filter(Boolean);
+    const remaining = paginated ? Math.max(0, total - offset - truncated.length) : total - truncated.length;
 
     let document = `📋 Raw snapshot (snapshotId: ${snapshotId}, ${total} candidates):\n\n`;
+    const warning = sourceHealthWarning(this.rawSnapshot.sourceHealth);
+    if (warning) document += `⚠ ${warning}\n\n`;
 
-    // Only append `· <品牌>` when the snapshot mixes multiple distinct channels/brands.
-    // Single-brand snapshots stay byte-identical to the legacy representation.
+    // Public result titles often lack a channel, including on single-drive runs.
     const resolveDriveLabel = (c: (typeof candidates)[number]): string | undefined => {
       if (c.driveLabel) return c.driveLabel;
       if (c.drive) return candidateDriveLabel(c.drive) ?? c.drive;
@@ -2298,7 +2550,7 @@ export class TaskSandbox {
     const distinctDrives = new Set(
       candidates.map(resolveDriveLabel).filter((d): d is string => Boolean(d)),
     );
-    const showDriveLabel = distinctDrives.size > 1;
+    const showDriveLabel = distinctDrives.size > 1 || this.provider.web?.only;
 
     for (const candidate of truncated) {
       const labelText = showDriveLabel ? resolveDriveLabel(candidate) : undefined;
@@ -2308,24 +2560,49 @@ export class TaskSandbox {
       document += `[${candidate.id}] ${candidate.title}${driveSuffix}${posted}${history}\n`;
     }
 
-    if (remaining > 0) {
-      document += `\n... 还有 ${remaining} 条。如需更多,可用 searchResources 搜繁体/英文关键词。\n`;
+    if (paginated && offset >= total && total > 0) {
+      document += `（当前偏移 offset=${offset} 已超过末尾，共 ${total} 条候选）\n`;
+    } else if (remaining > 0) {
+      document += paginated
+        ? `\n… 还有 ${remaining} 条未显示（共 ${total} 条）。\n`
+        : `\n… 还有 ${remaining} 条未显示（共 ${total} 条）。按原始顺序分页通读：viewResourceSnapshot({ offset: 0 })，每页 120 条。\n`;
     }
     if (view.legend) document += `\n${view.legend}\n`;
     if (view.allDroppedWarning) document += `\n${view.allDroppedWarning}\n`;
 
-    return { snapshotId, document, candidateCount: total };
+    const result = { snapshotId, document, candidateCount: total, totalCount: total,
+      ...(this.provider.web?.only ? { webPages: this.provider.web.pages() } : {}),
+      shownRange: paginated && truncated.length > 0 ? { from: offset + 1, to: offset + truncated.length } : null, hasMore: paginated ? offset + truncated.length < total : remaining > 0 };
+    return paginated && result.hasMore ? { ...result, nextOffset: offset + truncated.length } : result;
   }
 
-  /** Pre-warm the assrt subtitle snapshot (system-initiated, like primeRawSnapshot).
+  private async inspectExistingSubtitles(codes: string[]): Promise<LocalSubtitleEvidence[]> {
+    try {
+      return await this.localSubtitlePort?.inspectAvailable?.(codes, this.subtitleLanguage) ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Pre-warm the configured subtitle snapshot (system-initiated, like primeRawSnapshot).
    *  Stores candidates so viewSubtitleSnapshot can render them repeatedly for free.
    *  Soft-fails (empty snapshot) on any provider miss — never throws, so a flaky
    *  assrt / a no-result search never blocks the video task. */
   async primeSubtitleSnapshot(
     keyword: string,
     provider: AssrtProviderPort,
+    preferredLanguage?: string,
   ): Promise<void> {
     this.subtitleProvider = provider;
+    this.subtitleLanguage = preferredLanguage;
+    const replacing = this.replaceGuardedEpisodes();
+    if (this.need.length && !this.replace?.untaggedMessages && !replacing.size) {
+      const existing = new Set((await this.inspectExistingSubtitles(this.need)).map(row => row.episodeCode));
+      if (this.need.every(code => existing.has(code))) {
+        this.subtitleSnapshot = [];
+        return;
+      }
+    }
     try {
       this.subtitleSnapshot = await provider.search(keyword);
     } catch {
@@ -2335,18 +2612,25 @@ export class TaskSandbox {
 
   /** Read-only view of the pre-warmed subtitle candidates as a structured doc.
    *  Free, repeatable. The agent reads this to pick which subtitle package to land. */
-  viewSubtitleSnapshot(): { document: string; candidateCount: number } {
+  viewSubtitleSnapshot() {
+    const neededEpisodes = [...(this.subtitlePending ?? [])];
+    const recheck = this.existingSubtitles
+      .filter(row => neededEpisodes.includes(row.episodeCode))
+      .map(({ episodeCode, fileName, variant, endSeconds }) => ({ episodeCode, fileName, variant, endSeconds }));
     if (!this.subtitleSnapshot || this.subtitleSnapshot.length === 0) {
       return {
-        document: "No subtitle candidates were found for this title on assrt.net. Subtitles are optional — proceed with the video alone; do not block or retry on this.",
+        document: "No subtitle candidates were found for this title from configured subtitle sources. Subtitles are optional — proceed with the video alone; do not block or retry on this.",
         candidateCount: 0,
+        neededEpisodes, recheck,
       };
     }
     const candidates = this.subtitleSnapshot;
-    let document = `📋 Subtitle snapshot (${candidates.length} candidates from assrt.net; ★=社区评分,组=字幕组 — 大家验证过的证据,语义权衡用):\n\n`;
+    let document = `📋 Subtitle snapshot (${candidates.length} candidates; ★=社区评分,组=字幕组 — 大家验证过的证据,语义权衡用):\n\n`;
     for (const candidate of candidates) {
       const lang = candidate.lang ? ` [${candidate.lang}]` : "";
+      const sourceTag = candidate.source && candidate.source !== "assrt" ? `源:${candidate.source}` : "";
       const evidence = [
+        sourceTag,
         candidate.voteScore === undefined ? "" : `★${candidate.voteScore}`,
         candidate.releaseSite ? `组:${candidate.releaseSite}` : "",
         candidate.uploadTime ?? "",
@@ -2355,88 +2639,102 @@ export class TaskSandbox {
         .join(" · ");
       document += `[${candidate.id}] ${candidate.title}${lang}${evidence ? ` (${evidence})` : ""}\n`;
     }
-    return { document, candidateCount: candidates.length };
+    return { document, candidateCount: candidates.length, neededEpisodes, recheck };
   }
 
-  /** Download a chosen assrt subtitle package (single files OR whole-package `.zip`)
-   *  directly into the server's local persistent subtitle volume + DB. Works identically
-   *  across all 6 drives with zero cloud drive API calls, zero offline quota, and no
-   *  staging pollution or file renaming. */
-  async transferSubtitle(input: {
-    candidateId: number;
-  }): Promise<{
-    status: "succeeded" | "failed";
-    landedCount: number;
-    deduplicatedCount: number;
-    skippedCount: number;
-    landedFilenames: string[];
-    episodes: string[];
-    warning?: string;
-    error?: string;
-  }> {
-    if (!this.localSubtitlePort) {
-      throw new Error("SANDBOX_NO_LOCAL_SUBTITLE_PORT: local subtitle store was not configured");
+  /** SDK tool calls may race. Re-evaluate gaps after the preceding package has
+   *  landed so overlapping packs cannot redownload each other's episodes. */
+  transferSubtitle(input: { candidateId: number; fallbackCandidateId?: number; episodes?: string[] }): Promise<SubtitleTransfer> {
+    const run = this.subtitleQueue.then(async () => {
+      let result: SubtitleTransfer | undefined;
+      const choices = new Set([input.candidateId, input.fallbackCandidateId]);
+      const seasons = new Set(input.episodes?.map(code => this.seasonOfEpisode(code)));
+      const defaultSeason = seasons.size === 1 ? [...seasons][0] : undefined;
+      for (const id of choices) {
+        if (id === undefined) continue;
+        const targets = this.subtitlePending && [...this.subtitlePending].filter(code =>
+          (!input.episodes || input.episodes.includes(code)) && !this.subtitleAttempts.has(`${id}:${code}`));
+        if (targets?.length === 0) continue;
+        if (!targets && result?.status === "succeeded") break;
+        const candidate = this.subtitleSnapshot?.find(c => c.id === id);
+        if (!candidate) {
+          if (result) break;
+          throw new Error(`SANDBOX_SUBTITLE_NOT_IN_SNAPSHOT: candidate ${id} was not in the pre-warmed subtitle snapshot`);
+        }
+        for (const code of targets ?? []) this.subtitleAttempts.add(`${id}:${code}`);
+        const landed = await this.landSubtitleCandidate(candidate, targets, defaultSeason);
+        if (landed.status === "failed") {
+          if (!result || result.status === "failed") result = landed;
+          continue;
+        }
+        for (const code of landed.episodes) {
+          this.subtitlePending?.delete(code);
+          this.subtitleCovered.add(code);
+        }
+        if (result?.status === "succeeded") {
+          result.landedCount += landed.landedCount;
+          result.deduplicatedCount += landed.deduplicatedCount;
+          result.skippedCount += landed.skippedCount;
+          result.episodes.push(...landed.episodes);
+          result.landedFilenames.push(...landed.landedFilenames);
+        } else result = landed;
+      }
+      return result ?? subtitleMiss("没有已入库且待补字幕的视频，无需下载。");
+    });
+    this.subtitleQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async landSubtitleCandidate(candidate: AssrtCandidate, targets?: string[], defaultSeason?: number): Promise<SubtitleTransfer> {
+    const provider = this.subtitleProvider;
+    if (!this.localSubtitlePort || !provider) return subtitleMiss("未启用本地字幕服务。");
+    const candidateId = candidate.id;
+    const source = candidate.source ?? provider.resolveCandidateSource?.(candidateId) ?? "assrt";
+    // Connector externalId is a short-lived credential. Never expose it to the agent or persist it.
+    const sourceRef = source !== "connector" && candidate.externalId
+      ? `${source}:${candidate.externalId}` : `${source}:${candidateId}`;
+    // On a replacement, selecting an already verified package confirms reuse.
+    const reused = new Set(this.existingSubtitles.filter(row =>
+      targets?.includes(row.episodeCode) && row.sourceRef === sourceRef).map(row => row.episodeCode));
+    for (const code of reused) {
+      this.subtitlePending?.delete(code);
+      this.subtitleCovered.add(code);
     }
-    if (!this.subtitleProvider) {
-      throw new Error("SANDBOX_NO_SUBTITLE_PROVIDER: subtitle flow was not primed");
+    const matchEpisodeCodes = targets?.filter(code => !reused.has(code));
+    if (matchEpisodeCodes?.length === 0) {
+      return { status: "succeeded", landedCount: 0, deduplicatedCount: reused.size, skippedCount: 0,
+        landedFilenames: [], episodes: [...reused] };
     }
-    if (!this.subtitleSnapshot || !this.subtitleSnapshot.some((c) => c.id === input.candidateId)) {
-      throw new Error(
-        `SANDBOX_SUBTITLE_NOT_IN_SNAPSHOT: candidate ${input.candidateId} was not in the pre-warmed subtitle snapshot`,
-      );
-    }
+    const loadFiles = () => source !== "connector" && provider.detailByCandidate
+      ? provider.detailByCandidate(candidate)
+      : provider.detail(candidateId);
     let files: AssrtSubtitleFile[];
     try {
-      files = await this.subtitleProvider.detail(input.candidateId);
+      files = await loadFiles();
     } catch {
-      return {
-        status: "failed",
-        landedCount: 0,
-        deduplicatedCount: 0,
-        skippedCount: 0,
-        landedFilenames: [],
-        episodes: [],
-        error: "无法获取 assrt 字幕详情，请换一个候选或直接交付视频（字幕为软目标）。",
-      };
+      return subtitleMiss("无法获取字幕详情，请换一个候选或直接交付视频。");
     }
-    if (files.length === 0) {
-      return {
-        status: "failed",
-        landedCount: 0,
-        deduplicatedCount: 0,
-        skippedCount: 0,
-        landedFilenames: [],
-        episodes: [],
-        error: "该字幕包详情为空，请换一个候选或直接交付视频（字幕为软目标）。",
-      };
-    }
+    if (!files.length) return subtitleMiss("该字幕包详情为空，请换一个候选或直接交付视频。");
     try {
-      const provider = this.subtitleProvider;
       const res = await this.localSubtitlePort.landAssrtFiles({
-        candidateId: input.candidateId,
-        files,
-        refreshFiles: () => provider.detail(input.candidateId),
+        candidateId, files, source, sourceRef,
+        ...(defaultSeason === undefined ? {} : { defaultSeasonNumber: defaultSeason }),
+        ...(this.subtitleLanguage ? { preferredLanguage: this.subtitleLanguage } : {}),
+        ...(matchEpisodeCodes ? { matchEpisodeCodes } : {}),
+        ...(files.some(file => file.inlineText === undefined) ? { refreshFiles: loadFiles } : {}),
       });
       return {
         status: res.status,
         landedCount: res.landedCount,
-        deduplicatedCount: res.deduplicatedCount,
+        deduplicatedCount: res.deduplicatedCount + reused.size,
         skippedCount: res.skippedCount,
         landedFilenames: res.landedFilenames,
-        episodes: res.episodes,
+        episodes: [...reused, ...res.episodes],
         ...(res.warning ? { warning: res.warning } : {}),
         ...(res.error ? { error: res.error } : {}),
       };
     } catch (error) {
-      return {
-        status: "failed",
-        landedCount: 0,
-        deduplicatedCount: 0,
-        skippedCount: 0,
-        landedFilenames: [],
-        episodes: [],
-        error: error instanceof Error ? error.message : String(error),
-      };
+      return subtitleMiss(error instanceof Error ? error.message : String(error));
     }
   }
 }

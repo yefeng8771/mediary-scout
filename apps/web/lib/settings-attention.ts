@@ -15,7 +15,7 @@ export interface SettingsAttentionItem {
   title: string;
   body: string;
   actionLabel: string;
-  /** Settings deep-link path+query (no origin), e.g. `/settings?tab=services`. */
+  /** Settings deep-link path+query (no origin), e.g. `/settings?tab=cue#llm`. */
   href: string;
   /** First sight of the CURRENT occurrence (per-account state_since). Set by
    *  applySettingsAttentionState; absent on items straight from the builder. */
@@ -53,12 +53,10 @@ export function buildSettingsAttentionItems(input: {
     status: "active" | "frozen";
   }>;
   brandLabel: (provider: string) => string;
+  viewer?: boolean;
   llmConfigured: boolean;
-  /** 自建搜索源状态。`custom` = 用户在设置页填了自己的地址;`reachable` =
-   *  最新健康态(两个来源:保存时探活 + 每次真实搜索后的运行时回写,见
-   *  recordPanSouHealth)。**刻意不在这里探活** —— 这个函数在徽章轮询路径上,
-   *  每 8s 一次,真打网络等于每 8s 捶一遍用户的 PanSou。 */
-  searchSource?: { custom: boolean; reachable: boolean };
+  /** Recorded connector health only; the settings badge must never probe on poll. */
+  faultedConnectors?: ReadonlyArray<{ id: string; name: string; issue?: string }>;
   /** The newer release the 「更新」 tab offers, or null. Owner-only, never in demo mode. On
    *  desktop it is the newest release with both installers, which the tab offers to download. */
   availableUpdate: { tag: string; commit: string; currentLabel: string } | null;
@@ -83,7 +81,9 @@ export function buildSettingsAttentionItems(input: {
       title: `${name} 已失效`,
       body: "重新扫码或重新绑定即可恢复，不影响已有媒体库。",
       actionLabel: "去处理",
-      href: href("drives"),
+      href: input.viewer
+        ? (input.isOwner ? href("sync") + "#mediary-sync" : href("playback"))
+        : href("drives") + "#drive-" + encodeURIComponent(drive.id),
     });
   }
 
@@ -95,23 +95,19 @@ export function buildSettingsAttentionItems(input: {
       title: "还没配置 AI 模型",
       body: "填写 Base URL 和模型名后才能自动搜索与获取。",
       actionLabel: "去填写",
-      href: href("services"),
+      href: href("cue") + "#llm",
     });
   }
 
-  if (input.searchSource?.custom && !input.searchSource.reachable) {
-    // 只有用户自己配了源才提:没配的人无事可修,提了也只是噪音。
-    // 事故原型:自建源挂了 6 天,产品全程只说「暂未找到可用资源」。现在检索会
-    // 退到官方源续命 —— 这让功能不至于全断,但也让故障更隐蔽,所以必须在这里
-    // 明说,并给出可执行的排查方向(容器/地址/端口)。
+  for (const { id, name, issue } of input.faultedConnectors ?? []) {
     items.push({
-      id: "search_source_unreachable",
+      id: `connector_fault:${id}`,
       kind: "search_source_unreachable",
       severity: "warning",
-      title: "自建搜索源连不上",
-      body: "已自动改用官方搜索源继续工作，但官方源资源较少，命中率会下降。请检查 PanSou 容器是否在运行、地址与端口是否填对。",
+      title: `${name} ${issue ?? "连接异常"}`,
+      body: issue ? "用片名再次检测，查看对应步骤的结果。" : "最近一次请求失败，请检查连接器服务状态、地址或访问密钥。",
       actionLabel: "去检查",
-      href: href("services"),
+      href: href("drives") + "#sources",
     });
   }
 
@@ -123,9 +119,9 @@ export function buildSettingsAttentionItems(input: {
       kind: "update_available",
       severity: "info",
       title: "有新版本可用",
-      body: `当前 ${input.availableUpdate.currentLabel} · 新版本 ${input.availableUpdate.tag}。去「更新」看看改了什么。`,
+      body: `当前 ${input.availableUpdate.currentLabel} · 新版本 ${input.availableUpdate.tag}。去「系统与更新」看看改了什么。`,
       actionLabel: "去更新",
-      href: href("update"),
+      href: href("update") + "#system-update",
     });
   }
 
@@ -165,7 +161,7 @@ export const ATTENTION_DISMISSED_KEY = "attention_dismissed";
 export const ATTENTION_STATE_SINCE_KEY = "attention_state_since";
 
 const ATTENTION_ID_RE =
-  /^(missing_llm|search_source_unreachable|frozen:[A-Za-z0-9_-]{1,64}|update:[0-9a-f]{7,40})$/;
+  /^(missing_llm|connector_fault:[A-Za-z0-9_-]{1,64}|frozen:[A-Za-z0-9_-]{1,64}|update:[0-9a-f]{7,40})$/;
 
 /** Dismiss endpoint allow-list: only the id shapes the builder can emit. */
 export function isAttentionItemId(id: string): boolean {

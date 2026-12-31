@@ -7,6 +7,7 @@ import {
   isFreeLlmPreset,
   llmConfigError,
   normalizeLlmBaseUrl,
+  resolveAgentModelEnvApiKey,
   sanitizeLlmApiKey,
 } from "../src/agent-model.js";
 
@@ -152,9 +153,7 @@ describe("agent-model — the live OpenAI-compatible (BYO) LanguageModel factory
   it("falls back to FREE_LLM_PRESET (Kilo 免费池) when env configures nothing", () => {
     const model = createAgentModelFromEnv({} as NodeJS.ProcessEnv);
     expect((model as { modelId?: string }).modelId).toBe(FREE_LLM_PRESET.modelId);
-    expect((model as { modelId?: string }).modelId).toBe(
-      "nvidia/nemotron-3-ultra-550b-a55b:free",
-    );
+    expect((model as { modelId?: string }).modelId).toBe("kilo-auto/free");
     const endpoint = (
       model as unknown as {
         config: { url: (o: { path: string }) => string };
@@ -213,6 +212,76 @@ describe("agent-model — the live OpenAI-compatible (BYO) LanguageModel factory
     expect(headers["api-key"]).toBeUndefined();
   });
 
+  it("does not borrow another origin's legacy env key for a modern Kilo URL", () => {
+    const model = createAgentModelFromEnv({
+      AGENT_MODEL_BASE_URL: FREE_LLM_PRESET.baseURL,
+      AGENT_MODEL_ID: "vendor/paid",
+      XIAOMI_MIMO_BASE_URL: "https://api.xiaomimimo.com/v1",
+      XIAOMI_MIMO_API_KEY: "sk-legacy-mimo",
+    });
+    const { headers } = (model as unknown as { config: { headers: () => Record<string, string> } }).config;
+    expect(new Headers(headers()).get("authorization")).toBeNull();
+    expect(new Headers(headers()).get("api-key")).toBeNull();
+  });
+
+  it("isolates env API keys by normalized full endpoint (protocol, host, port, and case-sensitive path)", () => {
+    // Same origin + same normalized path (trailing slash / /chat/completions / /messages) may inherit legacy key.
+    expect(
+      resolveAgentModelEnvApiKey({
+        AGENT_MODEL_BASE_URL: "https://gw.example.com/tenant-a/v1/chat/completions/",
+        AGENT_MODEL_API_KEY: "",
+        XIAOMI_MIMO_BASE_URL: "https://gw.example.com/tenant-a/v1",
+        XIAOMI_MIMO_API_KEY: "sk-tenant-a",
+      }),
+    ).toBe("sk-tenant-a");
+    expect(
+      resolveAgentModelEnvApiKey({
+        AGENT_MODEL_BASE_URL: "https://api.kimi.com/coding/v1",
+        XIAOMI_MIMO_BASE_URL: "https://api.kimi.com/coding/v1/messages/",
+        XIAOMI_MIMO_API_KEY: "sk-kimi-legacy",
+      }),
+    ).toBe("sk-kimi-legacy");
+    // Bare `/coding` is no longer rewritten via a vendor-specific special case.
+    expect(
+      resolveAgentModelEnvApiKey({
+        AGENT_MODEL_BASE_URL: "https://api.kimi.com/coding",
+        XIAOMI_MIMO_BASE_URL: "https://api.kimi.com/coding/v1/messages/",
+        XIAOMI_MIMO_API_KEY: "sk-kimi-legacy",
+      }),
+    ).toBeUndefined();
+
+    // Same origin + different tenant path (or path case) MUST NOT borrow legacy key.
+    for (const [modernUrl, legacyUrl] of [
+      ["https://gw.example.com/tenant-b/v1", "https://gw.example.com/tenant-a/v1"],
+      ["https://gw.example.com/Tenant-A/v1", "https://gw.example.com/tenant-a/v1"],
+      ["https://gw.example.com:8443/tenant-a/v1", "https://gw.example.com/tenant-a/v1"],
+      ["http://gw.example.com/tenant-a/v1", "https://gw.example.com/tenant-a/v1"],
+      ["https://other.example.com/tenant-a/v1", "https://gw.example.com/tenant-a/v1"],
+      ["https://gw.example.com/tenant-a/v1?tenant=b", "https://gw.example.com/tenant-a/v1?tenant=a"],
+    ] as const) {
+      const env: NodeJS.ProcessEnv = {
+        AGENT_MODEL_BASE_URL: modernUrl,
+        AGENT_MODEL_ID: "model-x",
+        AGENT_MODEL_API_KEY: "",
+        XIAOMI_MIMO_BASE_URL: legacyUrl,
+        XIAOMI_MIMO_API_KEY: "sk-tenant-a",
+      };
+      expect(resolveAgentModelEnvApiKey(env), `${modernUrl} vs ${legacyUrl}`).toBeUndefined();
+      const model = createAgentModelFromEnv(env);
+      const { headers } = (model as unknown as { config: { headers: () => Record<string, string> } }).config;
+      expect(new Headers(headers()).get("authorization"), `${modernUrl} auth`).toBeNull();
+      expect(new Headers(headers()).get("api-key"), `${modernUrl} api-key`).toBeNull();
+    }
+  });
+
+  it.each(["reflection/beam-free", "minimax/minimax-m2.5:free"])("migrates legacy Kilo env model %s", (modelId) => {
+    const env = { AGENT_MODEL_ID: ` ${modelId} `, AGENT_MODEL_API_KEY: "sk-test" };
+    const preset = createAgentModelFromEnv({ ...env, AGENT_MODEL_BASE_URL: FREE_LLM_PRESET.baseURL });
+    const custom = createAgentModelFromEnv({ ...env, AGENT_MODEL_BASE_URL: "https://relay.example/v1" });
+    expect(preset).toMatchObject({ modelId: FREE_LLM_PRESET.modelId });
+    expect(custom).toMatchObject({ modelId });
+  });
+
   // 半截 env 是用户错误，不该静默变成免费池（行为与改动前一致）。
   it("still throws on a HALF-configured env (baseURL without modelId)", () => {
     expect(() =>
@@ -261,7 +330,7 @@ describe("llmConfigError — agnostic, BYO required-config predicate", () => {
   // C2 (Copilot #51): clean, user-facing wording.
   it("uses the approved cleaned-up wording", () => {
     expect(llmConfigError({})).toBe(
-      "未配置 AI 模型。请到「设置 → AI 模型」填写 Base URL 和模型名(任意 OpenAI 兼容服务,自带);云端服务还需 API Key,本地模型可留空。",
+      "未配置 AI 模型。请到「设置 → 影伴与模型 → 模型中心」选择服务商或填写服务地址和模型名；云端服务还需填写密钥，本地模型可留空。",
     );
   });
 });
@@ -271,7 +340,7 @@ describe("FREE_LLM_PRESET — 出厂免费预设（Kilo Code 公共免费池）"
   // 设计复核并随发版更新 —— 测试钉死防止手滑改错一个字符。
   it("pins the verbatim factory values", () => {
     expect(FREE_LLM_PRESET.baseURL).toBe("https://api.kilo.ai/api/gateway");
-    expect(FREE_LLM_PRESET.modelId).toBe("nvidia/nemotron-3-ultra-550b-a55b:free");
+    expect(FREE_LLM_PRESET.modelId).toBe("kilo-auto/free");
   });
 
   // 预设自身的 baseURL 必须已是 normalize 后形态，isFreeLlmPreset 的逐字比较才自反。
@@ -285,7 +354,7 @@ describe("isFreeLlmPreset — normalize 后逐字比较；blank 输入返回 fal
     expect(
       isFreeLlmPreset({
         baseURL: "https://api.kilo.ai/api/gateway",
-        modelId: "nvidia/nemotron-3-ultra-550b-a55b:free",
+        modelId: "reflection/beam-free",
       }),
     ).toBe(true);
   });
@@ -315,13 +384,18 @@ describe("isFreeLlmPreset — normalize 后逐字比较；blank 输入返回 fal
     ).toBe(false);
   });
 
-  it("does NOT match a different modelId (no fuzzy matching)", () => {
-    expect(
-      isFreeLlmPreset({ baseURL: FREE_LLM_PRESET.baseURL, modelId: "kilo-auto/free" }),
-    ).toBe(false);
-    expect(
-      isFreeLlmPreset({ baseURL: FREE_LLM_PRESET.baseURL, modelId: "nvidia/nemotron-3-ultra-550b-a55b:free-2" }),
-    ).toBe(false);
+  it.each([
+    "kilo-auto/free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "other-router/free",
+    "reflection/beam-free",
+    "minimax/minimax-m2.5:free",
+  ])("matches free Kilo model %s", (modelId) => {
+    expect(isFreeLlmPreset({ baseURL: FREE_LLM_PRESET.baseURL, modelId })).toBe(true);
+  });
+
+  it.each(["amazon/ergo-1.0", "reflection/beam-free-2"])("does not match non-free model %s", (modelId) => {
+    expect(isFreeLlmPreset({ baseURL: FREE_LLM_PRESET.baseURL, modelId })).toBe(false);
   });
 
   it("returns false for blank input (missing fields / empty / whitespace-only)", () => {
@@ -483,6 +557,233 @@ describe("agent-model — HTTP 200 error-envelope normalization (Kilo/OpenRouter
     const res = await providerSettings.fetch!("https://api.kilo.ai/api/gateway/chat/completions");
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("data: {\"choices\":[]}\n\n");
+  });
+});
+
+describe("agent-model — runtime SSRF & redirect protection (OpenAI-compatible + Anthropic)", () => {
+  it("rejects DNS resolution to 169.254.169.254 on BOTH OpenAI-compatible and Anthropic branches without hitting upstream", async () => {
+    const { generateText } = await import("ai");
+    let fetchCalls = 0;
+    const mockFetch: typeof fetch = async () => {
+      fetchCalls += 1;
+      return new Response("should not reach", { status: 200 });
+    };
+
+    const openaiModel = createAgentModel({
+      baseURL: "https://rebind-imds.example.com/v1",
+      modelId: "deepseek-flash",
+      apiKey: "sk-test",
+      fetchImpl: mockFetch,
+      ssrfPolicy: {
+        lookupImpl: async () => [{ address: "169.254.169.254", family: 4 }],
+      },
+    });
+    await expect(generateText({ model: openaiModel, maxRetries: 0, prompt: "hi" })).rejects.toThrow();
+
+    const anthropicModel = createAgentModel({
+      baseURL: "https://api.anthropic.com/v1",
+      modelId: "claude-sonnet-5-5",
+      apiKey: "sk-ant-test",
+      fetchImpl: mockFetch,
+      ssrfPolicy: {
+        lookupImpl: async () => [{ address: "169.254.169.254", family: 4 }],
+      },
+    });
+    await expect(generateText({ model: anthropicModel, maxRetries: 0, prompt: "hi" })).rejects.toThrow();
+    expect(fetchCalls).toBe(0);
+  });
+
+  it("enforces redirect: 'error' and rejects 302 responses on both OpenAI-compatible and Anthropic branches", async () => {
+    const { generateText } = await import("ai");
+    const seenRedirects: Array<RequestRedirect | undefined> = [];
+    const redirectingFetch: typeof fetch = async (_input, init) => {
+      seenRedirects.push(init?.redirect);
+      return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data" } });
+    };
+
+    const openaiModel = createAgentModel({
+      baseURL: "https://api.deepseek.com/v1",
+      modelId: "deepseek-flash",
+      apiKey: "sk-test",
+      fetchImpl: redirectingFetch,
+      ssrfPolicy: {
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      },
+    });
+    await expect(generateText({ model: openaiModel, maxRetries: 0, prompt: "hi" })).rejects.toThrow(
+      /Redirect disallowed/i,
+    );
+
+    const anthropicModel = createAgentModel({
+      baseURL: "https://api.anthropic.com/v1",
+      modelId: "claude-sonnet-5-5",
+      apiKey: "sk-ant-test",
+      fetchImpl: redirectingFetch,
+      ssrfPolicy: {
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      },
+    });
+    await expect(generateText({ model: anthropicModel, maxRetries: 0, prompt: "hi" })).rejects.toThrow(
+      /Redirect disallowed/i,
+    );
+    expect(seenRedirects).toEqual(["error", "error"]);
+  });
+
+  it("blocks loopback, RFC1918 LAN, and non-HTTPS targets when ssrfPolicy.blockPrivateAndLoopback + requireHttps are set", async () => {
+    const { generateText } = await import("ai");
+    let fetchCalls = 0;
+    const mockFetch: typeof fetch = async () => {
+      fetchCalls += 1;
+      return new Response(
+        JSON.stringify({
+          id: "chatcmpl-ok",
+          model: "deepseek-flash",
+          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    for (const [baseURL, ip] of [
+      ["http://127.0.0.1:11434/v1", "127.0.0.1"],
+      ["https://192.168.1.5:8080/v1", "192.168.1.5"],
+      ["https://rebind-lan.example.com/v1", "192.168.1.5"],
+      ["http://api.deepseek.com/v1", "93.184.216.34"],
+    ] as const) {
+      const m = createAgentModel({
+        baseURL,
+        modelId: "deepseek-flash",
+        fetchImpl: mockFetch,
+        ssrfPolicy: {
+          requireHttps: true,
+          blockPrivateAndLoopback: true,
+          lookupImpl: async () => [{ address: ip, family: 4 }],
+        },
+      });
+      await expect(generateText({ model: m, maxRetries: 0, prompt: "hi" }), baseURL).rejects.toThrow();
+    }
+    expect(fetchCalls).toBe(0);
+
+    // Public HTTPS endpoint passes
+    const publicModel = createAgentModel({
+      baseURL: "https://api.deepseek.com/v1",
+      modelId: "deepseek-flash",
+      apiKey: "sk-test",
+      fetchImpl: mockFetch,
+      ssrfPolicy: {
+        requireHttps: true,
+        blockPrivateAndLoopback: true,
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      },
+    });
+    const ok = await generateText({ model: publicModel, maxRetries: 0, prompt: "hi" });
+    expect(ok.text).toBe("ok");
+    expect(fetchCalls).toBe(1);
+  });
+
+  it.each([true, false])(
+    "falls back on metadata-then-429 SSE stream when includeRawChunks=%s",
+    async (includeRawChunks) => {
+      const seenUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input) => {
+        const url = String(input);
+        seenUrls.push(url);
+        if (url.startsWith("https://primary.example/v1")) {
+          const events = [
+            { id: "meta-1", choices: [{ index: 0, delta: { role: "assistant" } }] },
+            { error: { code: 429, message: "rate limited" } },
+          ];
+          return new Response(
+            events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n",
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return new Response(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "from-standby" } }] })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      };
+      const m = createAgentModel({
+        baseURL: "https://primary.example/v1",
+        apiKey: "key-a",
+        modelId: "primary-model",
+        fallback: {
+          baseURL: "https://standby.example/v1",
+          apiKey: "key-b",
+          modelId: "standby-model",
+          scope: "public",
+        },
+        fetchImpl: mockFetch,
+        ssrfPolicy: { lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }] },
+      }) as import("@ai-sdk/provider").LanguageModelV3;
+      const { stream } = await m.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        includeRawChunks,
+      });
+      const types: string[] = [];
+      let text = "";
+      await stream.pipeTo(new WritableStream({
+        write(part) {
+          types.push(part.type);
+          if (part.type === "text-delta") text += part.delta;
+        },
+      }));
+      expect(seenUrls).toEqual([
+        "https://primary.example/v1/chat/completions",
+        "https://standby.example/v1/chat/completions",
+      ]);
+      expect(text).toBe("from-standby");
+      expect(types.includes("raw")).toBe(includeRawChunks);
+    },
+  );
+
+  it("never hardcodes client User-Agent spoofing and forwards validated customHeaders verbatim", async () => {
+    const seen: Array<{ url: string; ua: string | null; xApp: string | null; host: string | null }> = [];
+    const plainModel = createAgentModel({
+      baseURL: "https://api.deepseek.com/v1",
+      apiKey: "sk-openai",
+      modelId: "deepseek-flash",
+      fetchImpl: async (url, init) => {
+        const h = new Headers(init?.headers);
+        seen.push({ url: String(url), ua: h.get("user-agent"), xApp: h.get("x-app"), host: h.get("host") });
+        return Response.json({
+          id: "1",
+          model: "deepseek-flash",
+          choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        });
+      },
+    }) as import("@ai-sdk/provider").LanguageModelV3;
+    await plainModel.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] });
+
+    const customModel = createAgentModel({
+      baseURL: "https://api.kimi.com/coding/v1",
+      apiKey: "sk-kimi",
+      modelId: "k3.2-flash",
+      customHeaders: { "User-Agent": "MyCustomApp/1.0", "x-app": "home", Host: "evil.example", "X-Forwarded-For": "1.2.3.4" },
+      fetchImpl: async (url, init) => {
+        const h = new Headers(init?.headers);
+        seen.push({ url: String(url), ua: h.get("user-agent"), xApp: h.get("x-app"), host: h.get("host") });
+        return Response.json({
+          id: "2",
+          model: "k3.2-flash",
+          choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        });
+      },
+    }) as import("@ai-sdk/provider").LanguageModelV3;
+    await customModel.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] });
+
+    expect(seen[0]!.url).toBe("https://api.deepseek.com/v1/chat/completions");
+    expect(seen[0]!.ua ?? "").not.toContain("claude-cli");
+    expect(seen[0]!.xApp).toBeNull();
+    expect(seen[1]).toEqual({
+      url: "https://api.kimi.com/coding/v1/chat/completions",
+      ua: "MyCustomApp/1.0",
+      xApp: "home",
+      host: null,
+    });
   });
 });
 

@@ -34,6 +34,8 @@ const nextConfig: NextConfig = {
   // Trace from the monorepo root so standalone captures the workspace package +
   // root-hoisted deps (the app is in apps/web; deps hoist to the repo root).
   outputFileTracingRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.."),
+  // Load the SDK using its native Node entry point.
+  serverExternalPackages: ["@opentunnel/client"],
   transpilePackages: ["@media-track/workflow"],
   // Cache Components: PPR becomes the default rendering model. "use cache"
   // builds the static shell; runtime reads live inside Suspense holes.
@@ -41,8 +43,7 @@ const nextConfig: NextConfig = {
   // Keep a visited route (and its loading boundary) reusable in the client Router
   // Cache for a window, so re-entering a detail page you just opened doesn't
   // re-fetch the dynamic hole and flash a skeleton every time. Fresh data still
-  // arrives after the window / on a real change (the AcquiringPoller refreshes
-  // mid-acquisition regardless).
+  // arrives after the window or when a workflow leaves the live queue.
   experimental: {
     staleTimes: { dynamic: 60, static: 300 },
     serverActions: {
@@ -58,6 +59,10 @@ const nextConfig: NextConfig = {
   async redirects() {
     return [
       { source: "/show/:tmdbId/:seasonNumber", destination: "/show/:tmdbId", permanent: false },
+      { source: "/muse", destination: "/cue", permanent: false },
+      { source: "/muse/:path*", destination: "/cue/:path*", permanent: false },
+      { source: "/spaces", destination: "/feed", permanent: false },
+      { source: "/notifications", destination: "/feed", permanent: false },
     ];
   },
 };

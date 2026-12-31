@@ -11,12 +11,10 @@ export interface TrayMenuState {
   items: TrayItem[];
 }
 
-/** Decide what happens when the user closes the main window. Normal use = hide (keep the
- *  server + patrol alive); only a real quit lets the window actually close. */
-export function onWindowClose(input: { isQuitting: boolean }): { preventDefault: boolean; hideWindow: boolean } {
-  return input.isQuitting
-    ? { preventDefault: false, hideWindow: false }
-    : { preventDefault: true, hideWindow: true };
+/** A close that should exit still goes through Electron's before-quit cleanup. */
+export function onWindowClose(input: { isQuitting: boolean; keepRunning: boolean }): "close" | "hide" | "quit" {
+  if (input.isQuitting) return "close";
+  return input.keepRunning ? "hide" : "quit";
 }
 
 /** Build the tray menu descriptor from current state. Labels are user-facing (Chinese, to
@@ -24,7 +22,7 @@ export function onWindowClose(input: { isQuitting: boolean }): { preventDefault:
 export function trayMenuState(input: {
   openAtLogin: boolean;
   serverReady: boolean;
-  update?: { tag: string } | null;
+  update?: { tag: string; ready?: boolean } | null;
 }): TrayMenuState {
   // 刻意只用中文短名(不是完整的「巡影 · Mediary Scout」):兄弟项都是
   // 「● 运行中」「开机自启」「退出」这种短标签,塞完整品牌名会突兀。
@@ -33,7 +31,7 @@ export function trayMenuState(input: {
   // 后才看到的,此时用户已知道点的是谁。
   const items: TrayItem[] = [{ id: "open", label: "打开 巡影", type: "normal", enabled: true }];
   if (input.update) {
-    items.push({ id: "update", label: `下载新版本 ${input.update.tag}`, type: "normal", enabled: true });
+    items.push({ id: "update", label: `${input.update.ready ? "重启并完成更新" : "下载新版本"} ${input.update.tag}`, type: "normal", enabled: true });
   }
   items.push(
     // The tray is only created after the server boots, so serverReady=false means the

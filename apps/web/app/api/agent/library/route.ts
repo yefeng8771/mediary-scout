@@ -1,3 +1,4 @@
+import { managedFor, mediaDenial } from "../../../../lib/sync/v2-access";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { agentApiGuard } from "../../../../lib/agent-api/guard";
 import { getOwnerAccountId } from "../../../../lib/agent-api/owner";
@@ -9,13 +10,23 @@ export async function GET(request: NextRequest) {
   if (denied) {
     return denied;
   }
+  const repo = getWorkflowRepository();
+  const denial = await mediaDenial(repo);
+  if (denial) return denial;
+  const signal = managedFor(repo)?.signal;
   const accountId = await getOwnerAccountId();
+  if (signal?.aborted) {
+    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+  }
   const storageId = new URL(request.url).searchParams.get("storageId");
   const scope = { accountId, connectedStorageId: storageId || null };
 
-  const states = await getWorkflowRepository().listTrackedSeasonStates(
+  const states = await repo.listTrackedSeasonStates(
     storageId ? scope : accountId,
   );
+  if (signal?.aborted) {
+    return NextResponse.json({ error: "partition_changed" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+  }
 
   const items = states.map((state) => {
     const airedMissing = state.episodes.filter(

@@ -6,15 +6,43 @@ import type {
   VerifiedFile,
 } from "./domain.js";
 
+import type { ConnectorChannel, VerifiedMediaContext } from "./connector-protocol.js";
+
+/** Lookup-local handles only. Neither page bodies nor page URLs are durable
+ * workflow fields or arguments accepted from an agent. */
+export interface WebResourceQuery {
+  channel?: ConnectorChannel | undefined;
+  pageIds?: number[] | undefined;
+}
+export interface WebResourceAccess {
+  only: boolean;
+  titles: readonly string[];
+  channels: readonly ConnectorChannel[];
+  pages(): Array<{ id: number; title: string }>;
+}
+
+export interface ResourceSearchInput {
+  keyword: string;
+  workflowRunId?: string;
+  mediaContext?: VerifiedMediaContext;
+  episode?: number;
+  web?: WebResourceQuery;
+}
+
+export interface MetadataProvider {
+  getExternalIds?(mediaType: "movie" | "tv", tmdbId: number): Promise<{ imdbId?: string | null }>;
+}
+
 export interface ResourceProvider {
+  readonly web?: WebResourceAccess;
   /**
    * `workflowRunId`, when given, namespaces the returned snapshot/candidate ids
-   * to that run. Content-hashing providers (PanSou) otherwise yield the SAME id
+   * to that run. Content-hashing providers otherwise yield the SAME id
    * for identical results across runs, so a re-acquisition collides on the
    * global resource_snapshots primary key and the second run's snapshot is lost
    * — the same reason transfer-attempt ids are run-scoped.
    */
-  search(input: { keyword: string; workflowRunId?: string }): Promise<ResourceSnapshot>;
+  search(input: ResourceSearchInput): Promise<ResourceSnapshot>;
 }
 
 /** A video file whose name exposes no episode identity — invisible to verification until rescued. */
@@ -59,7 +87,7 @@ export interface DriveDownloadLink {
 export class DriveFileNotFoundError extends Error {
   readonly provider: string;
   readonly fileId: string;
-  constructor(provider: string, fileId: string, detail?: string) {
+  constructor(provider: string, fileId: string, detail?: string, readonly confirmedAbsent = true) {
     super(`DRIVE_FILE_NOT_FOUND(${provider} fileId=${fileId})${detail ? `: ${detail}` : ""}`);
     this.name = "DriveFileNotFoundError";
     this.provider = provider;
@@ -69,6 +97,15 @@ export class DriveFileNotFoundError extends Error {
 
 export function isDriveFileNotFoundError(error: unknown): error is DriveFileNotFoundError {
   return error instanceof DriveFileNotFoundError;
+}
+
+/** A transport message or part of a sentence is not a file verdict. Only
+ * compare complete provider messages, after checking the API envelope. */
+export function confirmsFileAbsence(message: string): boolean {
+  const normalized = message.trim().toLowerCase().replace(/[.!。！]+$/, "");
+  return ["文件不存在", "文件已删除", "文件已被删除", "该文件不存在", "找不到文件",
+    "file not found", "file does not exist", "file not exist", "file deleted",
+    "file was deleted", "file has been deleted"].includes(normalized);
 }
 
 /** One active drive available to a unified multi-drive acquisition run, ordered by
@@ -139,4 +176,6 @@ export interface StorageExecutor {
     userAgent?: string;
     signal?: AbortSignal;
   }): Promise<DriveDownloadLink>;
+  /** Read-only single-file inventory check when directory listing missed a known fileId. */
+  probeInventoryFile?(input: { fileId: string; signal?: AbortSignal; requireDeletionEvidence?: boolean }): Promise<"present" | "missing" | "unknown">;
 }

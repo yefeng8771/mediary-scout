@@ -884,4 +884,257 @@ describe("edge cache, multi-token pool, and isolate rate limiting", () => {
     expect(smallLimiter.check("img:4.4.4.4", 10, 60_000, 1000).allowed).toBe(false);
     expect(smallLimiter.check("json:9.9.9.9", 10, 60_000, 1000).allowed).toBe(true);
   });
+
+  it("caches search/* exclusively in edgeCache with 0 KV reads and 0 KV writes", async () => {
+    const edgeCache = fakeEdgeCache();
+    let kvGets = 0;
+    const baseKv = fakeKv();
+    const kv: KvLike = {
+      async get(key) {
+        kvGets += 1;
+        return baseKv.get(key);
+      },
+      put: baseKv.put,
+    };
+    const pending: Promise<unknown>[] = [];
+    let originCalls = 0;
+
+    const r1 = await handleTmdbProxy({
+      request: new Request("https://w.example/search/multi?query=dune&language=zh-CN"),
+      kv,
+      edgeCache,
+      waitUntil: (p) => pending.push(p),
+      token: "k",
+      originFetch: async () => {
+        originCalls += 1;
+        return new Response('{"results":[{"id":693134}]}', { status: 200 });
+      },
+    });
+    await Promise.all(pending);
+    expect(r1.status).toBe(200);
+    expect(r1.headers.get("X-Cache")).toBe("MISS");
+    expect(kvGets).toBe(0);
+    expect(baseKv.puts).toHaveLength(0);
+    expect(originCalls).toBe(1);
+
+    const r2 = await handleTmdbProxy({
+      request: new Request("https://w.example/search/multi?language=zh-CN&query=dune"),
+      kv,
+      edgeCache,
+      token: "k",
+      originFetch: async () => new Response("SHOULD_NOT_CALL", { status: 500 }),
+    });
+    expect(r2.status).toBe(200);
+    expect(r2.headers.get("X-Cache")).toBe("EDGE-HIT");
+    expect(await r2.json()).toEqual({ results: [{ id: 693134 }] });
+    expect(kvGets).toBe(0);
+    expect(baseKv.puts).toHaveLength(0);
+  });
+
+  it("offloads kv.put to waitUntil without blocking HTTP response return", async () => {
+    let releasePut: () => void = () => {};
+    let putCompleted = false;
+    const slowKv: KvLike = {
+      async get() {
+        return null;
+      },
+      async put() {
+        await new Promise<void>((resolve) => {
+          releasePut = resolve;
+        });
+        putCompleted = true;
+      },
+    };
+    const pending: Promise<unknown>[] = [];
+
+    const res = await handleTmdbProxy({
+      request: new Request("https://w.example/movie/693134"),
+      kv: slowKv,
+      waitUntil: (p) => pending.push(p),
+      token: "k",
+      originFetch: async () => new Response('{"id":693134}', { status: 200 }),
+    });
+
+    // Response returned BEFORE slow KV write settled!
+    expect(res.status).toBe(200);
+    expect(putCompleted).toBe(false);
+    expect(pending.length).toBeGreaterThan(0);
+
+    releasePut();
+    await Promise.all(pending);
+    expect(putCompleted).toBe(true);
+  });
+
+  it("coalesces concurrent cold misses via Singleflight while keeping per-caller CORS isolated", async () => {
+    const kv = fakeKv();
+    const singleflight = new Map();
+    const pending: Promise<unknown>[] = [];
+    let originCalls = 0;
+
+    const originFetch: typeof fetch = async () => {
+      originCalls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return new Response('{"id":157336}', { status: 200 });
+    };
+
+    const [rAllowed, rEvil, rPlain] = await Promise.all([
+      handleTmdbProxy({
+        request: new Request("https://w.example/movie/157336?language=zh-CN", {
+          headers: { Origin: "https://mediaryscout.app" },
+        }),
+        kv,
+        singleflight,
+        waitUntil: (p) => pending.push(p),
+        token: "k",
+        originFetch,
+      }),
+      handleTmdbProxy({
+        request: new Request("https://w.example/movie/157336?language=zh-CN", {
+          headers: { Origin: "https://attacker.example" },
+        }),
+        kv,
+        singleflight,
+        waitUntil: (p) => pending.push(p),
+        token: "k",
+        originFetch,
+      }),
+      handleTmdbProxy({
+        request: new Request("https://w.example/movie/157336?language=zh-CN"),
+        kv,
+        singleflight,
+        waitUntil: (p) => pending.push(p),
+        token: "k",
+        originFetch,
+      }),
+    ]);
+    await Promise.all(pending);
+
+    expect(originCalls).toBe(1);
+    expect(singleflight.size).toBe(0);
+    expect(rAllowed.headers.get("Access-Control-Allow-Origin")).toBe("https://mediaryscout.app");
+    expect(rEvil.headers.get("Access-Control-Allow-Origin")).toBeNull();
+    expect(rEvil.headers.get("Vary")).toBe("Origin");
+    expect(rPlain.headers.get("Access-Control-Allow-Origin")).toBeNull();
+    expect(rPlain.headers.get("Vary")).toBeNull();
+    expect(await rAllowed.json()).toEqual({ id: 157336 });
+    expect(await rEvil.json()).toEqual({ id: 157336 });
+  });
+
+  it("applies path-aware SWR on movie/* while keeping tv/* synchronous on expiry so patrol never misses episodes", async () => {
+    const expiredMovieEnv = JSON.stringify({ v: 1, freshUntil: 1_000, body: '{"id":278,"rev":1}' });
+    const movieKv = fakeKv({ "movie/278": expiredMovieEnv });
+    const movieEdge = fakeEdgeCache();
+    const moviePending: Promise<unknown>[] = [];
+
+    const swrRes = await handleTmdbProxy({
+      request: new Request("https://w.example/movie/278"),
+      kv: movieKv,
+      edgeCache: movieEdge,
+      waitUntil: (p) => moviePending.push(p),
+      token: "k",
+      now: () => 5_000,
+      originFetch: async () => new Response('{"id":278,"rev":2}', { status: 200 }),
+    });
+    expect(swrRes.headers.get("X-Cache")).toBe("SWR");
+    expect(await swrRes.json()).toEqual({ id: 278, rev: 1 });
+
+    // Background revalidation updates both KV and edgeCache
+    await Promise.all(moviePending);
+    const nextMovie = await handleTmdbProxy({
+      request: new Request("https://w.example/movie/278"),
+      kv: movieKv,
+      edgeCache: movieEdge,
+      token: "k",
+      now: () => 5_100,
+      originFetch: async () => new Response("SHOULD_NOT_CALL", { status: 500 }),
+    });
+    expect(nextMovie.headers.get("X-Cache")).toBe("EDGE-HIT");
+    expect(await nextMovie.json()).toEqual({ id: 278, rev: 2 });
+
+    // `tv/*` detail & season MUST revalidate live on expiry (even when waitUntil is provided!)
+    const expiredTvEnv = JSON.stringify({ v: 1, freshUntil: 1_000, body: '{"episodes":[1,2,3]}' });
+    const tvKv = fakeKv({ "tv/335790/season/1": expiredTvEnv });
+    const tvPending: Promise<unknown>[] = [];
+    const tvRes = await handleTmdbProxy({
+      request: new Request("https://w.example/tv/335790/season/1"),
+      kv: tvKv,
+      waitUntil: (p) => tvPending.push(p),
+      token: "k",
+      now: () => 5_000,
+      originFetch: async () => new Response('{"episodes":[1,2,3,4]}', { status: 200 }),
+    });
+    await Promise.all(tvPending);
+    expect(tvRes.headers.get("X-Cache")).toBe("MISS");
+    expect(await tvRes.json()).toEqual({ episodes: [1, 2, 3, 4] });
+  });
+
+  it("allows numeric person detail paths with minimal safe query params and rejects malformed paths/params (B1)", async () => {
+    const kv = fakeKv();
+    const calls: string[] = [];
+    const originFetch: typeof fetch = async (url, init) => {
+      calls.push(String(url));
+      expect((init?.headers as Record<string, string>)?.Authorization).toBe("Bearer authorkey");
+      return Response.json({
+        id: 901,
+        name: "杉田智和",
+        biography: "声优简介",
+        combined_credits: { cast: [{ id: 500, media_type: "tv", name: "银魂" }], crew: [] },
+      });
+    };
+
+    const ok = await handleTmdbProxy({
+      request: new Request("https://w.example/person/901?language=zh-CN&append_to_response=combined_credits"),
+      kv,
+      token: "authorkey",
+      originFetch,
+    });
+    expect(ok.status).toBe(200);
+    expect(calls[0]).toBe("https://api.themoviedb.org/3/person/901?append_to_response=combined_credits&language=zh-CN");
+    const payload = await ok.json() as { biography: string; combined_credits: { cast: unknown[] } };
+    expect(payload.biography).toBe("声优简介");
+    expect(payload.combined_credits.cast).toHaveLength(1);
+
+    const hit = await handleTmdbProxy({
+      request: new Request("https://w.example/person/901?append_to_response=combined_credits&language=zh-CN"),
+      kv,
+      token: "authorkey",
+      originFetch: async () => new Response("SHOULD_NOT_CALL", { status: 500 }),
+    });
+    expect(hit.status).toBe(200);
+    expect(hit.headers.get("X-Cache")).toBe("HIT");
+
+    const bare = await handleTmdbProxy({
+      request: new Request("https://w.example/person/901"),
+      kv,
+      token: "authorkey",
+      originFetch,
+    });
+    expect(bare.status).toBe(200);
+
+    const blockedUrls = [
+      "https://w.example/person/abc",
+      "https://w.example/person/0",
+      "https://w.example/person/01",
+      "https://w.example/person/-1",
+      "https://w.example/person/901/images",
+      "https://w.example/person/901/",
+      "https://w.example/person/901/%2e%2e/movie/550",
+      "https://w.example/person/901?api_key=evil",
+      "https://w.example/person/901?append_to_response=images",
+      "https://w.example/person/901?language=zh-CN&language=en-US",
+      "https://w.example/person/901?language=../evil",
+      "https://w.example/3/person/901",
+    ];
+    const beforeCalls = calls.length;
+    for (const blocked of blockedUrls) {
+      const res = await handleTmdbProxy({
+        request: new Request(blocked),
+        kv,
+        token: "authorkey",
+        originFetch,
+      });
+      expect(res.status, blocked).toBe(404);
+    }
+    expect(calls.length).toBe(beforeCalls);
+  });
 });

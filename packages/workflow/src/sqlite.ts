@@ -1,15 +1,27 @@
 import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
+import { siblingSchedule } from "./season-sync.js";
+import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
+import { assertPatrolRevisionGuard, CUE_POSTER_PREVIEW_LIMIT, patrolRevisionKey, type SettingRevision } from "./repository.js";
+import {
+  evaluatePlaybackReportDecision,
+  normalizePlaybackWriterKey,
+  playbackReportSessionId,
+  type PlaybackReportResult,
+  type PlaybackReportWriteInput,
+  type PlaybackWriterRecord,
+  type PlaybackWriterSessionRecord,
+} from "./playback-report.js";
 import {
   DEFAULT_ACCOUNT_ID,
   assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
+  pruneMissingFile,
   compareEpisodeCodes,
   decodeTmdbEnrichmentRow,
   episodeNumberFromCode,
   HIDDEN_NOTIFICATION_KINDS,
   isStagingJanitorId,
-  isUserVisibleNotificationKind,
   isUserVisibleWorkflowKind,
 } from "./domain.js";
 import type {
@@ -26,6 +38,10 @@ import type {
   LocalSubtitleSource,
   MediaTitle,
   MediaType,
+  MuseChannel,
+  MuseMessageRecord,
+  MuseSpaceRecord,
+  MuseThreadRecord,
   NotificationEvent,
   PlaybackProgress,
   ResourceSnapshot,
@@ -34,6 +50,7 @@ import type {
   TmdbEnrichmentRecord,
   TrackedSeason,
   TransferAttempt,
+  UserMemoryRecord,
   WorkflowKind,
   WorkflowRun,
   WorkflowRunProgress,
@@ -87,10 +104,28 @@ import {
   compareTrackedSeasonStates,
   DuplicateUsernameError,
   expireWorkflowRun,
+  workflowRunActivitySql,
+  type WorkflowRunActivity,
+  type WorkflowRunActivityQuery,
   isActiveWorkflowStatus,
   isPrunableFinishedRun,
   isQueueClaimableKind,
+  isSameRunningReservation,
   isStaleActiveWorkflowRun,
+  MUSE_THREAD_EPOCH_SETTING_KEY,
+  MUSE_TOOL_CALL_SETTING_PREFIX,
+  MUSE_VALID_SQL_PREDICATE,
+  SYNC_LOCAL_PRESENCE_SQL,
+  SYNC_PROJECTION_TABLES, syncProjectionColumns, type SyncProjectionTable, type SyncProjectionRow,
+  readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, SYNC_STATE_SELECT, syncStateWriteStatement, syncPortableDriveKey, type SyncStateResetGuard,
+  type SyncProjection, type SyncProjectionCommit, type SyncStateKey, type SyncStateRow, type SyncStateWrite, type SyncStateReceipt,
+  buildMuseMessageSearchSnippet,
+  escapeSqlLike,
+  extractSearchableMuseMessageText,
+  isPrunableMuseToolCallSetting,
+  matchesMuseSearchTokens,
+  normalizeMuseSpaceKind,
+  parseMuseSearchTokens,
   passesQueuedRunDriveFilter,
   recoverOrphanRunningRun,
   reservationRequiresTrackedSeason,
@@ -102,13 +137,17 @@ import {
   validateWorkflowRunSnapshot,
   findStagingRecoveryIn,
   withDerivedEpisodeSummaries,
+  WorkflowRunReservationLostError,
   workflowSnapshotFromReservation,
+  type MuseMessageSearchHit,
 } from "./repository.js";
 import type {
+  GenreIndexFill, GenreIndexTarget,
   PersistedWorkflowRunSnapshot,
   PersistWorkflowRunSnapshotInput,
   QueuedRunDriveFilter,
   ReserveWorkflowRunInput,
+  SaveWorkflowRunSnapshotInput,
   TrackedSeasonState,
   WorkflowRepository,
   WorkflowRunReservationResult,
@@ -319,6 +358,8 @@ export const SQLITE_SCHEMA = `
     recorded_at text NOT NULL,
     file_status text NOT NULL DEFAULT 'present',
     verified_at text,
+    subtitle_files text NOT NULL DEFAULT '[]',
+    binding_source text,
     PRIMARY KEY (tracked_season_id, episode_code, storage_id)
   );
   CREATE TABLE IF NOT EXISTS playback_progress (
@@ -333,6 +374,44 @@ export const SQLITE_SCHEMA = `
     play_count integer NOT NULL DEFAULT 0,
     last_played_at text NOT NULL,
     PRIMARY KEY (account_id, tmdb_id, media_type, season_number, episode_number)
+  );
+  CREATE TABLE IF NOT EXISTS playback_writers (
+    account_id text NOT NULL,
+    media_namespace text NOT NULL,
+    tmdb_id integer NOT NULL,
+    season_number integer NOT NULL,
+    episode_number integer NOT NULL,
+    source text NOT NULL,
+    session_id text NOT NULL,
+    generation integer NOT NULL DEFAULT 0,
+    last_order integer,
+    terminal integer NOT NULL DEFAULT 0,
+    resumed integer NOT NULL DEFAULT 0,
+    last_receipt_json text,
+    updated_at text NOT NULL,
+    PRIMARY KEY (account_id, media_namespace, tmdb_id, season_number, episode_number)
+  );
+  CREATE TABLE IF NOT EXISTS playback_writer_sessions (
+    account_id text NOT NULL,
+    media_namespace text NOT NULL,
+    tmdb_id integer NOT NULL,
+    season_number integer NOT NULL,
+    episode_number integer NOT NULL,
+    source text NOT NULL,
+    session_id text NOT NULL,
+    generation integer NOT NULL DEFAULT 0,
+    last_order integer,
+    terminal integer NOT NULL DEFAULT 0,
+    resumed integer NOT NULL DEFAULT 0,
+    retired integer NOT NULL DEFAULT 0,
+    updated_at text NOT NULL,
+    PRIMARY KEY (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id)
+  );
+  CREATE TABLE IF NOT EXISTS sync_state (
+    account_id TEXT NOT NULL, coll TEXT NOT NULL, logical_key TEXT NOT NULL,
+    remote_rev INTEGER NOT NULL DEFAULT 0, local_hash TEXT NOT NULL, pushed_hash TEXT,
+    envelope_json TEXT NOT NULL, updated_at TEXT NOT NULL, projection_hash TEXT,
+    PRIMARY KEY (account_id, coll, logical_key)
   );
   CREATE INDEX IF NOT EXISTS playback_progress_account ON playback_progress (account_id, last_played_at DESC);
   CREATE INDEX IF NOT EXISTS playback_progress_account_title ON playback_progress (account_id, media_type, tmdb_id);
@@ -368,6 +447,45 @@ export const SQLITE_SCHEMA = `
     fetched_at text NOT NULL,
     PRIMARY KEY (tmdb_kind, tmdb_id, season_number)
   );
+  CREATE TABLE IF NOT EXISTS muse_messages (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    role text NOT NULL,
+    parts_json text NOT NULL,
+    channel text NOT NULL DEFAULT 'web',
+    created_at text NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS muse_messages_account_time
+    ON muse_messages (account_id, created_at ASC, id ASC);
+  CREATE TABLE IF NOT EXISTS muse_threads (
+    account_id text PRIMARY KEY,
+    summary text NOT NULL DEFAULT '',
+    compacted_through_id text NOT NULL DEFAULT '',
+    compacted_through_created_at text NOT NULL DEFAULT '',
+    last_prompt_tokens integer NOT NULL DEFAULT 0,
+    compacted_count integer NOT NULL DEFAULT 0,
+    updated_at text NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS muse_spaces (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    slug text NOT NULL,
+    title text NOT NULL,
+    kind text NOT NULL DEFAULT 'custom',
+    spec_json text NOT NULL,
+    pinned integer NOT NULL DEFAULT 0,
+    status text NOT NULL DEFAULT 'active',
+    updated_at text NOT NULL,
+    UNIQUE (account_id, slug)
+  );
+  CREATE TABLE IF NOT EXISTS user_memories (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    key text NOT NULL,
+    content text NOT NULL,
+    updated_at text NOT NULL,
+    UNIQUE (account_id, key)
+  );
   INSERT INTO accounts (id, username, password_hash, is_owner, created_at)
     VALUES ('acct_default', 'default', '', 1, '1970-01-01T00:00:00.000Z')
     ON CONFLICT (id) DO NOTHING;
@@ -396,9 +514,46 @@ export function createSqliteWorkflowRepository(options: { path: string }): Sqlit
   return new SqliteWorkflowRepository(new DatabaseCtor(options.path));
 }
 
+// better-sqlite3 treats ?NNN as named placeholders.
+function bindSync(values: unknown[]) {
+  const bindings: Record<number, unknown> = {};
+  for (let i = 0; i < values.length; i++) bindings[i + 1] = values[i];
+  return bindings;
+}
+
+function orderProjection(table: SyncProjectionTable, rows: SyncProjectionRow[]) {
+  const keys = SYNC_PROJECTION_TABLES[table][0].split(" ");
+  return rows.sort((a, b) => {
+    for (const key of keys) {
+      const x = a[key], y = b[key];
+      if (x === y) continue;
+      if (typeof x === "number" && typeof y === "number") return x - y;
+      // SQLite's default BINARY collation orders UTF-8, not UTF-16.
+      const left = String(x), right = String(y);
+      if (!/[\uD800-\uDFFF]/.test(left) && !/[\uD800-\uDFFF]/.test(right)) return left < right ? -1 : 1;
+      return Buffer.compare(Buffer.from(left), Buffer.from(right));
+    }
+    return 0;
+  });
+}
+
 export class SqliteWorkflowRepository implements WorkflowRepository {
+  private readonly syncStatements = new Map<string, Database.Statement>();
+  private readonly snapshots = new WeakMap<SyncProjection, { accountId: string; version: number; writes: number }>();
+
+  private syncStatement(sql: string) {
+    let statement = this.syncStatements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      if (this.syncStatements.size >= 128) this.syncStatements.delete(this.syncStatements.keys().next().value!);
+      this.syncStatements.set(sql, statement);
+    }
+    return statement;
+  }
+
   constructor(private readonly db: Database.Database) {
     this.db.pragma("journal_mode = WAL");
+    this.db.pragma("synchronous = NORMAL");
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SQLITE_SCHEMA);
     this.ensureMigrations();
@@ -406,6 +561,20 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
   /** Idempotent column migrations for existing on-disk SQLite databases (e.g. Electron installs). */
   private ensureMigrations(): void {
+    this.db.transaction(() => {
+      const sessionCols = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
+      if (!sessionCols.some(c => c.name === "remote_device")) {
+        this.db.exec("ALTER TABLE sessions ADD COLUMN remote_device TEXT");
+      }
+      for (const column of ["remote_entry", "remote_origin"]) {
+        if (!sessionCols.some(c => c.name === column)) {
+          this.db.exec("ALTER TABLE sessions ADD COLUMN " + column + " TEXT");
+        }
+      }
+      this.db.exec("DELETE FROM sessions WHERE remote_entry IS NULL OR remote_origin IS NULL");
+    }).immediate();
+    const progressColumns = this.db.prepare("PRAGMA table_info(playback_progress)").all() as Array<{ name: string }>;
+    if (!progressColumns.some(c => c.name === "reset_at")) this.db.exec("ALTER TABLE playback_progress ADD COLUMN reset_at TEXT");
     const copyCols = new Set(
       (this.db.prepare("PRAGMA table_info(episode_copies)").all() as Array<{ name: string }>).map(
         (c) => c.name,
@@ -417,16 +586,34 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     if (!copyCols.has("verified_at")) {
       this.db.exec("ALTER TABLE episode_copies ADD COLUMN verified_at text");
     }
+    if (!copyCols.has("subtitle_files")) {
+      this.db.exec("ALTER TABLE episode_copies ADD COLUMN subtitle_files text NOT NULL DEFAULT '[]'");
+    }
+    if (!copyCols.has("binding_source")) {
+      this.db.exec("ALTER TABLE episode_copies ADD COLUMN binding_source text");
+    }
+    const museThreadCols = new Set(
+      (this.db.prepare("PRAGMA table_info(muse_threads)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!museThreadCols.has("compacted_through_created_at")) {
+      this.db.exec(
+        "ALTER TABLE muse_threads ADD COLUMN compacted_through_created_at text NOT NULL DEFAULT ''",
+      );
+    }
+    if (!museThreadCols.has("last_prompt_tokens")) {
+      this.db.exec("ALTER TABLE muse_threads ADD COLUMN last_prompt_tokens integer NOT NULL DEFAULT 0");
+    }
   }
 
   close(): void {
+    this.syncStatements.clear();
     this.db.close();
   }
 
-  async saveWorkflowRunSnapshot(
-    input: PersistWorkflowRunSnapshotInput & { keepCurrentEpisodes?: boolean; requireTrackedSeason?: boolean },
-  ): Promise<void> {
-    const { keepCurrentEpisodes, requireTrackedSeason, ...rest } = input;
+  async saveWorkflowRunSnapshot(input: SaveWorkflowRunSnapshotInput): Promise<void> {
+    const { keepCurrentEpisodes, requireTrackedSeason, expectedRunning, ...rest } = input;
     validateWorkflowRunSnapshot(rest);
     const snapshot = cloneWorkflowValue(rest);
     const requireTracked = reservationRequiresTrackedSeason({
@@ -435,16 +622,24 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     });
     // better-sqlite3 transactions are synchronous — the check and the write
     // commit together, so an untrack cannot land between them.
-    this.db.transaction(() => {
+    const save = this.db.transaction(() => {
+      const connectedStorageId = snapshot.connectedStorageId ?? UNSCOPED_STORAGE;
+      if (expectedRunning) {
+        const row = this.db.prepare("SELECT payload FROM workflow_runs WHERE id = ? AND account_id = ? AND connected_storage_id = ?")
+          .get(snapshot.workflowRun.id, snapshot.accountId ?? DEFAULT_ACCOUNT_ID, connectedStorageId) as { payload: string } | undefined;
+        const current = row && JSON.parse(row.payload) as WorkflowRun;
+        if (!isSameRunningReservation(current, expectedRunning)) throw new WorkflowRunReservationLostError();
+      }
       if (requireTracked) {
-        const connectedStorageId = snapshot.connectedStorageId ?? UNSCOPED_STORAGE;
         const tracked = this.db
           .prepare("SELECT 1 FROM tracked_seasons WHERE id = ? AND connected_storage_id = ?")
           .get(snapshot.season.id, connectedStorageId);
         if (tracked === undefined) return;
       }
       this.replaceWorkflowRunSnapshot(snapshot, { runOnly: keepCurrentEpisodes === true });
-    })();
+    });
+    if (expectedRunning) save.immediate();
+    else save();
   }
 
   async reserveWorkflowRun(input: ReserveWorkflowRunInput): Promise<WorkflowRunReservationResult> {
@@ -515,6 +710,21 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       }
 
       this.replaceWorkflowRunSnapshot(snapshot);
+      if (input.refreshSiblingSchedules) {
+        const siblings = this.db.prepare(`SELECT payload, connected_storage_id FROM tracked_seasons
+          WHERE account_id = ? AND media_title_id = ? AND json_extract(payload, '$.seasonNumber') = ? AND connected_storage_id <> ?`)
+          .all(accountId, snapshot.season.mediaTitleId, snapshot.season.seasonNumber, connectedStorageId) as
+          Array<{ payload: string; connected_storage_id: string }>;
+        const saveEpisode = this.db.prepare(`INSERT INTO episode_states (tracked_season_id, connected_storage_id, episode_code, payload)
+          VALUES (?, ?, ?, ?) ON CONFLICT (tracked_season_id, connected_storage_id, episode_code)
+          DO UPDATE SET payload = excluded.payload WHERE episode_states.payload <> excluded.payload`);
+        for (const { payload, connected_storage_id: drive } of siblings) {
+          const prior = JSON.parse(payload) as TrackedSeason;
+          const next = siblingSchedule(prior, this.selectEpisodeStates(prior.id, drive), snapshot);
+          this.upsertTrackedSeason(next.season, accountId, drive);
+          for (const ep of next.episodes) saveEpisode.run(prior.id, drive, ep.episodeCode, JSON.stringify(ep));
+        }
+      }
       return {
         status: "reserved",
         snapshot: withDerivedEpisodeSummaries(cloneWorkflowValue(snapshot)),
@@ -632,11 +842,17 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     const writeSeasonState = options.runOnly !== true;
 
     if (writeSeasonState) {
-      this.db
+      const titleRow = this.db
         .prepare(
-          "INSERT INTO media_titles (id, payload) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET payload = excluded.payload",
+          `INSERT INTO media_titles (id, payload) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET payload = CASE
+            WHEN json_type(excluded.payload, '$.genres') IS NULL AND json_type(media_titles.payload, '$.genres') = 'array'
+            THEN json_set(excluded.payload, '$.genres', json_extract(media_titles.payload, '$.genres')) ELSE excluded.payload END
+           RETURNING payload`,
         )
-        .run(snapshot.title.id, JSON.stringify(snapshot.title));
+        .get(snapshot.title.id, JSON.stringify(withTitleGenres(snapshot.title))) as { payload: string } | undefined;
+      if (titleRow?.payload) {
+        snapshot.title = JSON.parse(titleRow.payload) as MediaTitle;
+      }
       this.upsertTrackedSeason(snapshot.season, accountId, connectedStorageId);
     }
     this.upsertWorkflowRun(snapshot.workflowRun, accountId, connectedStorageId);
@@ -769,6 +985,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         input.staleFinishedAt ?? snapshot.workflowRun.startedAt,
       );
       this.upsertWorkflowRun(expiredRun);
+      if (staleRun.repair) continue;
       this.db
         .prepare("DELETE FROM episode_states WHERE tracked_season_id = ? AND connected_storage_id = ?")
         .run(snapshot.season.id, connectedStorageId);
@@ -927,6 +1144,14 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return snapshots;
   }
 
+  async listWorkflowRunActivity({ accountId, finishedSince, limit }: WorkflowRunActivityQuery): Promise<WorkflowRunActivity[]> {
+    const rows = this.db.prepare(workflowRunActivitySql(true)).all(accountId, finishedSince, limit) as Array<{
+      payload: string; title: string; season_number: number; connected_storage_id: string;
+    }>;
+    return rows.map(row => ({ workflowRun: JSON.parse(row.payload) as WorkflowRun, title: JSON.parse(row.title) as MediaTitle,
+      seasonNumber: row.season_number, connectedStorageId: row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id }));
+  }
+
   async findActiveStagingRecovery(input: {
     accountId: string;
     connectedStorageId: string | null;
@@ -1061,7 +1286,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
       // Only an init run owns its season's tracking; a cancelled replace_request is
       // just removed, and any messages it held go back to pending.
-      if (!tearsDownTrackingOnCancel(run.kind)) {
+      if (run.repair || !tearsDownTrackingOnCancel(run.kind)) {
         if (run.kind === "replace_request") {
           // The user cancelled: nothing of this work stays urgent, or the idle scan would
           // queue it again within seconds. It waits for the patrol (or 现在处理).
@@ -1257,63 +1482,44 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     scopeArg?: ScopeArg,
   ): Promise<TrackedSeasonState | null> {
     const scope = normalizeScope(scopeArg);
-    // Mirror the oracle: the LATEST run (by startedAt desc) for this season within
-    // scope defines the state; episodes come from that (season, drive) bucket.
-    const latest = this.scopedRunRows()
-      .filter(
-        (row) =>
-          row.trackedSeasonId === trackedSeasonId &&
-          scopeMatches(scope, row.accountId, row.connectedStorageId),
-      )
-      .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
-    if (!latest) {
-      return null;
-    }
-    return this.trackedSeasonStateFromRun(latest);
+    // Tracking survives history pruning and a synced season has no local run.
+    // Unpinned reads prefer the furthest broadcast, even on a drive with no local run.
+    const drives = this.trackedSeasonRows(scope, trackedSeasonId);
+    if (!drives[0]) return null;
+    const state = this.readTrackedSeasonState(drives[0]);
+    const maxTotalEpisodes = Math.max(...drives.map(d => d.totalEpisodes));
+    if (maxTotalEpisodes > state.season.totalEpisodes) state.maxTotalEpisodes = maxTotalEpisodes;
+    return state;
   }
 
   async listTrackedSeasonStates(scopeArg?: ScopeArg): Promise<TrackedSeasonState[]> {
-    const scope = normalizeScope(scopeArg);
-    return this.latestRunPerSeason(
-      this.scopedRunRows().filter((row) => scopeMatches(scope, row.accountId, row.connectedStorageId)),
-    )
-      .map((row) => this.trackedSeasonStateFromRun(row))
-      .sort(compareTrackedSeasonStates);
+    return this.trackedSeasonRows(normalizeScope(scopeArg)).map(row => this.readTrackedSeasonState(row)).sort(compareTrackedSeasonStates);
   }
 
   async listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]> {
-    // Cross-account (no scope filter): each state carries its own accountId/storage.
-    return this.latestRunPerSeason(this.scopedRunRows())
-      .map((row) => this.trackedSeasonStateFromRun(row))
-      .sort(compareTrackedSeasonStates);
+    return this.trackedSeasonRows().map(row => this.readTrackedSeasonState(row)).sort(compareTrackedSeasonStates);
   }
 
   async listEpisodeStates(trackedSeasonId: string, scopeArg?: ScopeArg): Promise<EpisodeState[]> {
-    // A concrete-drive scope reads that drive's bucket; an account-only scope (null
-    // storage) merges episodes across the account's drives that have this season
-    // (legacy "match all drives" semantics — mirror the InMemory oracle exactly).
-    const scope = normalizeScope(scopeArg);
-    if (scope.connectedStorageId != null) {
-      return cloneWorkflowValue(this.selectEpisodeStates(trackedSeasonId, scope.connectedStorageId));
-    }
-    const storages = new Set<string | null>();
-    for (const row of this.scopedRunRows()) {
-      if (
-        row.trackedSeasonId === trackedSeasonId &&
-        scopeMatches(scope, row.accountId, row.connectedStorageId)
-      ) {
-        storages.add(row.connectedStorageId);
-      }
-    }
-    const out: EpisodeState[] = [];
-    for (const storage of storages) {
-      out.push(...this.selectEpisodeStates(trackedSeasonId, storage ?? UNSCOPED_STORAGE));
-    }
-    return cloneWorkflowValue(out);
+    const rows = this.trackedSeasonRows(normalizeScope(scopeArg), trackedSeasonId);
+    return cloneWorkflowValue(rows.flatMap(row => this.selectEpisodeStates(trackedSeasonId, row.connectedStorageId ?? UNSCOPED_STORAGE)));
   }
 
-  /** All workflow_runs as {trackedSeasonId, accountId, connectedStorageId (collapsed
-   *  UNSCOPED→null), startedAt, id} — the raw material the tracked-season queries dedup. */
+  private trackedSeasonRows(scope?: WorkflowScope, id?: string) {
+    const filters = [], values: string[] = [];
+    if (scope) { filters.push("s.account_id = ?"); values.push(scope.accountId); }
+    if (scope?.connectedStorageId != null) { filters.push("s.connected_storage_id = ?"); values.push(scope.connectedStorageId); }
+    if (id !== undefined) { filters.push("s.id = ?"); values.push(id); }
+    const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
+    const order = id === undefined ? "" : `ORDER BY CAST(json_extract(s.payload, '$.latestAiredEpisode') AS INTEGER) DESC, s.connected_storage_id ASC`;
+    const rows = this.db.prepare(`SELECT id, account_id, connected_storage_id, json_extract(payload, '$.totalEpisodes') AS total
+      FROM tracked_seasons s ${where} ${order}`).all(...values) as
+      Array<{ id: string; account_id: string; connected_storage_id: string; total: number }>;
+    return rows.filter(row => !isStagingJanitorId(row.id)).map(row => ({ trackedSeasonId: row.id, accountId: row.account_id, totalEpisodes: row.total,
+      connectedStorageId: row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id }));
+  }
+
+  /** Workflow runs for active-run lookups; tracking itself lives in tracked_seasons. */
   private scopedRunRows(): Array<{
     id: string;
     trackedSeasonId: string;
@@ -1342,27 +1548,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     }).filter((row) => !isStagingJanitorId(row.id) && !isStagingJanitorId(row.trackedSeasonId));
   }
 
-  /** Keep only the latest (startedAt desc) run row per season id. */
-  private latestRunPerSeason<
-    T extends { trackedSeasonId: string; connectedStorageId: string | null; startedAt: string },
-  >(rows: T[]): T[] {
-    const latest = new Map<string, T>();
-    for (const row of [...rows].sort((a, b) => b.startedAt.localeCompare(a.startedAt))) {
-      // Key by (season, drive), NOT season alone: season.id is drive-independent
-      // (`${title.id}_s${n}`), so the same season tracked on two drives is two distinct
-      // tracked entities. Collapsing by season id would drop a drive (and make the
-      // desktop sweep skip it) — Postgres keys tracked_seasons by (id, storage) too.
-      const key = seasonScopeKey(row.trackedSeasonId, row.connectedStorageId);
-      if (!latest.has(key)) {
-        latest.set(key, row);
-      }
-    }
-    return Array.from(latest.values());
-  }
-
-  /** Build a TrackedSeasonState from a run row: load the run's tracked_season (scoped
-   *  to its own drive) + global title, and the season+drive episode bucket. */
-  private trackedSeasonStateFromRun(row: {
+  private readTrackedSeasonState(row: {
     trackedSeasonId: string;
     accountId: string;
     connectedStorageId: string | null;
@@ -1403,6 +1589,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async listNotifications(input?: {
+    trackedSeasonId?: string;
     limit?: number;
     accountId?: string;
     connectedStorageId?: string | null;
@@ -1420,29 +1607,30 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     // drives. ISO-8601 UTC sorts lexicographically = chronologically, so string `>=` on
     // json_extract(createdAt) is a correct inclusive recency cutoff.
     const since = input?.since ?? null;
+    const hidden = HIDDEN_NOTIFICATION_KINDS.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
         "SELECT n.payload AS payload, wr.connected_storage_id AS connected_storage_id FROM notifications n " +
           "JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
           "WHERE wr.account_id = ? AND (? IS NULL OR wr.connected_storage_id = ?) " +
-          "AND (? IS NULL OR json_extract(n.payload, '$.createdAt') >= ?)",
+          "AND (? IS NULL OR json_extract(n.payload, '$.createdAt') >= ?) " +
+          "AND (? IS NULL OR wr.tracked_season_id = ?) " +
+          `AND COALESCE(json_extract(n.payload, '$.kind'), '') NOT IN (${hidden}) ` +
+          "ORDER BY json_extract(n.payload, '$.createdAt') DESC, n.id DESC LIMIT ?",
       )
-      .all(scope.accountId, scope.connectedStorageId, scope.connectedStorageId, since, since) as Array<{
+      .all(scope.accountId, scope.connectedStorageId, scope.connectedStorageId, since, since,
+        input?.trackedSeasonId ?? null, input?.trackedSeasonId ?? null, ...HIDDEN_NOTIFICATION_KINDS, input?.limit ?? 100) as Array<{
       payload: string;
       connected_storage_id: string | null;
     }>;
-    const all = rows
-      .map((row) => {
-        const parsed = JSON.parse(row.payload) as NotificationEvent;
-        const sid = row.connected_storage_id && row.connected_storage_id !== UNSCOPED_STORAGE ? row.connected_storage_id : null;
-        return {
-          ...parsed,
-          ...(parsed.connectedStorageId === undefined && sid ? { connectedStorageId: sid } : {}),
-        };
-      })
-      .filter((notification) => isUserVisibleNotificationKind(notification.kind));
-    all.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
-    return all.slice(0, input?.limit ?? 100);
+    return rows.map((row) => {
+      const parsed = JSON.parse(row.payload) as NotificationEvent;
+      const sid = row.connected_storage_id && row.connected_storage_id !== UNSCOPED_STORAGE ? row.connected_storage_id : null;
+      return {
+        ...parsed,
+        ...(parsed.connectedStorageId === undefined && sid ? { connectedStorageId: sid } : {}),
+      };
+    });
   }
 
   async listRecentNotificationsWithAccount(input?: {
@@ -1477,6 +1665,191 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     });
   }
 
+  async getSyncStateRecord(key: SyncStateKey): Promise<SyncStateRow | null> {
+    return (this.syncStatement(`${SYNC_STATE_SELECT} WHERE account_id = ? AND coll = ? AND logical_key = ?`)
+      .get(key.accountId, key.coll, key.logicalKey) as SyncStateRow | undefined) ?? null;
+  }
+
+  async listSyncStateRecords(accountId: string): Promise<SyncStateRow[]> {
+    return this.syncStatement(`${SYNC_STATE_SELECT} WHERE account_id = ? ORDER BY coll, logical_key`).all(accountId) as SyncStateRow[];
+  }
+
+  async listSyncAcquisitionTickets(accountId: string): Promise<SyncStateRow[]> {
+    return this.syncStatement(`${SYNC_STATE_SELECT} WHERE account_id = ? AND coll = 'lease' AND logical_key GLOB 'acquire:*'`)
+      .all(accountId) as SyncStateRow[];
+  }
+
+  async upsertSyncStateRecord(row: SyncStateWrite): Promise<boolean> {
+    const { sql, values } = syncStateWriteStatement(row, true);
+    return this.runSyncProjectionStatement(sql, values) === 1;
+  }
+
+  async markSyncStatePushed(input: SyncStateReceipt): Promise<boolean> {
+    const args = [input.remoteRev, input.pushedHash, input.accountId, input.coll, input.logicalKey];
+    const guarded = input.expectedConfig !== undefined;
+    return this.syncStatement("UPDATE sync_state SET remote_rev = ?1, pushed_hash = ?2 WHERE account_id = ?3 AND coll = ?4 AND logical_key = ?5" +
+      (guarded ? " AND local_hash = ?2 AND EXISTS (SELECT 1 FROM account_settings WHERE account_id = ?3 AND key = ?6 AND value = ?7)" : ""))
+      .run(bindSync([...args, ...(guarded ? [SYNC_LOCAL_CONFIG_KEY, input.expectedConfig] : [])])).changes === 1;
+  }
+
+  async clearSyncState(accountId: string, replacementConfig?: string, guard?: SyncStateResetGuard): Promise<boolean> {
+    return this.db.transaction(() => {
+      if (guard) {
+        const current = this.syncStatement("SELECT value FROM account_settings WHERE account_id = ? AND key = ?")
+          .get(accountId, SYNC_LOCAL_CONFIG_KEY) as { value: string } | undefined;
+        if ((current?.value ?? null) !== guard.expectedConfig) return false;
+      }
+      const upsert = this.syncStatement(
+        "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
+      );
+      this.syncStatement("DELETE FROM sync_state WHERE account_id = ?").run(accountId);
+      if (replacementConfig !== undefined) upsert.run(accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig);
+      for (const { key, value } of guard?.settings ?? []) upsert.run(accountId, key, value);
+      return true;
+    }).immediate();
+  }
+
+  private readSyncProjectionRows(accountId: string): SyncProjection {
+    return Object.fromEntries(syncProjectionTables.map(table => [table, this.readProjectionTable(table, accountId)])) as SyncProjection;
+  }
+
+  private readProjectionTable(table: SyncProjectionTable, accountId: string) {
+    return this.syncStatement(readSyncProjectionSql(table, "?1")).all({ 1: accountId }) as SyncProjectionRow[];
+  }
+
+  private generation(accountId: string) {
+    const version = this.syncStatement("PRAGMA data_version").pluck().get() as number;
+    const writes = this.syncStatement("SELECT total_changes()").pluck().get() as number;
+    return { accountId, version, writes };
+  }
+
+  // Bind the stamp to this connection, account and immutable snapshot only.
+  // A clone, another connection or an enclosing transaction cannot reuse it.
+  private stamp(rows: SyncProjection, generation: ReturnType<SqliteWorkflowRepository["generation"]>) {
+    for (const table of syncProjectionTables) if (!Object.isFrozen(rows[table])) {
+      for (const row of rows[table]) Object.freeze(row);
+      Object.freeze(rows[table]);
+    }
+    this.snapshots.set(Object.freeze(rows), generation);
+    return rows;
+  }
+
+  async readSyncProjection(accountId: string): Promise<SyncProjection> {
+    if (this.db.inTransaction) return this.readSyncProjectionRows(accountId);
+    return this.db.transaction(() => {
+      const generation = this.generation(accountId);
+      return this.stamp(this.readSyncProjectionRows(accountId), generation);
+    })();
+  }
+
+  async readSyncLocalPresence(accountId: string) {
+    const row = this.syncStatement(SYNC_LOCAL_PRESENCE_SQL).get({ 1: accountId }) as { localLibrary: number; localDrives: number };
+    return { localLibrary: !!row.localLibrary, localDrives: !!row.localDrives };
+  }
+
+  private runSyncProjectionStatement(sql: string, values: unknown[]): number {
+    return this.syncStatement(sql).run(bindSync(values)).changes;
+  }
+
+  async commitSyncProjection(batch: SyncProjectionCommit): Promise<SyncProjection | null> {
+    const nested = this.db.inTransaction;
+    const raced = new Error("Sync projection changed during reconciliation");
+    try {
+      return this.db.transaction(() => {
+        if (batch.guard && !this.syncStatement("SELECT 1 FROM account_settings WHERE account_id=? AND key=? AND value=?")
+          .get(batch.accountId, batch.guard.key, batch.guard.value)) throw raced;
+        const stamp = this.snapshots.get(batch.expected);
+        const start = this.generation(batch.accountId);
+        const fast = !nested && stamp?.accountId === batch.accountId && stamp.version === start.version && stamp.writes === start.writes;
+        if (!fast && JSON.stringify(this.readSyncProjectionRows(batch.accountId)) !== JSON.stringify(batch.expected)) throw raced;
+        const refresh = new Set<SyncProjectionTable>();
+        const inserts = new Map<SyncProjectionTable, SyncProjectionRow[]>();
+        let incremental = fast;
+        let extraWrites = 0;
+        const preservedWriterKeys = new Set(batch.preservePlaybackWriterKeys ?? []);
+        for (const state of batch.states) {
+          const { sql, values } = syncStateWriteStatement(state, true);
+          if (this.runSyncProjectionStatement(sql, values) !== 1) throw raced;
+        }
+        for (const change of batch.changes) {
+          const { table, before, after } = change;
+          // Season removal also withdraws messages and may delete shared titles.
+          // A new season can reveal pre-existing, formerly out-of-scope files.
+          if (table === "tracked_seasons") {
+            if (before || !after) incremental = false;
+            else {
+              refresh.add("media_titles");
+              if (this.syncStatement("SELECT 1 FROM episode_states WHERE tracked_season_id=? AND connected_storage_id=? " +
+                "UNION ALL SELECT 1 FROM episode_copies WHERE tracked_season_id=? AND storage_id=? LIMIT 1")
+                .get(after.id, after.connected_storage_id, after.id, after.connected_storage_id)) incremental = false;
+            }
+          }
+          // Keep the canonical SQL filters for shared titles, settings and
+          // updates/deletes. For inserts SQLite RETURNING supplies exact column
+          // affinity, NULLs, integer booleans and lossless 64-bit text casts.
+          if (before || table === "media_titles" || table === "account_settings" || table === "dead_links") refresh.add(table);
+          for (const { sql, values, guardEmpty } of syncProjectionStatements(change, true)) {
+            if (guardEmpty) {
+              if (this.syncStatement(sql).get(bindSync(values))) throw raced;
+            } else if (incremental && !refresh.has(table)) {
+              const row = this.syncStatement(sql + " RETURNING " + syncProjectionColumns(table, "")).get(bindSync(values)) as SyncProjectionRow;
+              if (!inserts.has(table)) inserts.set(table, []);
+              inserts.get(table)!.push(row);
+            } else this.runSyncProjectionStatement(sql, values);
+          }
+          if (table === "playback_progress") {
+            const row = after ?? before;
+            if (row) {
+              const ns = row.media_type === "movie" ? "movie" : "tv";
+              const tmdbId = Number(row.tmdb_id);
+              const seasonNum = ns === "movie" ? 1 : Number(row.season_number);
+              const episodeNum = ns === "movie" ? 1 : Number(row.episode_number);
+              const writerTargetKey = JSON.stringify([batch.accountId, ns, Math.trunc(tmdbId), Math.trunc(seasonNum), Math.trunc(episodeNum)]);
+              if (!preservedWriterKeys.has(writerTargetKey)) {
+                const now = new Date().toISOString();
+                const retired = this.db.prepare(
+                  "UPDATE playback_writer_sessions SET retired = 1, updated_at = ? " +
+                    "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ? AND retired = 0",
+                ).run(now, batch.accountId, ns, tmdbId, seasonNum, episodeNum);
+                const bumped = this.db.prepare(
+                  "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+                    "VALUES (?, ?, ?, ?, ?, 'web', '', 1, NULL, 1, 0, NULL, ?) " +
+                    "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+                    "session_id = '', generation = playback_writers.generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = excluded.updated_at",
+                ).run(batch.accountId, ns, tmdbId, seasonNum, episodeNum, now);
+                extraWrites += Number(retired.changes ?? 0) + Number(bumped.changes ?? 0);
+              }
+            }
+          }
+        }
+        const end = this.generation(batch.accountId);
+        // Triggers or cascades can affect tables outside the explicit diff.
+        if (end.writes - start.writes !== batch.states.length + batch.changes.length + extraWrites) incremental = false;
+        if (!incremental) {
+          const rows = this.readSyncProjectionRows(batch.accountId);
+          return nested ? rows : this.stamp(rows, end);
+        }
+        const next = { ...batch.expected };
+        for (const table of refresh) next[table] = this.readProjectionTable(table, batch.accountId);
+        for (const table of syncProjectionTables) {
+          const rows = inserts.get(table);
+          if (!rows) continue;
+          if (refresh.has(table)) continue;
+          const episode = table === "episode_copies" || table === "episode_states";
+          const scope = table === "episode_copies" ? "storage_id" : "connected_storage_id";
+          const seasons = episode && new Set(next.tracked_seasons.map(s => JSON.stringify([s.id, s.connected_storage_id])));
+          const visible = rows.filter(r => seasons
+            ? seasons.has(JSON.stringify([r.tracked_season_id, r[scope]])) : r.account_id === batch.accountId);
+          next[table] = orderProjection(table, [...next[table], ...visible]);
+        }
+        return this.stamp(next, end);
+      }).immediate();
+    } catch (error) {
+      if (error === raced) return null;
+      throw error;
+    }
+  }
+
   async getSetting(key: string): Promise<string | null> {
     const row = this.db.prepare("SELECT value FROM app_settings WHERE key = ?").get(key) as
       | { value: string }
@@ -1484,34 +1857,65 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return row?.value ?? null;
   }
 
-  async setSetting(key: string, value: string): Promise<void> {
-    this.db
-      .prepare(
-        "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-      )
-      .run(key, value);
+  async setSetting(key: string, value: string, guard?: SettingRevision): Promise<void> {
+    const revisionKey = patrolRevisionKey(key);
+    if (guard) assertPatrolRevisionGuard(revisionKey, guard);
+    const upsert = this.db.prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value");
+    if (!revisionKey) {
+      upsert.run(key, value);
+      return;
+    }
+    this.db.transaction(() => {
+      if (guard) {
+        const current = this.db.prepare("SELECT value FROM app_settings WHERE key = ?").pluck().get(revisionKey);
+        if ((current ?? null) !== guard.expected) throw new Error("setting_conflict");
+      }
+      upsert.run(revisionKey, guard?.revision ?? crypto.randomUUID());
+      upsert.run(key, value);
+    }).immediate();
   }
 
   async setSettingIfAbsent(key: string, value: string): Promise<string> {
+    const revisionKey = patrolRevisionKey(key);
     return this.db.transaction(() => {
-      this.db
+      const inserted = this.db
         .prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING")
         .run(key, value);
       const row = this.db.prepare("SELECT value FROM app_settings WHERE key = ?").get(key) as
         | { value: string }
         | undefined;
-      if (row && row.value.trim().length > 0) {
+      const wroteNew = inserted.changes > 0;
+      if (!wroteNew && row && row.value.trim().length > 0) {
         return row.value;
       }
-      this.db
-        .prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
-        .run(key, value);
+      if (!wroteNew) {
+        this.db
+          .prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+          .run(key, value);
+      }
+      if (revisionKey) {
+        this.db
+          .prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+          .run(revisionKey, crypto.randomUUID());
+      }
       return value;
-    })();
+    }).immediate();
   }
 
   async deleteSetting(key: string): Promise<void> {
-    this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(key);
+    const revisionKey = patrolRevisionKey(key);
+    if (!revisionKey) {
+      this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(key);
+      return;
+    }
+    this.db.transaction(() => {
+      const deleted = this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(key);
+      if (deleted.changes > 0) {
+        this.db
+          .prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+          .run(revisionKey, crypto.randomUUID());
+      }
+    }).immediate();
   }
 
   async getAccountSetting(accountId: string, key: string): Promise<string | null> {
@@ -1527,6 +1931,110 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
       )
       .run(accountId, key, value);
+  }
+
+  async setAccountSettingsBatch(
+    accountId: string,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    const stmt = this.db.prepare(
+      "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
+    );
+    const tx = this.db.transaction(() => {
+      for (const entry of entries) {
+        stmt.run(accountId, entry.key, entry.value);
+      }
+    });
+    tx.immediate();
+  }
+
+  async compareAndSetAccountSettingsBatch(
+    accountId: string,
+    guardKey: string,
+    expectedValue: string | null,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean> {
+    return this.compareAndSetAccountSettingsGuarded(
+      accountId,
+      [{ key: guardKey, expectedValue }],
+      entries,
+    );
+  }
+
+  async compareAndSetAccountSettingsGuarded(
+    accountId: string,
+    guards: ReadonlyArray<{ key: string; expectedValue: string | null }>,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean> {
+    const readStmt = this.db.prepare(
+      "SELECT value FROM account_settings WHERE account_id = ? AND key = ?",
+    );
+    const writeStmt = this.db.prepare(
+      "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
+    );
+    const tx = this.db.transaction(() => {
+      for (const guard of guards) {
+        const row = readStmt.get(accountId, guard.key) as { value: string } | undefined;
+        const current = row?.value ?? null;
+        if (current !== guard.expectedValue) {
+          return false;
+        }
+      }
+      for (const entry of entries) {
+        writeStmt.run(accountId, entry.key, entry.value);
+      }
+      return true;
+    });
+    return tx.immediate();
+  }
+
+  async pruneExpiredMuseToolCallSettings(accountId: string, nowMs: number): Promise<number> {
+    const PAGE_SIZE = 100;
+    const MAX_DELETES = 100;
+    const escapedPrefix = MUSE_TOOL_CALL_SETTING_PREFIX.replace(/[\\%_]/g, "\\$&");
+    const pageStmt = this.db.prepare(
+      "SELECT key, value FROM account_settings WHERE account_id = ? AND key LIKE ? ESCAPE '\\' AND key > ? ORDER BY key ASC LIMIT ?",
+    );
+    // Scan and parse in bounded pages OUTSIDE any write lock so unrelated writers are never blocked,
+    // and skip acquiring a write transaction altogether when zero rows qualify for deletion.
+    const candidates: Array<{ key: string; value: string }> = [];
+    let cursor = "";
+    while (candidates.length < MAX_DELETES) {
+      const rows = pageStmt.all(accountId, `${escapedPrefix}%`, cursor, PAGE_SIZE) as Array<{
+        key: string;
+        value: string;
+      }>;
+      if (rows.length === 0) break;
+      cursor = rows[rows.length - 1]!.key;
+      for (const row of rows) {
+        if (
+          row.key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) &&
+          isPrunableMuseToolCallSetting(row.value, nowMs, row.key)
+        ) {
+          candidates.push(row);
+          if (candidates.length >= MAX_DELETES) break;
+        }
+      }
+      if (rows.length < PAGE_SIZE) break;
+    }
+    if (candidates.length === 0) return 0;
+
+    // Guard each deletion by exact `(account_id, key, value)`: `claimDurableToolCall` mints
+    // a fresh UUID v4 `token` per claim (validated by `isValidDurableToolCallToken`), so normal
+    // transitions produce distinct serialized values and never match an older scan candidate.
+    const deleteStmt = this.db.prepare(
+      "DELETE FROM account_settings WHERE account_id = ? AND key = ? AND value = ?",
+    );
+    const tx = this.db.transaction(() => {
+      let removed = 0;
+      for (const row of candidates) {
+        const info = deleteStmt.run(accountId, row.key, row.value);
+        removed += Number(info.changes ?? 0);
+      }
+      return removed;
+    });
+    return tx.immediate();
   }
 
   async compareAndSetAccountSetting(
@@ -1764,6 +2272,12 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       if (active) {
         return { ok: false as const, reason: "active_runs" as const };
       }
+      // Preserve the workspace identity even if this is the first sync since upgrading.
+      const key = syncPortableDriveKey(String(row.provider), String(row.provider_uid));
+      if (key) this.db.prepare(
+        "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) " +
+        "ON CONFLICT (account_id, key) DO UPDATE SET value = json_patch(account_settings.value, excluded.value)",
+      ).run(accountId, SYNC_DRIVE_ALIASES_KEY, JSON.stringify({ [key]: storageId }));
       this.db
         .prepare("DELETE FROM connected_storages WHERE id = ? AND account_id = ?")
         .run(storageId, accountId);
@@ -1858,24 +2372,48 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return rows.map((row) => this.accountFromRow(row));
   }
 
-  async createSession(session: Session): Promise<void> {
-    this.db
-      .prepare("INSERT INTO sessions (id, account_id, expires_at, created_at) VALUES (?, ?, ?, ?)")
-      .run(session.id, session.accountId, session.expiresAt, session.createdAt);
+  async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
+    return this.db.transaction(() => {
+      if (!hash || !this.db.prepare("UPDATE accounts SET password_hash = ? WHERE id = ? AND password_hash = ''")
+          .run(hash, accountId).changes) return false;
+      this.db.prepare("DELETE FROM sessions WHERE account_id = ?").run(accountId);
+      return true;
+    })();
+  }
+
+  private sessionFromRow(row: Record<string, unknown>): Session {
+    return {
+      ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
+      ...(row.remote_origin ? { remoteOrigin: String(row.remote_origin) } : {}),
+      ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" ? { remoteEntry: row.remote_entry } : {}),
+      id: String(row.id),
+      accountId: String(row.account_id),
+      expiresAt: String(row.expires_at),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  async listRemoteSessions(accountId: string, now: string): Promise<Session[]> {
+    const rows = this.db.prepare(
+      `SELECT id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry
+       FROM sessions WHERE account_id = ? AND expires_at > ? AND remote_device IS NOT NULL ORDER BY created_at DESC`,
+    ).all(accountId, now) as Array<Record<string, unknown>>;
+    return rows.map(row => this.sessionFromRow(row));
+  }
+
+  async createSession(session: Session, expectedHash?: string): Promise<boolean> {
+    return this.db.prepare(
+      `INSERT INTO sessions (id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry)
+       SELECT ?,?,?,?,?,?,? WHERE ? IS NULL OR EXISTS (SELECT 1 FROM accounts WHERE id = ? AND password_hash = ?)`,
+    ).run(session.id, session.accountId, session.expiresAt, session.createdAt, session.remoteDevice ?? null,
+      session.remoteOrigin ?? null, session.remoteEntry ?? null, expectedHash ?? null, session.accountId, expectedHash ?? null).changes === 1;
   }
 
   async getSession(id: string): Promise<Session | null> {
     const row = this.db
-      .prepare("SELECT id, account_id, expires_at, created_at FROM sessions WHERE id = ?")
+      .prepare("SELECT id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry FROM sessions WHERE id = ?")
       .get(id) as Record<string, unknown> | undefined;
-    return row
-      ? {
-          id: String(row.id),
-          accountId: String(row.account_id),
-          expiresAt: String(row.expires_at),
-          createdAt: String(row.created_at),
-        }
-      : null;
+    return row ? this.sessionFromRow(row) : null;
   }
 
   async deleteSession(id: string): Promise<void> {
@@ -1896,9 +2434,10 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async setAccountPassword(accountId: string, passwordHash: string): Promise<void> {
-    this.db
-      .prepare("UPDATE accounts SET password_hash = ? WHERE id = ?")
-      .run(passwordHash, accountId);
+    this.db.transaction(() => {
+      this.db.prepare("UPDATE accounts SET password_hash = ? WHERE id = ?").run(passwordHash, accountId);
+      this.db.prepare("DELETE FROM sessions WHERE account_id = ?").run(accountId);
+    })();
   }
 
   async deleteSessionsForAccount(accountId: string, exceptSessionId?: string): Promise<void> {
@@ -1939,13 +2478,16 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   async upsertEpisodeCopies(copies: readonly EpisodeCopy[]): Promise<void> {
     if (copies.length === 0) return;
     const stmt = this.db.prepare(
-      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?) " +
+      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?, ?, ?) " +
         "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
         // Unknown facts (no file ids, no size, no quality) never erase known ones.
         "file_ids = CASE WHEN json_array_length(excluded.file_ids) > 0 THEN excluded.file_ids ELSE episode_copies.file_ids END, " +
+        "subtitle_files = CASE WHEN json_array_length(excluded.file_ids) > 0 AND episode_copies.file_ids <> excluded.file_ids THEN excluded.subtitle_files WHEN json_array_length(excluded.subtitle_files) > 0 THEN excluded.subtitle_files ELSE episode_copies.subtitle_files END, " +
+        "binding_source = CASE WHEN json_array_length(excluded.file_ids) > 0 AND episode_copies.file_ids <> excluded.file_ids THEN excluded.binding_source ELSE COALESCE(excluded.binding_source, episode_copies.binding_source) END, " +
         "size_bytes = COALESCE(excluded.size_bytes, episode_copies.size_bytes), " +
-        "quality = COALESCE(excluded.quality, episode_copies.quality), " +
+        "quality = CASE WHEN episode_copies.run_id = 'virtual_emby_backfill' THEN excluded.quality " +
+        "WHEN json_array_length(episode_copies.file_ids) > 0 AND json_array_length(excluded.file_ids) > 0 AND episode_copies.file_ids <> excluded.file_ids THEN excluded.quality ELSE COALESCE(excluded.quality, episode_copies.quality) END, " +
         "run_id = excluded.run_id, recorded_at = excluded.recorded_at, " +
         // Preserve existing missing_on_drive tombstone when an inventory refresh omits fileStatus
         // for the same physical fileIds; reset only when explicit or when genuinely new fileIds land.
@@ -1974,6 +2516,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           copy.recordedAt,
           explicitStatus,
           explicitVerifiedAt,
+          JSON.stringify(copy.subtitleFiles ?? []),
+          copy.bindingSource ?? null,
           explicitStatus,
           explicitStatus,
           explicitVerifiedAt,
@@ -1982,14 +2526,14 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         );
       }
     });
-    tx();
+    tx.immediate();
   }
 
   async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
     if (copies.length === 0) return 0;
     const stmt = this.db.prepare(
-      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?) " +
+      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?, ?, ?) " +
         "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO NOTHING",
     );
     let inserted = 0;
@@ -2006,6 +2550,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           copy.recordedAt,
           copy.fileStatus ?? null,
           copy.verifiedAt ?? null,
+          JSON.stringify(copy.subtitleFiles ?? []),
+          copy.bindingSource ?? null,
         );
         inserted += Number(res.changes ?? 0);
       }
@@ -2014,64 +2560,70 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return inserted;
   }
 
+  async upsertIndexedEpisodeCopies(copies: readonly EpisodeCopy[]): Promise<number> {
+    if (copies.length === 0) return 0;
+    const stmt = this.db.prepare(
+      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?, ?, ?) " +
+        "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
+        "file_ids = excluded.file_ids, size_bytes = COALESCE(excluded.size_bytes, episode_copies.size_bytes), " +
+        "quality = CASE WHEN episode_copies.run_id = 'virtual_emby_backfill' THEN excluded.quality ELSE COALESCE(excluded.quality, episode_copies.quality) END, " +
+        "subtitle_files = excluded.subtitle_files, binding_source = excluded.binding_source, " +
+        "run_id = excluded.run_id, recorded_at = excluded.recorded_at, verified_at = excluded.verified_at " +
+        "WHERE episode_copies.file_status = 'present' AND json_array_length(episode_copies.file_ids) = 0",
+    );
+    let changed = 0;
+    const tx = this.db.transaction(() => {
+      for (const copy of copies) {
+        const result = stmt.run(copy.trackedSeasonId, copy.episodeCode, copy.storageId, JSON.stringify(copy.fileIds),
+          copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes) ? Math.trunc(copy.sizeBytes) : null,
+          copy.quality, copy.runId, copy.recordedAt, copy.fileStatus ?? null, copy.verifiedAt ?? null,
+          JSON.stringify(copy.subtitleFiles ?? []), copy.bindingSource ?? null);
+        changed += Number(result.changes ?? 0);
+      }
+    });
+    tx.immediate();
+    return changed;
+  }
+
   async markEpisodeCopyFileMissing(input: {
     trackedSeasonId: string;
     episodeCode: string;
     storageId: string;
     fileId: string;
     verifiedAt: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
+    let changed = false;
     this.db.transaction(() => {
-      const row = this.db
-        .prepare(
-          "SELECT file_ids FROM episode_copies WHERE tracked_season_id = ? AND episode_code = ? AND storage_id = ?",
-        )
-        .get(input.trackedSeasonId, input.episodeCode, input.storageId) as { file_ids: string } | undefined;
-      if (row) {
-        let fileIds: string[] = [];
-        try {
-          const parsed: unknown = JSON.parse(row.file_ids);
-          if (Array.isArray(parsed)) fileIds = parsed.map(String);
-        } catch {
-          fileIds = [];
-        }
-        if (fileIds.length > 0 && !fileIds.includes(input.fileId)) {
-          // Ignore stale/mismatched 404 after the copy was refreshed with a different fileId.
-          return;
-        }
-        if (fileIds.length > 1) {
-          const remaining = fileIds.filter((id) => id !== input.fileId);
-          if (remaining.length > 0) {
-            this.db
-              .prepare(
-                "UPDATE episode_copies SET file_ids = ?, verified_at = ? WHERE tracked_season_id = ? AND episode_code = ? AND storage_id = ?",
-              )
-              .run(
-                JSON.stringify(remaining),
-                input.verifiedAt,
-                input.trackedSeasonId,
-                input.episodeCode,
-                input.storageId,
-              );
-            return;
-          }
-        }
-      }
-      this.db
-        .prepare(
-          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-            "VALUES (?, ?, ?, '[]', NULL, NULL, '', ?, 'missing_on_drive', ?) " +
-            "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
-            "file_status = 'missing_on_drive', verified_at = excluded.verified_at",
-        )
-        .run(
-          input.trackedSeasonId,
-          input.episodeCode,
-          input.storageId,
-          input.verifiedAt,
-          input.verifiedAt,
-        );
-    })();
+      const params = [input.trackedSeasonId, input.episodeCode, input.storageId];
+      const state = this.db.prepare("SELECT payload FROM episode_states WHERE tracked_season_id=? AND episode_code=? AND connected_storage_id=?")
+        .get(...params) as { payload: string } | undefined;
+      const row = this.db.prepare("SELECT file_ids, file_status, verified_at, binding_source FROM episode_copies WHERE tracked_season_id=? AND episode_code=? AND storage_id=?")
+        .get(...params) as { file_ids: string; file_status: EpisodeCopyFileStatus; verified_at: string | null;
+          binding_source: NonNullable<EpisodeCopy["bindingSource"]> | null } | undefined;
+      const next = pruneMissingFile(row && { fileIds: JSON.parse(row.file_ids), fileStatus: row.file_status, verifiedAt: row.verified_at,
+        bindingSource: row.binding_source },
+        state && JSON.parse(state.payload), input.fileId);
+      if (!next) return;
+      changed = true;
+      this.db.prepare("INSERT INTO episode_copies (tracked_season_id,episode_code,storage_id,file_ids,file_status,verified_at,recorded_at,run_id) " +
+        "VALUES (?,?,?,?,?,?,?,'') ON CONFLICT (tracked_season_id,episode_code,storage_id) DO UPDATE SET " +
+        "file_ids=excluded.file_ids,file_status=excluded.file_status,verified_at=excluded.verified_at")
+        .run(...params, JSON.stringify(next.fileIds), next.fileStatus, input.verifiedAt, input.verifiedAt);
+    }).immediate();
+    return changed;
+  }
+
+  async verifyCopyStatus(expected: EpisodeCopy, status: EpisodeCopyFileStatus, verifiedAt: string, nextFileIds?: readonly string[]): Promise<boolean> {
+    const ids = nextFileIds?.length ? JSON.stringify([...nextFileIds]) : null;
+    return this.db.prepare(
+      ids
+        ? "UPDATE episode_copies SET file_status=?, verified_at=?, file_ids=? WHERE tracked_season_id=? AND episode_code=? AND storage_id=? " +
+          "AND json(file_ids)=json(?) AND run_id=? AND recorded_at=? AND file_status=? AND verified_at IS ?"
+        : "UPDATE episode_copies SET file_status=?, verified_at=? WHERE tracked_season_id=? AND episode_code=? AND storage_id=? " +
+          "AND json(file_ids)=json(?) AND run_id=? AND recorded_at=? AND file_status=? AND verified_at IS ?",
+    ).run(...(ids ? [status, verifiedAt, ids] : [status, verifiedAt]), expected.trackedSeasonId, expected.episodeCode, expected.storageId, JSON.stringify(expected.fileIds),
+      expected.runId, expected.recordedAt, expected.fileStatus ?? "present", expected.verifiedAt ?? null).changes === 1;
   }
 
   async setEpisodeCopyFileStatus(input: {
@@ -2083,8 +2635,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }): Promise<void> {
     this.db
       .prepare(
-        "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
-          "VALUES (?, ?, ?, '[]', NULL, NULL, '', ?, ?, ?) " +
+        "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source) " +
+          "VALUES (?, ?, ?, '[]', NULL, NULL, '', ?, ?, ?, '[]', NULL) " +
           "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
           "file_status = excluded.file_status, verified_at = excluded.verified_at",
       )
@@ -2101,7 +2653,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   async listEpisodeCopies(trackedSeasonId: string): Promise<EpisodeCopy[]> {
     const rows = this.db
       .prepare(
-        "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
+        "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source " +
           "FROM episode_copies WHERE tracked_season_id = ? ORDER BY episode_code, storage_id",
       )
       .all(trackedSeasonId) as Array<{
@@ -2124,7 +2676,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     const placeholders = trackedSeasonIds.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
-        "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
+        "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at, subtitle_files, binding_source " +
           `FROM episode_copies WHERE tracked_season_id IN (${placeholders}) ORDER BY tracked_season_id, episode_code, storage_id`,
       )
       .all(...trackedSeasonIds) as Array<{
@@ -2145,11 +2697,12 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   async upsertPlaybackProgress(entry: PlaybackProgress): Promise<void> {
     this.db
       .prepare(
-        "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
           "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET " +
           "position_ticks = excluded.position_ticks, duration_ticks = excluded.duration_ticks, " +
-          "played = excluded.played, play_count = excluded.play_count, last_played_at = excluded.last_played_at",
+          "played = excluded.played, play_count = excluded.play_count, last_played_at = excluded.last_played_at, reset_at = " +
+          "CASE WHEN ? THEN excluded.reset_at ELSE playback_progress.reset_at END",
       )
       .run(
         entry.accountId,
@@ -2162,7 +2715,260 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         entry.played ? 1 : 0,
         Math.max(0, Math.trunc(entry.playCount)),
         entry.lastPlayedAt,
+        entry.resetAt ?? null,
+        entry.resetAt !== undefined ? 1 : 0,
       );
+  }
+
+  async commitPlaybackReport(report: PlaybackReportWriteInput): Promise<PlaybackReportResult> {
+    const wkey = normalizePlaybackWriterKey(report.item);
+    const session = playbackReportSessionId(report);
+    return this.db.transaction(() => {
+      const wRow = this.db.prepare(
+        "SELECT account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at " +
+          "FROM playback_writers WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ?",
+      ).get(wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber) as {
+        account_id: string; media_namespace: "movie" | "tv"; tmdb_id: number; season_number: number; episode_number: number;
+        source: "web" | "emby"; session_id: string; generation: number; last_order: number | null;
+        terminal: number; resumed: number; last_receipt_json: string | null; updated_at: string;
+      } | undefined;
+      const writer: PlaybackWriterRecord | null = wRow
+        ? {
+            accountId: wRow.account_id,
+            mediaNamespace: wRow.media_namespace,
+            tmdbId: wRow.tmdb_id,
+            seasonNumber: wRow.season_number,
+            episodeNumber: wRow.episode_number,
+            source: wRow.source,
+            sessionId: wRow.session_id,
+            generation: wRow.generation,
+            lastOrder: wRow.last_order,
+            terminal: Boolean(wRow.terminal),
+            resumed: Boolean(wRow.resumed),
+            lastReceiptJson: wRow.last_receipt_json,
+            updatedAt: wRow.updated_at,
+          }
+        : null;
+      const sRow = session !== undefined
+        ? (this.db.prepare(
+            "SELECT account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, retired, updated_at " +
+              "FROM playback_writer_sessions WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ? AND source = ? AND session_id = ?",
+          ).get(wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber, report.source, session) as {
+            account_id: string; media_namespace: "movie" | "tv"; tmdb_id: number; season_number: number; episode_number: number;
+            source: "web" | "emby"; session_id: string; generation: number; last_order: number | null;
+            terminal: number; resumed: number; retired: number; updated_at: string;
+          } | undefined)
+        : undefined;
+      const sessionState: PlaybackWriterSessionRecord | null = sRow
+        ? {
+            accountId: sRow.account_id,
+            mediaNamespace: sRow.media_namespace,
+            tmdbId: sRow.tmdb_id,
+            seasonNumber: sRow.season_number,
+            episodeNumber: sRow.episode_number,
+            source: sRow.source,
+            sessionId: sRow.session_id,
+            generation: sRow.generation,
+            lastOrder: sRow.last_order,
+            terminal: Boolean(sRow.terminal),
+            resumed: Boolean(sRow.resumed),
+            retired: Boolean(sRow.retired),
+            updatedAt: sRow.updated_at,
+          }
+        : null;
+      const pRow = this.db.prepare(
+        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
+          "FROM playback_progress WHERE account_id = ? AND tmdb_id = ? AND media_type = ? AND season_number = ? AND episode_number = ?",
+      ).get(report.item.accountId, wkey.tmdbId, report.item.mediaType, wkey.seasonNumber, wkey.episodeNumber) as SqlitePlaybackProgressRow | undefined;
+      const existing = pRow ? mapSqlitePlaybackProgressRow(pRow) : null;
+      const decision = evaluatePlaybackReportDecision({ report, existing, writer, sessionState });
+      if (decision.upsertRow) {
+        const entry = decision.upsertRow;
+        this.db.prepare(
+          "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+            "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET " +
+            "position_ticks = excluded.position_ticks, duration_ticks = excluded.duration_ticks, " +
+            "played = excluded.played, play_count = excluded.play_count, last_played_at = excluded.last_played_at, reset_at = " +
+            "CASE WHEN ? THEN excluded.reset_at ELSE playback_progress.reset_at END",
+        ).run(
+          entry.accountId,
+          Math.trunc(entry.tmdbId),
+          entry.mediaType,
+          Math.trunc(entry.seasonNumber),
+          Math.trunc(entry.episodeNumber),
+          Math.max(0, Math.trunc(entry.positionTicks)),
+          Math.max(0, Math.trunc(entry.durationTicks)),
+          entry.played ? 1 : 0,
+          Math.max(0, Math.trunc(entry.playCount)),
+          entry.lastPlayedAt,
+          entry.resetAt ?? null,
+          entry.resetAt !== undefined ? 1 : 0,
+        );
+      }
+      if (decision.retirePendingSessions) {
+        this.db.prepare(
+          "UPDATE playback_writer_sessions SET retired = 1, updated_at = ? " +
+            "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ? " +
+            "AND retired = 0 AND generation = 0",
+        ).run(
+          report.now,
+          wkey.accountId,
+          wkey.mediaNamespace,
+          wkey.tmdbId,
+          wkey.seasonNumber,
+          wkey.episodeNumber,
+        );
+      }
+      for (const s of [decision.retiredSession, decision.nextSession]) {
+        if (!s) continue;
+        this.db.prepare(
+          "INSERT INTO playback_writer_sessions (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, retired, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id) DO UPDATE SET " +
+            "generation = excluded.generation, last_order = excluded.last_order, terminal = excluded.terminal, resumed = excluded.resumed, retired = excluded.retired, updated_at = excluded.updated_at",
+        ).run(s.accountId, s.mediaNamespace, s.tmdbId, s.seasonNumber, s.episodeNumber, s.source, s.sessionId, s.generation, s.lastOrder, s.terminal ? 1 : 0, s.resumed ? 1 : 0, s.retired ? 1 : 0, s.updatedAt);
+      }
+      if (decision.nextWriter) {
+        const w = decision.nextWriter;
+        this.db.prepare(
+          "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+            "source = excluded.source, session_id = excluded.session_id, generation = excluded.generation, last_order = excluded.last_order, " +
+            "terminal = excluded.terminal, resumed = excluded.resumed, last_receipt_json = excluded.last_receipt_json, updated_at = excluded.updated_at",
+        ).run(w.accountId, w.mediaNamespace, w.tmdbId, w.seasonNumber, w.episodeNumber, w.source, w.sessionId, w.generation, w.lastOrder, w.terminal ? 1 : 0, w.resumed ? 1 : 0, w.lastReceiptJson, w.updatedAt);
+      }
+      return decision.result;
+    }).immediate();
+  }
+
+  async invalidatePlaybackWriters(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    seasonNumber?: number;
+    episodeNumber?: number;
+    now: string;
+  }): Promise<void> {
+    const isMovie = input.mediaType === "movie";
+    const ns = isMovie ? "movie" : "tv";
+    const tmdbId = Math.trunc(input.tmdbId);
+    const sNum = isMovie ? 1 : input.seasonNumber === undefined ? undefined : Math.trunc(input.seasonNumber);
+    const eNum = isMovie ? 1 : input.episodeNumber === undefined ? undefined : Math.trunc(input.episodeNumber);
+    const clauses = ["account_id = ?", "media_namespace = ?", "tmdb_id = ?"];
+    const filterParams: Array<string | number> = [input.accountId, ns, tmdbId];
+    if (sNum !== undefined) {
+      clauses.push("season_number = ?");
+      filterParams.push(sNum);
+    }
+    if (eNum !== undefined) {
+      clauses.push("episode_number = ?");
+      filterParams.push(eNum);
+    }
+    const whereSql = clauses.join(" AND ");
+    this.db.transaction(() => {
+      if (sNum !== undefined && eNum !== undefined) {
+        this.db.prepare(
+          `UPDATE playback_writer_sessions SET retired = 1, updated_at = ? WHERE ${whereSql} AND retired = 0`,
+        ).run(input.now, ...filterParams);
+        this.db.prepare(
+          "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, 'web', '', 1, NULL, 1, 0, NULL, ?) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+            "session_id = '', generation = playback_writers.generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = excluded.updated_at",
+        ).run(input.accountId, ns, tmdbId, sNum, eNum, input.now);
+      } else {
+        this.db.prepare(
+          `UPDATE playback_writer_sessions SET retired = 1, updated_at = ? WHERE ${whereSql} AND retired = 0`,
+        ).run(input.now, ...filterParams);
+        this.db.prepare(
+          `UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = ? WHERE ${whereSql}`,
+        ).run(input.now, ...filterParams);
+      }
+    }).immediate();
+  }
+
+  async markTitlePlaybackProgress(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    played: boolean;
+    targets?: ReadonlyArray<{ seasonNumber: number; episodeNumber: number }>;
+    now: string;
+  }): Promise<{ changed: boolean }> {
+    const tmdbId = Math.trunc(input.tmdbId);
+    const isMovie = input.mediaType === "movie";
+    const ns = isMovie ? "movie" : "tv";
+    let changed = false;
+    this.db.transaction(() => {
+      const existingRows = (this.db.prepare(
+        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
+          `FROM playback_progress WHERE account_id = ? AND tmdb_id = ? AND ${isMovie ? "media_type = 'movie'" : "media_type != 'movie'"}`,
+      ).all(input.accountId, tmdbId) as SqlitePlaybackProgressRow[]).map(mapSqlitePlaybackProgressRow);
+
+      if (!input.played) {
+        for (const row of existingRows) {
+          if (!row.played && row.positionTicks === 0 && !row.lastPlayedAt) continue;
+          changed = true;
+          this.db.prepare(
+            "UPDATE playback_progress SET position_ticks = 0, played = 0, last_played_at = ? " +
+              "WHERE account_id = ? AND tmdb_id = ? AND media_type = ? AND season_number = ? AND episode_number = ?",
+          ).run(input.now, input.accountId, tmdbId, row.mediaType, row.seasonNumber, row.episodeNumber);
+        }
+        this.db.prepare(
+          "UPDATE playback_writer_sessions SET retired = 1, updated_at = ? " +
+            "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND retired = 0",
+        ).run(input.now, input.accountId, ns, tmdbId);
+        this.db.prepare(
+          "UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = ? " +
+            "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ?",
+        ).run(input.now, input.accountId, ns, tmdbId);
+        return;
+      }
+
+      const targets = isMovie
+        ? [{ seasonNumber: 1, episodeNumber: 1 }]
+        : input.targets && input.targets.length > 0
+          ? input.targets
+          : [{ seasonNumber: 1, episodeNumber: 1 }];
+      const existingMap = new Map(existingRows.map((r) => [`${r.seasonNumber}:${r.episodeNumber}`, r]));
+      const touched = new Set<string>();
+      for (const t of targets) {
+        const sNum = Math.trunc(t.seasonNumber);
+        const eNum = Math.trunc(t.episodeNumber);
+        const prev = existingMap.get(`${sNum}:${eNum}`);
+        changed = true;
+        this.db.prepare(
+          "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at) " +
+            "VALUES (?, ?, ?, ?, ?, 0, ?, 1, ?, ?, NULL) " +
+            "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET " +
+            "position_ticks = 0, duration_ticks = excluded.duration_ticks, played = 1, play_count = excluded.play_count, last_played_at = excluded.last_played_at",
+        ).run(input.accountId, tmdbId, input.mediaType, sNum, eNum, prev?.durationTicks ?? 0, prev?.played ? prev.playCount : (prev?.playCount ?? 0) + 1, input.now);
+        this.db.prepare(
+          "INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number, source, session_id, generation, last_order, terminal, resumed, last_receipt_json, updated_at) " +
+            "VALUES (?, ?, ?, ?, ?, 'web', '', 1, NULL, 1, 0, NULL, ?) " +
+            "ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET " +
+            "session_id = '', generation = playback_writers.generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = excluded.updated_at",
+        ).run(input.accountId, ns, tmdbId, sNum, eNum, input.now);
+        touched.add(`${sNum}:${eNum}`);
+      }
+      this.db.prepare(
+        "UPDATE playback_writer_sessions SET retired = 1, updated_at = ? " +
+          "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND retired = 0",
+      ).run(input.now, input.accountId, ns, tmdbId);
+      const otherWriters = this.db.prepare(
+        "SELECT season_number, episode_number FROM playback_writers WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ?",
+      ).all(input.accountId, ns, tmdbId) as Array<{ season_number: number; episode_number: number }>;
+      for (const w of otherWriters) {
+        if (touched.has(`${w.season_number}:${w.episode_number}`)) continue;
+        this.db.prepare(
+          "UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = ? " +
+            "WHERE account_id = ? AND media_namespace = ? AND tmdb_id = ? AND season_number = ? AND episode_number = ?",
+        ).run(input.now, input.accountId, ns, tmdbId, w.season_number, w.episode_number);
+      }
+    }).immediate();
+    return { changed };
   }
 
   async getPlaybackProgress(input: {
@@ -2174,7 +2980,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }): Promise<PlaybackProgress | null> {
     const row = this.db
       .prepare(
-        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at " +
+        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
           "FROM playback_progress WHERE account_id = ? AND tmdb_id = ? AND media_type = ? AND season_number = ? AND episode_number = ?",
       )
       .get(
@@ -2203,7 +3009,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     }
     const rows = this.db
       .prepare(
-        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at " +
+        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at, reset_at " +
           `FROM playback_progress WHERE ${clauses.join(" AND ")} ORDER BY last_played_at DESC`,
       )
       .all(...params) as SqlitePlaybackProgressRow[];
@@ -2311,6 +3117,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       );
   }
 
+  async listAllLocalSubtitles(accountId: string): Promise<LocalSubtitle[]> {
+    return (this.db.prepare("SELECT * FROM local_subtitles WHERE account_id = ? ORDER BY created_at ASC, id ASC")
+      .all(accountId) as SqliteLocalSubtitleRow[]).map(mapSqliteLocalSubtitleRow);
+  }
+
   async getLocalSubtitleById(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
     const row = this.db
       .prepare(
@@ -2331,6 +3142,26 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     if (!row) return null;
     this.db.prepare("DELETE FROM local_subtitles WHERE account_id = ? AND id = ?").run(input.accountId, input.id);
     return mapSqliteLocalSubtitleRow(row);
+  }
+
+  async listTitlesMissingGenreIndex(accountId: string): Promise<GenreIndexTarget[]> {
+    return this.db.prepare(`
+      SELECT t.id, json_extract(t.payload, '$.type') AS type, json_extract(t.payload, '$.tmdbId') AS tmdbId
+      FROM media_titles t WHERE json_type(t.payload, '$.genres') IS NULL AND t.id IN (
+        SELECT media_title_id FROM tracked_seasons WHERE account_id = ? AND id NOT LIKE 'staging-janitor%'
+      ) ORDER BY t.id`).all(accountId) as GenreIndexTarget[];
+  }
+
+  async compareAndSetTitleGenres(input: GenreIndexFill): Promise<boolean> {
+    const genres = normalizeGenreIds(input.genres);
+    if (!genres) return false;
+    return this.db.prepare(`
+      UPDATE media_titles SET payload = json_set(payload, '$.genres', json(?)) WHERE id = ?
+        AND json_extract(payload, '$.type') = ? AND json_extract(payload, '$.tmdbId') = ?
+        AND json_type(payload, '$.genres') IS NULL AND EXISTS (
+          SELECT 1 FROM tracked_seasons s WHERE s.media_title_id = media_titles.id AND s.account_id = ?
+            AND s.id NOT LIKE 'staging-janitor%'
+        )`).run(JSON.stringify(genres), input.id, input.type, input.tmdbId, input.accountId).changes === 1;
   }
 
   async getTmdbEnrichment(input: {
@@ -2394,7 +3225,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         const rows = this.db
           .prepare(
             `SELECT tmdb_kind, tmdb_id, season_number, ` +
-              `CASE WHEN json_valid(payload) = 1 AND json_type(payload, '$.status') = 'text' THEN json_extract(payload, '$.status') ELSE NULL END AS status, fetched_at ` +
+              `CASE WHEN json_valid(payload) AND json_type(payload, '$.genreIds') = 'array' THEN json_extract(payload, '$.genreIds') END AS genre_ids, ` +
+              `CASE WHEN json_valid(payload) = 1 AND json_type(payload, '$.status') = 'text' THEN json_extract(payload, '$.status') ELSE NULL END AS status, CASE WHEN json_valid(payload) THEN json_type(payload, '$.lastEpisodeToAir') IS NOT NULL ELSE 0 END AS broadcast_checked, fetched_at ` +
               `FROM tmdb_enrichment_cache WHERE tmdb_kind = ? AND tmdb_id IN (${placeholders}) AND ` +
               `CASE WHEN json_valid(payload) = 1 THEN (` +
               `(season_number = 0 AND json_type(payload, '$.genres') = 'array' AND json_type(payload, '$.studios') = 'array' AND json_type(payload, '$.people') = 'array' AND (json_type(payload, '$.status') IS NULL OR json_type(payload, '$.status') = 'text')) ` +
@@ -2406,6 +3238,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           tmdb_id: number;
           season_number: number;
           status: string | null;
+          broadcast_checked: number;
+          genre_ids: string | null;
           fetched_at: string;
         }>;
         for (const row of rows) {
@@ -2413,11 +3247,14 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           const tmdbId = Number(row.tmdb_id);
           const seasonNumber = Number(row.season_number);
           if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) continue;
+          const genreIds = seasonNumber === 0 && row.genre_ids && normalizeGenreIds(JSON.parse(row.genre_ids));
           out.push({
+            ...(genreIds ? { genreIds } : {}),
             tmdbKind: row.tmdb_kind,
             tmdbId,
             seasonNumber,
             ...(typeof row.status === "string" && row.status ? { status: row.status } : {}),
+            ...(row.broadcast_checked ? { broadcastChecked: true } : {}),
             fetchedAt: String(row.fetched_at),
           });
         }
@@ -2440,6 +3277,446 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       .run(record.tmdbKind, Math.trunc(record.tmdbId), seasonNumber, JSON.stringify(payload), record.fetchedAt);
   }
 
+  async appendMuseMessage(entry: MuseMessageRecord): Promise<void> {
+    if (entry.role !== "user" && entry.role !== "assistant") {
+      throw new Error(`Invalid Muse message role: ${String(entry.role)}`);
+    }
+    if (entry.channel !== "web" && entry.channel !== "telegram" && entry.channel !== "wechat") {
+      throw new Error(`Invalid Muse message channel: ${String(entry.channel)}`);
+    }
+    this.db
+      .prepare(
+        "INSERT INTO muse_messages (id, account_id, role, parts_json, channel, created_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT (id) DO UPDATE SET parts_json = excluded.parts_json, channel = excluded.channel " +
+          "WHERE muse_messages.account_id = excluded.account_id AND muse_messages.role = excluded.role",
+      )
+      .run(entry.id, entry.accountId, entry.role, entry.partsJson, entry.channel, entry.createdAt);
+  }
+
+  async getMuseMessageById(accountId: string, messageId: string): Promise<MuseMessageRecord | null> {
+    type Row = {
+      id: string;
+      account_id: string;
+      role: string;
+      parts_json: string;
+      channel: string;
+      created_at: string;
+    };
+    const row = this.db
+      .prepare(
+        `SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages ` +
+          `WHERE id = ? AND account_id = ? AND ${MUSE_VALID_SQL_PREDICATE}`,
+      )
+      .get(messageId, accountId) as Row | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      accountId: row.account_id,
+      role: row.role as MuseMessageRecord["role"],
+      partsJson: row.parts_json,
+      channel: row.channel as MuseMessageRecord["channel"],
+      createdAt: row.created_at,
+    };
+  }
+
+  async findMuseMessageByToolCallId(accountId: string, toolCallId: string): Promise<MuseMessageRecord | null> {
+    type Row = {
+      id: string;
+      account_id: string;
+      role: string;
+      parts_json: string;
+      channel: string;
+      created_at: string;
+    };
+    const rows = this.db
+      .prepare(
+        `SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages ` +
+          `WHERE account_id = ? AND role = 'assistant' AND ${MUSE_VALID_SQL_PREDICATE} AND instr(parts_json, ?) > 0 ` +
+          `ORDER BY created_at DESC, id DESC`,
+      )
+      .all(accountId, toolCallId) as Row[];
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.parts_json) as unknown;
+        if (
+          Array.isArray(parsed) &&
+          parsed.some((p) => p && typeof p === "object" && (p as { toolCallId?: unknown }).toolCallId === toolCallId)
+        ) {
+          return {
+            id: row.id,
+            accountId: row.account_id,
+            role: row.role as MuseMessageRecord["role"],
+            partsJson: row.parts_json,
+            channel: row.channel as MuseMessageRecord["channel"],
+            createdAt: row.created_at,
+          };
+        }
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  async compareAndUpdateMuseMessageParts(
+    accountId: string,
+    messageId: string,
+    expectedPartsJson: string,
+    nextPartsJson: string,
+  ): Promise<boolean> {
+    const info = this.db
+      .prepare(
+        "UPDATE muse_messages SET parts_json = ? WHERE id = ? AND account_id = ? AND parts_json = ?",
+      )
+      .run(nextPartsJson, messageId, accountId, expectedPartsJson);
+    return info.changes > 0;
+  }
+
+  async listMuseMessages(
+    accountId: string,
+    options?: {
+      limit?: number;
+      after?: { createdAt: string; id: string };
+      before?: { createdAt: string; id: string };
+    },
+  ): Promise<MuseMessageRecord[]> {
+    const rawLimit = options?.limit;
+    const limit = Math.max(
+      1,
+      Math.min(500, typeof rawLimit === "number" && Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 60),
+    );
+    type Row = {
+      id: string;
+      account_id: string;
+      role: string;
+      parts_json: string;
+      channel: string;
+      created_at: string;
+    };
+    const validPredicate = MUSE_VALID_SQL_PREDICATE;
+    let rows: Row[];
+    if (options?.after) {
+      rows = this.db
+        .prepare(
+          "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
+            `WHERE account_id = ? AND ${validPredicate} AND (created_at > ? OR (created_at = ? AND id > ?)) ` +
+            "ORDER BY created_at ASC, id ASC LIMIT ?",
+        )
+        .all(accountId, options.after.createdAt, options.after.createdAt, options.after.id, limit) as Row[];
+    } else if (options?.before) {
+      rows = this.db
+        .prepare(
+          "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
+            "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
+            `WHERE account_id = ? AND ${validPredicate} AND (created_at < ? OR (created_at = ? AND id < ?)) ` +
+            "ORDER BY created_at DESC, id DESC LIMIT ?" +
+            ") ORDER BY created_at ASC, id ASC",
+        )
+        .all(accountId, options.before.createdAt, options.before.createdAt, options.before.id, limit) as Row[];
+    } else {
+      rows = this.db
+        .prepare(
+          "SELECT id, account_id, role, parts_json, channel, created_at FROM (" +
+            "SELECT id, account_id, role, parts_json, channel, created_at FROM muse_messages " +
+            `WHERE account_id = ? AND ${validPredicate} ORDER BY created_at DESC, id DESC LIMIT ?` +
+            ") ORDER BY created_at ASC, id ASC",
+        )
+        .all(accountId, limit) as Row[];
+    }
+    const out: MuseMessageRecord[] = [];
+    for (const row of rows) {
+      if (row.role !== "user" && row.role !== "assistant") continue;
+      if (row.channel !== "web" && row.channel !== "telegram" && row.channel !== "wechat") continue;
+      out.push({
+        id: String(row.id),
+        accountId: String(row.account_id),
+        role: row.role,
+        partsJson: String(row.parts_json),
+        channel: row.channel as MuseChannel,
+        createdAt: String(row.created_at),
+      });
+    }
+    return out;
+  }
+
+  async searchMuseMessages(
+    accountId: string,
+    query: string,
+    options?: { excludeMessageIds?: readonly string[]; limit?: number },
+  ): Promise<MuseMessageSearchHit[]> {
+    if (!accountId || accountId === "acct_unauthenticated") return [];
+    const tokens = parseMuseSearchTokens(query);
+    if (tokens.length === 0) return [];
+
+    const limit = Math.min(20, Math.max(1, Math.floor(options?.limit ?? 8)));
+    const excludeIds = (options?.excludeMessageIds ?? []).filter(Boolean).slice(0, 200);
+    const excludeSet = new Set(excludeIds);
+    const params: unknown[] = [accountId];
+    const whereClauses = [`account_id = ?`, MUSE_VALID_SQL_PREDICATE];
+
+    if (excludeIds.length > 0) {
+      whereClauses.push(`id NOT IN (${excludeIds.map(() => "?").join(", ")})`);
+      params.push(...excludeIds);
+    }
+    for (const tok of tokens) {
+      const lower = tok.toLowerCase();
+      const upper = tok.toUpperCase();
+      if (lower !== upper && !/^[\x00-\x7f]*$/.test(tok)) {
+        whereClauses.push(`(parts_json LIKE ? ESCAPE '\\' OR parts_json LIKE ? ESCAPE '\\')`);
+        params.push(`%${escapeSqlLike(lower)}%`, `%${escapeSqlLike(upper)}%`);
+      } else {
+        whereClauses.push(`parts_json LIKE ? ESCAPE '\\'`);
+        params.push(`%${escapeSqlLike(tok)}%`);
+      }
+    }
+    const scanCap = Math.min(200, Math.max(48, limit * 8));
+    params.push(scanCap);
+
+    const rows = this.db
+      .prepare(
+        `SELECT id, role, parts_json, created_at FROM muse_messages ` +
+          `WHERE ${whereClauses.join(" AND ")} ` +
+          `ORDER BY created_at DESC, id DESC LIMIT ?`,
+      )
+      .all(...params) as Array<{
+      id: string;
+      role: string;
+      parts_json: string;
+      created_at: string;
+    }>;
+
+    const hits: MuseMessageSearchHit[] = [];
+    for (const row of rows) {
+      if (row.role !== "user" && row.role !== "assistant") continue;
+      if (excludeSet.has(row.id)) continue;
+      const text = extractSearchableMuseMessageText(String(row.parts_json));
+      if (!matchesMuseSearchTokens(text, tokens)) continue;
+      hits.push({
+        id: String(row.id),
+        role: row.role,
+        snippet: buildMuseMessageSearchSnippet(text, tokens, 240),
+        createdAt: String(row.created_at),
+      });
+      if (hits.length >= limit) break;
+    }
+    return hits;
+  }
+
+  async deleteMuseMessage(accountId: string, messageId: string): Promise<void> {
+    this.db
+      .prepare("DELETE FROM muse_messages WHERE account_id = ? AND id = ?")
+      .run(accountId, messageId);
+  }
+
+  async clearMuseMessages(accountId: string): Promise<void> {
+    const tx = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM muse_messages WHERE account_id = ?").run(accountId);
+      this.db.prepare("DELETE FROM muse_threads WHERE account_id = ?").run(accountId);
+      const row = this.db
+        .prepare("SELECT value FROM account_settings WHERE account_id = ? AND key = ?")
+        .get(accountId, MUSE_THREAD_EPOCH_SETTING_KEY) as { value: string } | undefined;
+      const nextEpoch = String((Number(row?.value) || 0) + 1);
+      this.db
+        .prepare(
+          "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
+        )
+        .run(accountId, MUSE_THREAD_EPOCH_SETTING_KEY, nextEpoch);
+    });
+    tx.immediate();
+  }
+
+  async getMuseThread(accountId: string): Promise<MuseThreadRecord | null> {
+    const row = this.db
+      .prepare(
+        "SELECT account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at FROM muse_threads WHERE account_id = ?",
+      )
+      .get(accountId) as
+      | {
+          account_id: string;
+          summary: string;
+          compacted_through_id: string;
+          compacted_through_created_at: string;
+          last_prompt_tokens: number;
+          compacted_count: number;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      accountId: String(row.account_id),
+      summary: String(row.summary),
+      compactedThroughId: String(row.compacted_through_id),
+      ...(row.compacted_through_created_at
+        ? { compactedThroughCreatedAt: String(row.compacted_through_created_at) }
+        : {}),
+      ...(Number(row.last_prompt_tokens) > 0
+        ? { lastPromptTokens: Number(row.last_prompt_tokens) }
+        : {}),
+      compactedCount: Number(row.compacted_count) || 0,
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  async upsertMuseThread(entry: MuseThreadRecord): Promise<void> {
+    this.db
+      .prepare(
+        "INSERT INTO muse_threads (account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT (account_id) DO UPDATE SET summary = excluded.summary, compacted_through_id = excluded.compacted_through_id, compacted_through_created_at = excluded.compacted_through_created_at, last_prompt_tokens = excluded.last_prompt_tokens, compacted_count = excluded.compacted_count, updated_at = excluded.updated_at",
+      )
+      .run(
+        entry.accountId,
+        entry.summary,
+        entry.compactedThroughId,
+        entry.compactedThroughCreatedAt ?? "",
+        entry.lastPromptTokens ?? 0,
+        entry.compactedCount,
+        entry.updatedAt,
+      );
+  }
+
+  async compareAndUpsertMuseThread(
+    entry: MuseThreadRecord,
+    expectedCompactedThroughId: string | null,
+    expectedEpoch?: string | null,
+  ): Promise<boolean> {
+    const tx = this.db.transaction(() => {
+      if (expectedEpoch !== undefined) {
+        const epochRow = this.db
+          .prepare("SELECT value FROM account_settings WHERE account_id = ? AND key = ?")
+          .get(entry.accountId, MUSE_THREAD_EPOCH_SETTING_KEY) as { value: string } | undefined;
+        const currentRaw = epochRow?.value ?? null;
+        const normCurrent = currentRaw && currentRaw !== "0" ? currentRaw : "0";
+        const normExpected = expectedEpoch && expectedEpoch !== "0" ? expectedEpoch : "0";
+        if (normCurrent !== normExpected) return false;
+      }
+      if (expectedCompactedThroughId === null) {
+        const res = this.db
+          .prepare(
+            "INSERT INTO muse_threads (account_id, summary, compacted_through_id, compacted_through_created_at, last_prompt_tokens, compacted_count, updated_at) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account_id) DO NOTHING",
+          )
+          .run(
+            entry.accountId,
+            entry.summary,
+            entry.compactedThroughId,
+            entry.compactedThroughCreatedAt ?? "",
+            entry.lastPromptTokens ?? 0,
+            entry.compactedCount,
+            entry.updatedAt,
+          );
+        return Number(res.changes ?? 0) === 1;
+      }
+      const res = this.db
+        .prepare(
+          "UPDATE muse_threads SET summary = ?, compacted_through_id = ?, compacted_through_created_at = ?, last_prompt_tokens = ?, compacted_count = ?, updated_at = ? " +
+            "WHERE account_id = ? AND compacted_through_id = ?",
+        )
+        .run(
+          entry.summary,
+          entry.compactedThroughId,
+          entry.compactedThroughCreatedAt ?? "",
+          entry.lastPromptTokens ?? 0,
+          entry.compactedCount,
+          entry.updatedAt,
+          entry.accountId,
+          expectedCompactedThroughId,
+        );
+      return Number(res.changes ?? 0) === 1;
+    });
+    return tx.immediate();
+  }
+
+  async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {
+    this.db
+      .prepare(
+        "INSERT INTO muse_spaces (id, account_id, slug, title, kind, spec_json, pinned, status, updated_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT (account_id, slug) DO UPDATE SET " +
+          "title = excluded.title, kind = excluded.kind, spec_json = excluded.spec_json, " +
+          "pinned = excluded.pinned, status = excluded.status, updated_at = excluded.updated_at",
+      )
+      .run(
+        entry.id,
+        entry.accountId,
+        entry.slug,
+        entry.title,
+        entry.kind,
+        entry.specJson,
+        entry.pinned ? 1 : 0,
+        entry.status,
+        entry.updatedAt,
+      );
+  }
+
+  async listMuseSpaces(accountId: string): Promise<MuseSpaceRecord[]> {
+    const rows = this.db
+      .prepare(
+        "SELECT id, account_id, slug, title, kind, spec_json, pinned, status, updated_at " +
+          "FROM muse_spaces WHERE account_id = ? ORDER BY pinned DESC, updated_at DESC",
+      )
+      .all(accountId) as Array<{
+      id: string;
+      account_id: string;
+      slug: string;
+      title: string;
+      kind: string;
+      spec_json: string;
+      pinned: number;
+      status: string;
+      updated_at: string;
+    }>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      accountId: String(row.account_id),
+      slug: String(row.slug),
+      title: String(row.title),
+      kind: normalizeMuseSpaceKind(row.kind),
+      specJson: String(row.spec_json),
+      pinned: Boolean(row.pinned),
+      status: row.status === "archived" ? "archived" : "active",
+      updatedAt: String(row.updated_at),
+    }));
+  }
+
+  async deleteMuseSpace(accountId: string, slug: string): Promise<void> {
+    this.db.prepare("DELETE FROM muse_spaces WHERE account_id = ? AND slug = ?").run(accountId, slug);
+  }
+
+  async upsertUserMemory(entry: UserMemoryRecord): Promise<void> {
+    this.db
+      .prepare(
+        "INSERT INTO user_memories (id, account_id, key, content, updated_at) " +
+          "VALUES (?, ?, ?, ?, ?) " +
+          "ON CONFLICT (account_id, key) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
+      )
+      .run(entry.id, entry.accountId, entry.key, entry.content, entry.updatedAt);
+  }
+
+  async listUserMemories(accountId: string): Promise<UserMemoryRecord[]> {
+    const rows = this.db
+      .prepare("SELECT id, account_id, key, content, updated_at FROM user_memories WHERE account_id = ? ORDER BY updated_at DESC")
+      .all(accountId) as Array<{
+      id: string;
+      account_id: string;
+      key: string;
+      content: string;
+      updated_at: string;
+    }>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      accountId: String(row.account_id),
+      key: String(row.key),
+      content: String(row.content),
+      updatedAt: String(row.updated_at),
+    }));
+  }
+
+  async deleteUserMemory(accountId: string, key: string): Promise<void> {
+    this.db.prepare("DELETE FROM user_memories WHERE account_id = ? AND key = ?").run(accountId, key);
+  }
+
   async obtainedEpisodesForSeason(
     trackedSeasonId: string,
     accountId: string = DEFAULT_ACCOUNT_ID,
@@ -2450,7 +3727,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         "SELECT e.connected_storage_id AS connected_storage_id, e.payload AS payload " +
           "FROM episode_states e " +
           "JOIN tracked_seasons ts ON e.tracked_season_id = ts.id AND e.connected_storage_id = ts.connected_storage_id " +
-          "WHERE e.tracked_season_id = ? AND ts.account_id = ?",
+          "WHERE e.tracked_season_id = ? AND ts.account_id = ? " +
+          "ORDER BY CAST(json_extract(ts.payload, '$.latestAiredEpisode') AS INTEGER) DESC, e.connected_storage_id",
       )
       .all(trackedSeasonId, accountId) as Array<{
       connected_storage_id: string;
@@ -2579,6 +3857,24 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     })();
   }
 
+  async listCuePosterPaths(accountId: string) {
+    const rows = this.db.prepare(`
+      SELECT DISTINCT json_extract(t.payload, '$.posterPath') AS path FROM media_titles t
+      JOIN tracked_seasons s ON s.media_title_id = t.id
+      WHERE s.account_id = ? AND s.id NOT LIKE 'staging-janitor%' AND json_extract(t.payload, '$.posterPath') <> ''
+      ORDER BY path LIMIT ?`).all(accountId, CUE_POSTER_PREVIEW_LIMIT) as { path: string }[];
+    return rows.map(row => row.path);
+  }
+
+  async listAgentMemoryWorks(accountId: string) {
+    return this.db.prepare(`
+      SELECT m.title_key AS key, json_extract(t.payload, '$.title') AS title, count(*) AS count
+      FROM agent_memories m LEFT JOIN media_titles t ON t.id = m.title_key
+      WHERE m.account_id = ? AND m.scope = 'title'
+      GROUP BY m.title_key ORDER BY max(m.updated_at) DESC, m.title_key`).all(accountId) as
+      { key: string; title: string | null; count: number }[];
+  }
+
   async getMediaTitleName(titleKey: string): Promise<string | null> {
     const row = this.db.prepare("SELECT payload FROM media_titles WHERE id = ?").get(titleKey) as { payload: string } | undefined;
     if (!row) return null;
@@ -2616,20 +3912,31 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
   // ---- user requests (see user-requests.ts)
   async createUserMessage(input: Parameters<UserRequestStore["createUserMessage"]>[0]): Promise<UserMessage> {
-    const id = `msg_${globalThis.crypto.randomUUID()}`;
+    const id = input.id?.trim() || `msg_${globalThis.crypto.randomUUID()}`;
     // INSERT … VALUES (…, EXISTS (…), …): the "is another message of this work
     // processing?" read happens inside the INSERT; SQLite has a single writer, so no
     // claim can land between that read and the write.
     this.db
       .prepare(
         "INSERT INTO user_messages (id, account_id, drive, title_key, body, episode_tags, status, urgent, run_id, reply, created_at, updated_at, processed_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, 'pending', EXISTS (SELECT 1 FROM user_messages WHERE account_id = ? AND drive = ? AND title_key = ? AND status = 'processing'), NULL, NULL, ?, ?, NULL)",
+          "VALUES (?, ?, ?, ?, ?, ?, 'pending', EXISTS (SELECT 1 FROM user_messages WHERE account_id = ? AND drive = ? AND title_key = ? AND status = 'processing'), NULL, NULL, ?, ?, NULL) " +
+          "ON CONFLICT (id) DO NOTHING",
       )
       .run(
         id, input.accountId, input.drive, input.titleKey, input.body, JSON.stringify(input.episodeTags),
         input.accountId, input.drive, input.titleKey, input.now, input.now,
       );
-    return userMessageFromRow(this.db.prepare("SELECT * FROM user_messages WHERE id = ?").get(id) as UserMessageRow);
+    const message = await this.getUserMessage({ accountId: input.accountId, id });
+    if (!message || message.drive !== input.drive || message.titleKey !== input.titleKey) {
+      throw new Error("User message ID is unavailable");
+    }
+    return message;
+  }
+
+  async getUserMessage(input: Parameters<UserRequestStore["getUserMessage"]>[0]): Promise<UserMessage | null> {
+    const row = this.db.prepare("SELECT * FROM user_messages WHERE id = ? AND account_id = ?")
+      .get(input.id, input.accountId) as UserMessageRow | undefined;
+    return row ? userMessageFromRow(row) : null;
   }
 
   async listUserMessages(scope: UserMessageScope): Promise<UserMessage[]> {
@@ -2880,13 +4187,13 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return out;
   }
 
-  async listDeadLinkKeys(options?: { now?: string }): Promise<string[]> {
+  async listDeadLinkKeys(options?: { now?: string; permanentOnly?: boolean }): Promise<string[]> {
     // Permanent deaths (expires_at NULL) always filter; soft ones only until their
     // own expiry (so an unresolvable magnet's longer TTL is honored per-record).
     const now = options?.now ?? new Date().toISOString();
     const rows = this.db
       .prepare("SELECT key FROM dead_links WHERE expires_at IS NULL OR expires_at > ?")
-      .all(now) as { key: string }[];
+      .all(options?.permanentOnly ? null : now) as { key: string }[];
     return rows.map((row) => String(row.key));
   }
 }
@@ -2902,6 +4209,8 @@ interface SqliteEpisodeCopyRow {
   recorded_at: string;
   file_status: string | null;
   verified_at: string | null;
+  subtitle_files?: string | null;
+  binding_source?: string | null;
 }
 
 function mapSqliteEpisodeCopyRow(row: SqliteEpisodeCopyRow): EpisodeCopy {
@@ -2928,6 +4237,28 @@ function mapSqliteEpisodeCopyRow(row: SqliteEpisodeCopyRow): EpisodeCopy {
   if (row.verified_at) {
     out.verifiedAt = String(row.verified_at);
   }
+  try {
+    const parsed: unknown = JSON.parse(row.subtitle_files ?? "[]");
+    const subtitleFiles = Array.isArray(parsed)
+      ? parsed.filter(
+          (f): f is { fileId: string; name: string; sizeBytes: number } =>
+            Boolean(f) && typeof f.fileId === "string" && typeof f.name === "string" && typeof f.sizeBytes === "number",
+        )
+      : [];
+    if (subtitleFiles.length > 0) {
+      out.subtitleFiles = subtitleFiles;
+    }
+  } catch {
+    // ignore malformed json
+  }
+  if (
+    row.binding_source === "agent" ||
+    row.binding_source === "explicit_name" ||
+    row.binding_source === "directory_mapper" ||
+    row.binding_source === "legacy"
+  ) {
+    out.bindingSource = row.binding_source;
+  }
   return out;
 }
 
@@ -2942,6 +4273,7 @@ interface SqlitePlaybackProgressRow {
   played: number;
   play_count: number;
   last_played_at: string;
+  reset_at: string | null;
 }
 
 function mapSqlitePlaybackProgressRow(row: SqlitePlaybackProgressRow): PlaybackProgress {
@@ -2956,6 +4288,7 @@ function mapSqlitePlaybackProgressRow(row: SqlitePlaybackProgressRow): PlaybackP
     played: Boolean(row.played),
     playCount: Number(row.play_count),
     lastPlayedAt: String(row.last_played_at),
+    ...(row.reset_at == null ? {} : { resetAt: row.reset_at }),
   };
 }
 

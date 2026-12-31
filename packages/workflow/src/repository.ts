@@ -1,7 +1,11 @@
+import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
+import { siblingSchedule } from "./season-sync.js";
+import { isSyncDriveProvider } from "./sync/drive.js";
 import {
   DEFAULT_ACCOUNT_ID,
   assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
+  pruneMissingFile,
   compareEpisodeCodes,
   isStagingJanitorId,
   isUserVisibleNotificationKind,
@@ -16,6 +20,10 @@ import {
   type LocalSubtitle,
   type MediaTitle,
   type MediaType,
+  type MuseMessageRecord,
+  type MuseSpaceKind,
+  type MuseSpaceRecord,
+  type MuseThreadRecord,
   type NotificationEvent,
   type PlaybackProgress,
   type ResourceSnapshot,
@@ -24,12 +32,22 @@ import {
   type TmdbEnrichmentRecord,
   type TrackedSeason,
   type TransferAttempt,
+  type UserMemoryRecord,
   type WorkflowKind,
   type WorkflowRun,
   type WorkflowRunProgress,
   type WorkflowStatus,
 } from "./domain.js";
 import { MAGNET_DEAD_LINK_TTL_MS } from "./acquisition-v2/dead-links.js";
+import {
+  evaluatePlaybackReportDecision,
+  normalizePlaybackWriterKey,
+  playbackReportSessionId,
+  type PlaybackReportResult,
+  type PlaybackReportWriteInput,
+  type PlaybackWriterRecord,
+  type PlaybackWriterSessionRecord,
+} from "./playback-report.js";
 import type { DeadLink, DeadLinkStore } from "./acquisition-v2/dead-links.js";
 import {
   memoryDriveAllows,
@@ -71,6 +89,7 @@ import { normalizeScope, scopeMatches, type ScopeArg, type WorkflowScope } from 
  * so the SAME title can be tracked independently on multiple drives.
  */
 export const UNSCOPED_STORAGE = "__unscoped__";
+export const CUE_POSTER_PREVIEW_LIMIT = 3;
 
 /** Which queued runs the worker may claim while others are running. */
 export interface QueuedRunDriveFilter {
@@ -177,6 +196,27 @@ export interface PersistWorkflowRunSnapshotInput {
   notifications: NotificationEvent[];
 }
 
+type WorkflowRunReservationVersion = Pick<WorkflowRun, "startedAt" | "auditEvents">;
+
+export function isSameRunningReservation(run: WorkflowRun | null | undefined, expected: WorkflowRunReservationVersion): boolean {
+  // A queue claim can reuse both id and startedAt. Every reclaim appends audit events.
+  return run?.status === "running" && run.startedAt === expected.startedAt &&
+    run.auditEvents.length === expected.auditEvents.length;
+}
+
+export class WorkflowRunReservationLostError extends Error {
+  override name = "WorkflowRunReservationLostError";
+}
+
+export interface SaveWorkflowRunSnapshotInput extends PersistWorkflowRunSnapshotInput {
+  /** Write only the run, preserving existing title/season/episodes. Implies requireTrackedSeason. */
+  keepCurrentEpisodes?: boolean;
+  /** Write nothing if this (season, drive) is no longer tracked. */
+  requireTrackedSeason?: boolean;
+  /** Fence the write to this reservation. Throws WorkflowRunReservationLostError on mismatch. */
+  expectedRunning?: WorkflowRunReservationVersion;
+}
+
 export interface PersistedWorkflowRunSnapshot extends PersistWorkflowRunSnapshotInput {
   /** Resolved owning account (always set — the worker uses it to load per-run
    *  credentials when it claims the run). */
@@ -189,7 +229,43 @@ export interface PersistedWorkflowRunSnapshot extends PersistWorkflowRunSnapshot
   providerAheadEpisodes: string[];
 }
 
+export interface WorkflowRunActivity {
+  workflowRun: WorkflowRun;
+  title: MediaTitle;
+  seasonNumber: number;
+  connectedStorageId: string | null;
+}
+
+export interface WorkflowRunActivityQuery {
+  accountId: string;
+  finishedSince: string;
+  limit: number;
+}
+
+/** The feed needs run/title/season headers, not full episode and agent snapshots. */
+export function workflowRunActivitySql(sqlite: boolean): string {
+  const param = (index: number) => sqlite ? "?" : `$${index}`;
+  const field = (name: string) => sqlite ? `json_extract(w.payload, '$.${name}')` : `(w.payload->>'${name}')`;
+  const active = `${field("status")} IN ('queued', 'running')`;
+  const seasonNumber = sqlite ? "json_extract(s.payload, '$.seasonNumber')" : "(s.payload->>'seasonNumber')::integer";
+  return `SELECT w.payload, w.connected_storage_id, t.payload AS title, ${seasonNumber} AS season_number
+    FROM workflow_runs w
+    JOIN tracked_seasons s ON s.id = w.tracked_season_id AND s.connected_storage_id = w.connected_storage_id AND s.account_id = w.account_id
+    JOIN media_titles t ON t.id = s.media_title_id
+    WHERE w.account_id = ${param(1)} AND ${field("kind")} <> 'staging_recovery'
+    AND w.id NOT LIKE 'staging-janitor%' AND w.tracked_season_id NOT LIKE 'staging-janitor%'
+    AND (${active} OR (${field("status")} IN ('succeeded', 'partial', 'failed', 'no_coverage') AND ${field("finishedAt")} >= ${param(2)}))
+    ORDER BY CASE WHEN ${active} THEN 0 ELSE 1 END, COALESCE(${field("finishedAt")}, ${field("startedAt")}) DESC, w.id
+    LIMIT ${param(3)}`;
+}
+
+export type GenreIndexTarget = Pick<MediaTitle, "id" | "type" | "tmdbId">;
+export type GenreIndexFill = GenreIndexTarget & { accountId: string; genres: readonly number[] };
+
 export interface TrackedSeasonState {
+  /** Wider declared schedule on another drive. Keep the selected drive's
+   * persisted season intact for callers that write it back. */
+  maxTotalEpisodes?: number;
   /** Resolved owning account of this tracking record. */
   accountId: string;
   /** Resolved owning connected storage (workspace/drive); null for legacy rows.
@@ -201,6 +277,8 @@ export interface TrackedSeasonState {
 }
 
 export interface ReserveWorkflowRunInput extends PersistWorkflowRunSnapshotInput {
+  /** Commit a fresh patrol schedule to existing sibling drives in the same transaction. */
+  refreshSiblingSchedules?: boolean;
   blockIfEpisodeStatesExist?: boolean;
   /**
    * Title-level mutual exclusion: refuse the reservation if any user-visible run
@@ -265,17 +343,191 @@ export type WorkflowRunReservationResult =
       status: "not_tracked";
     };
 
+export interface SyncStateKey { accountId: string; coll: string; logicalKey: string }
+export interface SyncStateRow extends SyncStateKey {
+  remoteRev: number;
+  localHash: string;
+  pushedHash: string | null;
+  envelopeJson: string;
+  updatedAt: string;
+  /** Hash of materialized application data, which can differ from the wire projection. */
+  projectionHash?: string | null;
+}
+export type SyncStateWrite = SyncStateRow & { expectedLocalHash?: string | null };
+export type SyncStateReceipt = SyncStateKey & Pick<SyncStateRow, "remoteRev" | "pushedHash"> & { expectedConfig?: string };
+
+export const syncStateKey = ({ accountId, coll, logicalKey }: SyncStateKey) => JSON.stringify([accountId, coll, logicalKey]);
+
+// Only this explicitly enumerated projection can be read/written by the sync adapter.
+// It uses DB-shaped rows so the same diff/transaction works on both SQL engines.
+export const SYNC_PROJECTION_TABLES = {
+  media_titles: ["id", "payload"],
+  tracked_seasons: ["id connected_storage_id", "account_id media_title_id payload"],
+  episode_states: ["tracked_season_id connected_storage_id episode_code", "payload"],
+  episode_copies: ["tracked_season_id episode_code storage_id", "file_ids size_bytes quality run_id recorded_at file_status verified_at subtitle_files binding_source"],
+  connected_storages: ["id", "account_id provider provider_uid label payload root_cid movies_cid tv_cid anime_cid status frozen_reason frozen_at created_at"],
+  playback_progress: ["account_id tmdb_id media_type season_number episode_number", "position_ticks duration_ticks played play_count last_played_at reset_at"],
+  local_subtitles: ["id", "account_id tmdb_id media_type season_number episode_code file_name storage_key ext codec language title is_forced is_hearing_impaired size_bytes sha256 source source_ref created_at"],
+  account_settings: ["account_id key", "value"],
+  muse_spaces: ["account_id slug", "id title kind spec_json pinned status updated_at"],
+  agent_memories: ["account_id scope title_key name", "id description kind body provider created_at updated_at last_used_at source_run_id"],
+  user_memories: ["account_id key", "id content updated_at"],
+  rejected_resources: ["id", "account_id title_key episode link_key label size_bytes reason message_id created_at"],
+  episode_sources: ["account_id drive title_key episode", "link_key label size_bytes run_id recorded_at"],
+  dead_links: ["key", "kind reason permanent expires_at recorded_at"],
+  user_messages: ["id", "account_id drive title_key body episode_tags status urgent run_id reply created_at updated_at processed_at"],
+} as const;
+export const SYNC_LOCAL_CONFIG_KEY = "sync:v1:local_config";
+export const SYNC_DRIVE_ALIASES_KEY = "sync:v1:drive_aliases";
+/** The persisted alias is local; only this portable identity goes on the wire. */
+export function syncPortableDriveKey(provider: string, uid: string): string | undefined {
+  if (!uid.trim()) return undefined;
+  const brand = provider === "pan115" ? "115" : provider === "pan123" ? "123" : provider;
+  return isSyncDriveProvider(brand) ? `${brand}:${uid.trim()}` : undefined;
+}
+export interface SyncStateResetGuard {
+  expectedConfig: string | null;
+  settings?: ReadonlyArray<{ key: string; value: string }>;
+}
+export const SYNC_PREFERENCE_KEYS = ["quality_preference", "preferred_language", "selection_preference",
+  "patrol_paused_tv_ids", "agent_memory_enabled", "drive_order", "cue:feed:edition", "cue_auto_recommendations"] as const;
+export type SyncProjectionTable = keyof typeof SYNC_PROJECTION_TABLES;
+export type SyncProjectionRow = Record<string, unknown>;
+export type SyncProjection = Record<SyncProjectionTable, SyncProjectionRow[]>;
+export interface SyncProjectionCommit {
+  accountId: string;
+  expected: SyncProjection;
+  /** Optional local operation lease, checked in the same transaction. Never replicated. */
+  guard?: { key: string; value: string };
+  /** Canonical playback writer target keys whose active local writers must NOT be retired (e.g. local `resetAt` metadata backfill). */
+  preservePlaybackWriterKeys?: readonly string[];
+  changes: readonly { table: SyncProjectionTable; before?: SyncProjectionRow; after?: SyncProjectionRow }[];
+  states: readonly SyncStateWrite[];
+}
+
+export const syncProjectionTables = Object.keys(SYNC_PROJECTION_TABLES) as SyncProjectionTable[];
+// Exit copy needs only these two flags. Never materialize the old library or login payloads for a viewer join.
+export const SYNC_LOCAL_PRESENCE_SQL = `SELECT
+  (EXISTS (SELECT 1 FROM tracked_seasons s JOIN media_titles t ON t.id = s.media_title_id WHERE s.account_id = $1)
+    OR EXISTS (SELECT 1 FROM playback_progress WHERE account_id = $1)) AS "localLibrary",
+  EXISTS (SELECT 1 FROM connected_storages WHERE account_id = $1) AS "localDrives"`;
+
+export function syncProjectionColumns(table: SyncProjectionTable, prefix: string): string {
+  const columns = SYNC_PROJECTION_TABLES[table].join(" ").split(" ");
+  return columns.map(c => ["position_ticks", "duration_ticks", "size_bytes"].includes(c)
+    ? `CAST(${prefix}${c} AS TEXT) AS ${c}` : prefix + c).join(", ");
+}
+
+export function readSyncProjectionSql(table: SyncProjectionTable, param: string): string {
+  const select = syncProjectionColumns(table, "t.");
+  const seasonScope = `s.account_id = ${param}`;
+  const where = table === "media_titles" ? `EXISTS (SELECT 1 FROM tracked_seasons s WHERE s.media_title_id = t.id AND ${seasonScope})`
+    : table === "episode_states" || table === "episode_copies" ? `EXISTS (SELECT 1 FROM tracked_seasons s WHERE s.id = t.tracked_season_id AND s.connected_storage_id = t.${table === "episode_states" ? "connected_storage_id" : "storage_id"} AND ${seasonScope})`
+    // dead_links is instance-global; only the owner/default vault may export it.
+    : table === "dead_links" ? `${param} = 'acct_default'` : `t.account_id = ${param}`;
+  const settingFilter = table !== "account_settings" ? "" : ` AND (t.key IN (${[...SYNC_PREFERENCE_KEYS,
+    SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, "sync:v1:drive_modes", "muse:brain:proactive", "discovery:v1:registry", "cue:ws:index", "cue:ws:v2_migrated"].map(key => `'${key}'`).join(", ")})
+    OR t.key LIKE 'cue:ws:root:%' OR t.key LIKE 'cue:ws:mem:%' OR t.key LIKE 'discovery:v1:secret:%')`;
+  return `SELECT ${select} FROM ${table} t WHERE ${where}${settingFilter} ORDER BY ${SYNC_PROJECTION_TABLES[table][0].split(" ").join(", ")}`;
+}
+
+export interface SyncProjectionStatement { sql: string; values: unknown[]; guardEmpty?: boolean }
+export function syncProjectionStatements(change: SyncProjectionCommit["changes"][number], sqlite: boolean): SyncProjectionStatement[] {
+  const { table, before, after } = change;
+  const [keys, fields] = SYNC_PROJECTION_TABLES[table].map(s => s.split(" ")) as [string[], string[]];
+  const param = (i: number) => sqlite ? `?${i + 1}` : `$${i + 1}`;
+  const where = (cols: string[]) => cols.map((c, i) => `${c} = ${param(i)}`).join(" AND ");
+  const value = (c: string, row: SyncProjectionRow) => {
+    const val = row[c];
+    return sqlite && typeof val === "boolean" ? Number(val) : val ?? null;
+  };
+  if (after) {
+    const cols = [...keys, ...fields];
+    if (before) {
+      const changed = fields.filter(c => before[c] !== after[c]);
+      if (!changed.length) return [];
+      return [{ sql: `UPDATE ${table} SET ${changed.map((c, i) => `${c} = ${param(keys.length + i)}`).join(", ")} WHERE ${where(keys)}`,
+        values: [...keys.map(c => value(c, before)), ...changed.map(c => value(c, after))] }];
+    }
+    const conflict = table === "media_titles" ? " ON CONFLICT (id) DO NOTHING" : "";
+    return [{ sql: `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map((_, i) => param(i)).join(", ")})${conflict}`,
+      values: cols.map(c => value(c, after)) }];
+  }
+  if (!before) return [];
+  const removal = { sql: `DELETE FROM ${table} WHERE ${where(keys)}`, values: keys.map(c => value(c, before)) };
+  if (table === "media_titles") {
+    removal.sql += " AND NOT EXISTS (SELECT 1 FROM tracked_seasons s WHERE s.media_title_id = media_titles.id)";
+  }
+  if (table !== "tracked_seasons") return [removal];
+  const json = (field: string) => sqlite ? `json_extract(payload, '$.${field}')` : `payload->>'${field}'`;
+  const work = `account_id = ${param(0)} AND connected_storage_id = ${param(1)}`;
+  const scope = `${work} AND tracked_season_id = ${param(2)}`;
+  const values = [before.account_id, before.connected_storage_id, before.id];
+  const title = before.media_title_id;
+  const messageDrive = before.connected_storage_id === UNSCOPED_STORAGE ? "" : before.connected_storage_id;
+  const remaining = `EXISTS (SELECT 1 FROM tracked_seasons s WHERE s.account_id = ${param(0)} AND s.media_title_id = ${param(2)} AND s.connected_storage_id = ${param(3)})`;
+  const request = `account_id = ${param(0)} AND drive = ${param(1)} AND title_key = ${param(2)}`;
+  const season = (typeof before.payload === "string" ? JSON.parse(before.payload) : before.payload) as TrackedSeason;
+  return [
+    { sql: `SELECT id FROM workflow_runs WHERE ${scope} AND ${json("status")} = 'running'`, values, guardEmpty: true },
+    { sql: `SELECT id FROM workflow_runs WHERE ${work} AND ${json("kind")} = 'replace_request' AND ${json("status")} IN ('queued', 'running')
+      AND tracked_season_id IN (SELECT id FROM tracked_seasons WHERE ${work} AND media_title_id = ${param(2)})`,
+      values: [before.account_id, before.connected_storage_id, title], guardEmpty: true },
+    ...["notifications", "transfer_attempts", "agent_decisions", "agent_steps", "resource_snapshots"].map(child => ({
+      sql: `DELETE FROM ${child} WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE ${scope})`, values,
+    })),
+    { sql: `DELETE FROM workflow_runs WHERE ${scope}`, values },
+    removal,
+    { sql: `DELETE FROM pending_replacements WHERE ${request} AND (NOT ${remaining} OR episode LIKE ${param(4)})`,
+      values: [before.account_id, messageDrive, title, before.connected_storage_id, `S${String(season.seasonNumber).padStart(2, "0")}E%`] },
+    { sql: `UPDATE user_messages SET status = 'withdrawn' WHERE ${request} AND status = 'pending' AND NOT ${remaining}`,
+      values: [before.account_id, messageDrive, title, before.connected_storage_id] },
+    { sql: `DELETE FROM media_titles WHERE id = ${param(0)} AND NOT EXISTS (SELECT 1 FROM tracked_seasons WHERE media_title_id = ${param(0)})`, values: [title] },
+  ];
+}
+
+export const SYNC_STATE_COLUMNS = "account_id, coll, logical_key, remote_rev, local_hash, pushed_hash, envelope_json, updated_at, projection_hash";
+export const SYNC_STATE_SELECT = `SELECT account_id AS "accountId", coll, logical_key AS "logicalKey",
+  remote_rev AS "remoteRev", local_hash AS "localHash", pushed_hash AS "pushedHash", envelope_json AS "envelopeJson",
+  updated_at AS "updatedAt", projection_hash AS "projectionHash" FROM sync_state`;
+export function syncStateWriteStatement(row: SyncStateWrite, sqlite: boolean): SyncProjectionStatement {
+  const p = (i: number) => sqlite ? `?${i}` : `$${i}`;
+  const keys = [row.accountId, row.coll, row.logicalKey];
+  const fields = [row.remoteRev, row.localHash, row.pushedHash, row.envelopeJson, row.updatedAt, row.projectionHash ?? null];
+  const columns = SYNC_STATE_COLUMNS.split(", ").slice(3);
+  if (typeof row.expectedLocalHash === "string") return {
+    sql: `UPDATE sync_state SET ${columns.map((c, i) => `${c} = ${p(i + 4)}`).join(", ")} WHERE account_id = ${p(1)} AND coll = ${p(2)} AND logical_key = ${p(3)} AND local_hash = ${p(10)}`,
+    values: [...keys, ...fields, row.expectedLocalHash],
+  };
+  return { sql: `INSERT INTO sync_state (${SYNC_STATE_COLUMNS}) VALUES (${[...keys, ...fields].map((_, i) => p(i + 1)).join(", ")}) ON CONFLICT (account_id, coll, logical_key) DO ${row.expectedLocalHash === null ? "NOTHING" : `UPDATE SET ${columns.map(c => `${c} = excluded.${c}`).join(", ")}`}`,
+    values: [...keys, ...fields] };
+}
+
+/** Preserve the legacy value format for the worker and Agent API. All
+ * writers advance the revision, even when restoring an earlier value. */
+export const DAILY_SWEEP_TIMES_SETTING_KEY = "daily_sweep_times";
+export const PATROL_CONCURRENCY_SETTING_KEY = "patrol_max_concurrent_runs";
+export interface SettingRevision { expected: string | null; revision: string }
+export function patrolRevisionKey(key: string) {
+  return key === DAILY_SWEEP_TIMES_SETTING_KEY || key === PATROL_CONCURRENCY_SETTING_KEY ? key + ":revision" : null;
+}
+export function assertPatrolRevisionGuard(revisionKey: string | null, guard: SettingRevision): void {
+  if (!revisionKey || guard.revision === guard.expected) throw new Error("setting_conflict");
+}
+
 export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, UserRequestStore {
-  saveWorkflowRunSnapshot(
-    input: PersistWorkflowRunSnapshotInput & {
-      /** Write the run only. The season's episode bucket stays as stored.
-       *  Implies requireTrackedSeason: an untracked season has nothing to keep. */
-      keepCurrentEpisodes?: boolean;
-      /** Write nothing at all when this (season, drive) is no longer tracked.
-       *  A recovery's late sibling write must not undo the user's untrack. */
-      requireTrackedSeason?: boolean;
-    },
-  ): Promise<void>;
+  getSyncStateRecord?(input: SyncStateKey): Promise<SyncStateRow | null>;
+  listSyncStateRecords?(accountId: string): Promise<SyncStateRow[]>;
+  listSyncAcquisitionTickets?(accountId: string): Promise<SyncStateRow[]>;
+  upsertSyncStateRecord?(row: SyncStateWrite): Promise<boolean>;
+  markSyncStatePushed?(input: SyncStateReceipt): Promise<boolean>;
+  /** Optionally replace the local vault config atomically with dropping its receipts. */
+  clearSyncState?(accountId: string, replacementConfig?: string, guard?: SyncStateResetGuard): Promise<boolean>;
+  readSyncProjection?(accountId: string): Promise<SyncProjection>;
+  readSyncLocalPresence?(accountId: string): Promise<{ localLibrary: boolean; localDrives: boolean }>;
+  commitSyncProjection?(batch: SyncProjectionCommit): Promise<SyncProjection | null>;
+  listAllLocalSubtitles?(accountId: string): Promise<LocalSubtitle[]>;
+  saveWorkflowRunSnapshot(input: SaveWorkflowRunSnapshotInput): Promise<void>;
   reserveWorkflowRun(input: ReserveWorkflowRunInput): Promise<WorkflowRunReservationResult>;
   /** (account, storage)-scoped: returns null if the run belongs to a different
    *  account, or to a different storage when the scope pins one. Accepts a bare
@@ -317,6 +569,8 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   /** Every queued/running run for the (account, storage) scope, newest first —
    *  drives the library "获取中" placeholders. Accepts accountId or WorkflowScope. */
   listActiveWorkflowRuns(scope?: ScopeArg): Promise<PersistedWorkflowRunSnapshot[]>;
+  /** Visible queued/running and recently finished headers, active first. */
+  listWorkflowRunActivity(input: WorkflowRunActivityQuery): Promise<WorkflowRunActivity[]>;
   /** Queued or running `staging_recovery` for this exact leftover dir, or null.
    *  The janitor uses it so one staging dir is not queued twice. */
   findActiveStagingRecovery(input: {
@@ -327,7 +581,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   /** Lightweight mid-run update of the live agent progress shown on the activity
    *  page; `percent` is clamped monotonic so retries never rewind the bar. No-op
    *  for an unknown run. */
-  updateWorkflowRunProgress(workflowRunId: string, progress: WorkflowRunProgress): Promise<void>;
+  updateWorkflowRunProgress(workflowRunId: string, progress: WorkflowRunProgress, accountId?: string): Promise<void>;
   /** Append one live agent tool-call step to the run's durable trace. Best-effort,
    *  fire-and-forget at the call site (a trace write must never fail an acquisition). */
   appendAgentStep(workflowRunId: string, step: AgentStep): Promise<void>;
@@ -378,6 +632,9 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     scope?: ScopeArg,
   ): Promise<{ status: "retried" | "not_retriable" }>;
   getTrackedSeasonState(trackedSeasonId: string, scope?: ScopeArg): Promise<TrackedSeasonState | null>;
+  /** Bounded artwork preview, without episode or drive payloads. */
+  listCuePosterPaths(accountId: string): Promise<string[]>;
+  listAgentMemoryWorks(accountId: string): Promise<Array<{ key: string; title: string | null; count: number }>>;
   listTrackedSeasonStates(scope?: ScopeArg): Promise<TrackedSeasonState[]>;
   /** EVERY account's tracked seasons (cross-account), each carrying its own
    *  accountId — drives the daily sweep, which patrols all users' shows and runs
@@ -392,6 +649,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   hasSeasonCompletionNotification?(trackedSeasonId: string, accountId: string): Promise<boolean>;
   /** Most-recent-first notification feed for the (account, storage) scope. */
   listNotifications(input?: {
+    trackedSeasonId?: string;
     limit?: number;
     accountId?: string;
     connectedStorageId?: string | null;
@@ -409,12 +667,42 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   }): Promise<Array<{ accountId: string; connectedStorageId: string | null; notification: NotificationEvent }>>;
   /** Instance-level (global) settings, e.g. the multi-account migration marker. */
   getSetting(key: string): Promise<string | null>;
-  setSetting(key: string, value: string): Promise<void>;
+  setSetting(key: string, value: string, guard?: SettingRevision): Promise<void>;
   /** Remove an instance-level setting (no-op if missing). */
   deleteSetting(key: string): Promise<void>;
-  /** Per-account settings: LLM/TMDB/Prowlarr/PanSou/画质/语言/push, etc. */
+  /** Per-account settings: LLM/TMDB/Prowlarr/connectors/画质/语言/push, etc. */
   getAccountSetting(accountId: string, key: string): Promise<string | null>;
   setAccountSetting(accountId: string, key: string, value: string): Promise<void>;
+  /** Atomically persist multiple per-account settings inside a single transaction. */
+  setAccountSettingsBatch?(
+    accountId: string,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<void>;
+  /**
+   * Atomically verify `guardKey` equals `expectedValue` and persist all `entries` inside one
+   * single transaction (returns `true` iff the guard matched and every entry was written).
+   */
+  compareAndSetAccountSettingsBatch?(
+    accountId: string,
+    guardKey: string,
+    expectedValue: string | null,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean>;
+  /**
+   * Atomically verify every guard equals its expected value and persist all `entries` in one
+   * transaction. Returns `false` if any guard changed before commit.
+   */
+  compareAndSetAccountSettingsGuarded?(
+    accountId: string,
+    guards: ReadonlyArray<{ key: string; expectedValue: string | null }>,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean>;
+  /**
+   * Garbage-collect expired `done`/`in_progress` and `released` `muse:tool_call:*` records for an
+   * account using value-guarded deletion. Strictly preserves `aborted_uncertain`, active leases,
+   * active `done` entries, and any malformed non-JSON values (fail-closed).
+   */
+  pruneExpiredMuseToolCallSettings?(accountId: string, nowMs: number): Promise<number>;
   /** Atomically compare-and-set an account setting. When `expectedValue === null`, inserts
    *  ONLY if no row exists; otherwise updates ONLY if the stored value matches `expectedValue`
    *  and differs from `nextValue` (same-value CAS returns false). Returns true iff this caller
@@ -468,13 +756,17 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   getAccountByUsername(username: string): Promise<Account | null>;
   getAccountById(id: string): Promise<Account | null>;
   listAccounts(): Promise<Account[]>;
-  createSession(session: Session): Promise<void>;
+  /** Issue only if the hash observed before scrypt still matches. */
+  createSession(session: Session, expectedHash?: string): Promise<boolean>;
+  listRemoteSessions(accountId: string, now: string): Promise<Session[]>;
+  /** Atomic initial setup. Never replace an operator's existing password. */
+  setInitialPassword(accountId: string, hash: string): Promise<boolean>;
   getSession(id: string): Promise<Session | null>;
   deleteSession(id: string): Promise<void>;
   /** §7 bootstrap: claim the seeded acct_default in place (set username+hash);
    *  is_owner stays true. Used when the first user adopts an existing instance. */
   adoptDefaultAccount(input: { username: string; passwordHash: string }): Promise<void>;
-  /** Set ONLY the password hash (self change / owner reset / CLI escape hatch). */
+  /** Change the password and revoke all web sessions atomically. */
   setAccountPassword(accountId: string, passwordHash: string): Promise<void>;
   /** Revoke an account's sessions (after reset/change); optionally keep one. */
   deleteSessionsForAccount(accountId: string, exceptSessionId?: string): Promise<void>;
@@ -490,12 +782,15 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   findAccountBySetting?(key: string, value: string): Promise<Account | null>;
   /** Record or update physical episode copies landed on a drive (`episode_copies`, C8). */
   upsertEpisodeCopies?(copies: readonly EpisodeCopy[]): Promise<void>;
+  /** Insert missing copies or heal only present rows whose file_ids are empty. */
+  upsertIndexedEpisodeCopies?(copies: readonly EpisodeCopy[]): Promise<number>;
   /** Atomically insert episode copies ONLY when `(tracked_season_id, episode_code, storage_id)`
    *  does not already exist — never overwrites existing rows or `missing_on_drive` tombstones.
    *  Returns the count of newly inserted rows. */
   insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number>;
   /** Lazily update physical file status of one drive copy (e.g. `missing_on_drive` on 404)
    *  WITHOUT mutating `episode_states.obtained`, so patrol never resurrects user-deleted files. */
+  verifyCopyStatus?(expected: EpisodeCopy, status: EpisodeCopyFileStatus, verifiedAt: string, nextFileIds?: readonly string[]): Promise<boolean>;
   setEpisodeCopyFileStatus?(input: {
     trackedSeasonId: string;
     episodeCode: string;
@@ -512,7 +807,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     storageId: string;
     fileId: string;
     verifiedAt: string;
-  }): Promise<void>;
+  }): Promise<boolean | void>;
   /** List recorded episode copies for a tracked season (`episode_copies`, C8). */
   listEpisodeCopies?(trackedSeasonId: string): Promise<EpisodeCopy[]>;
   /** Batch-list episode copies for multiple tracked seasons (used by Virtual Emby). */
@@ -524,6 +819,26 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   ): Promise<CrossDriveEpisodeOwnership[]>;
   /** Upsert per-account watch progress / played state (`playback_progress`). */
   upsertPlaybackProgress?(entry: PlaybackProgress): Promise<void>;
+  /** Atomically lock/validate the durable local playback writer and persist progress + session state. */
+  commitPlaybackReport?(report: PlaybackReportWriteInput): Promise<PlaybackReportResult>;
+  /** Retire active local playback writer sessions for one item (or entire TV/anime title) after external sync/manual bulk updates. */
+  invalidatePlaybackWriters?(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    seasonNumber?: number;
+    episodeNumber?: number;
+    now: string;
+  }): Promise<void>;
+  /** Atomically apply a title-level watched/unwatched change and retire all writer sessions for the title. */
+  markTitlePlaybackProgress?(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    played: boolean;
+    targets?: ReadonlyArray<{ seasonNumber: number; episodeNumber: number }>;
+    now: string;
+  }): Promise<{ changed: boolean }>;
   /** Read one episode/movie's playback progress for an account, or null if unseen. */
   getPlaybackProgress?(input: {
     accountId: string;
@@ -565,13 +880,261 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   listTmdbEnrichments?(
     keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
   ): Promise<TmdbEnrichmentRecord[]>;
+  /** Current-account tracked title rows with the genre field genuinely absent. */
+  listTitlesMissingGenreIndex?(accountId: string): Promise<GenreIndexTarget[]>;
+  /** CAS-only genre fill; false means the title was untracked, removed or concurrently updated. */
+  compareAndSetTitleGenres?(input: GenreIndexFill): Promise<boolean>;
   /** Lightweight freshness-only projection for the progressive background warmer (omits heavy payloads). */
   listTmdbEnrichmentMeta?(
     keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
   ): Promise<TmdbEnrichmentMeta[]>;
   /** Upsert one persisted TMDB enrichment cache row keyed by `(tmdbKind, tmdbId, seasonNumber)`. */
   upsertTmdbEnrichment?(record: TmdbEnrichmentRecord): Promise<void>;
+  /** Append or replace one message in an account's single continuous Muse timeline. */
+  appendMuseMessage?(entry: MuseMessageRecord): Promise<void>;
+  /** Exact primary-key lookup of a single Muse message scoped to `accountId` (no newest-N cap). */
+  getMuseMessageById?(accountId: string, messageId: string): Promise<MuseMessageRecord | null>;
+  /** Locate the newest assistant Muse message containing a tool part with exact `toolCallId` (no newest-N cap). */
+  findMuseMessageByToolCallId?(accountId: string, toolCallId: string): Promise<MuseMessageRecord | null>;
+  /**
+   * Conditionally update a Muse message's `partsJson` ONLY when the stored value still
+   * matches `expectedPartsJson` (scoped to `accountId` + `messageId`). Prevents concurrent
+   * confirm/tool updates on sibling parts from clobbering each other.
+   */
+  compareAndUpdateMuseMessageParts?(
+    accountId: string,
+    messageId: string,
+    expectedPartsJson: string,
+    nextPartsJson: string,
+  ): Promise<boolean>;
+  /** List messages in chronological order (oldest → newest), supporting bidirectional cursor pagination. */
+  listMuseMessages?(
+    accountId: string,
+    options?: {
+      limit?: number;
+      after?: { createdAt: string; id: string };
+      before?: { createdAt: string; id: string };
+    },
+  ): Promise<MuseMessageRecord[]>;
+  /** Search historical Muse messages for episodic recall (account-scoped, newest first, excluding active window IDs). */
+  searchMuseMessages?(
+    accountId: string,
+    query: string,
+    options?: { excludeMessageIds?: readonly string[]; limit?: number },
+  ): Promise<MuseMessageSearchHit[]>;
+  /** Delete a single message from an account's Muse timeline. */
+  deleteMuseMessage?(accountId: string, messageId: string): Promise<void>;
+  /** Clear an account's Muse message timeline and rolling thread summary. */
+  clearMuseMessages?(accountId: string): Promise<void>;
+  /** Read an account's rolling Muse thread summary & compaction cursor. */
+  getMuseThread?(accountId: string): Promise<MuseThreadRecord | null>;
+  /** Upsert an account's rolling Muse thread summary & compaction cursor. */
+  upsertMuseThread?(entry: MuseThreadRecord): Promise<void>;
+  /**
+   * Atomically compare-and-upsert a rolling Muse thread summary/cursor.
+   * When `expectedCompactedThroughId === null`, inserts ONLY if no row exists; otherwise
+   * updates ONLY if the stored `compacted_through_id` matches `expectedCompactedThroughId`.
+   * When `expectedEpoch` is provided, also verifies the account's `muse:thread_epoch`
+   * inside the same atomic transaction/lock as `clearMuseMessages` so a concurrent clear
+   * can NEVER have its deleted summary resurrected.
+   * Returns `true` iff this caller won the transition.
+   */
+  compareAndUpsertMuseThread?(
+    entry: MuseThreadRecord,
+    expectedCompactedThroughId: string | null,
+    expectedEpoch?: string | null,
+  ): Promise<boolean>;
+  /** Upsert a declarative living Space keyed by `(accountId, slug)`. */
+  upsertMuseSpace?(entry: MuseSpaceRecord): Promise<void>;
+  /** List all active/archived Spaces for an account. */
+  listMuseSpaces?(accountId: string): Promise<MuseSpaceRecord[]>;
+  /** Delete a custom Space by slug. */
+  deleteMuseSpace?(accountId: string, slug: string): Promise<void>;
+  /** Upsert one transparent viewing preference memory keyed by `(accountId, key)`. */
+  upsertUserMemory?(entry: UserMemoryRecord): Promise<void>;
+  /** List all user viewing memories for an account (newest updated first). */
+  listUserMemories?(accountId: string): Promise<UserMemoryRecord[]>;
+  /** Delete one user viewing memory by key. */
+  deleteUserMemory?(accountId: string, key: string): Promise<void>;
   // recordDeadLink + listDeadLinkKeys come from DeadLinkStore.
+}
+
+export const MUSE_THREAD_EPOCH_SETTING_KEY = "muse:thread_epoch";
+
+export interface MuseMessageSearchHit {
+  id: string;
+  role: "user" | "assistant";
+  snippet: string;
+  createdAt: string;
+}
+
+export function normalizeMuseSpaceKind(raw: string): MuseSpaceKind {
+  return raw === "tonight" || raw === "schedule" || raw === "health" || raw === "collection"
+    ? raw
+    : "custom";
+}
+
+export function parseMuseSearchTokens(query: string): string[] {
+  const trimmed = query.trim().slice(0, 200);
+  if (!trimmed) return [];
+  return trimmed.split(/\s+/).filter(Boolean).slice(0, 6);
+}
+
+export function escapeSqlLike(token: string): string {
+  return token.replace(/[\\%_]/g, "\\$&");
+}
+
+const UNTRUSTED_WEB_SEARCH_TOOLS = new Set(["webSearchMedia", "readWebPage"]);
+
+export function extractSearchableMuseMessageText(partsJson: string): string {
+  try {
+    const parsed: unknown = JSON.parse(partsJson);
+    if (!Array.isArray(parsed)) return "";
+    const chunks: string[] = [];
+    for (const part of parsed) {
+      if (!part || typeof part !== "object") continue;
+      const p = part as Record<string, unknown>;
+      if (p.type === "text" && typeof p.text === "string" && p.text.trim()) {
+        chunks.push(p.text.trim());
+        continue;
+      }
+      if (p.type === "file") {
+        const name = typeof p.filename === "string" && p.filename.trim() ? p.filename.trim() : "";
+        if (name) chunks.push(`[附件：${name}]`);
+        continue;
+      }
+      if (typeof p.type === "string" && (p.type.startsWith("tool-") || p.type === "dynamic-tool")) {
+        const toolName =
+          typeof p.toolName === "string" ? p.toolName : p.type.replace(/^tool-/, "");
+        if (UNTRUSTED_WEB_SEARCH_TOOLS.has(toolName)) continue;
+
+        const state = typeof p.state === "string" ? p.state : "";
+        const input =
+          p.input && typeof p.input === "object" ? (p.input as Record<string, unknown>) : null;
+        const out =
+          p.output && typeof p.output === "object" ? (p.output as Record<string, unknown>) : null;
+
+        if (state === "output-denied") {
+          const title = typeof input?.title === "string" ? `《${input.title}》` : "";
+          const approval =
+            p.approval && typeof p.approval === "object"
+              ? (p.approval as Record<string, unknown>)
+              : null;
+          const reason =
+            (typeof approval?.reason === "string" && approval.reason.trim()) ||
+            (typeof input?.reason === "string" && input.reason.trim()) ||
+            "";
+          chunks.push(`用户暂不执行${title}${reason ? `（${reason}）` : ""}`);
+          continue;
+        }
+
+        const titleText =
+          (typeof out?.title === "string" && out.title.trim()) ||
+          (typeof input?.title === "string" && input.title.trim()) ||
+          "";
+        const reasonText = typeof input?.reason === "string" ? input.reason.trim() : "";
+        const msgText = typeof out?.message === "string" ? out.message.trim() : "";
+        const descText =
+          (typeof out?.description === "string" && out.description.trim()) ||
+          (typeof input?.description === "string" && input.description.trim()) ||
+          "";
+
+        if (toolName === "presentMediaChoices" && out && Array.isArray(out.choices)) {
+          const names = out.choices
+            .map((c) =>
+              c && typeof c === "object" && typeof (c as Record<string, unknown>).title === "string"
+                ? `《${(c as Record<string, unknown>).title}》`
+                : "",
+            )
+            .filter(Boolean)
+            .join("、");
+          if (names) chunks.push(`候选影片：${names}`);
+          continue;
+        }
+        if (toolName === "proposeCollection") {
+          const src = out ?? input;
+          const items = Array.isArray(src?.items) ? src.items : [];
+          const names = items
+            .map((c) =>
+              c && typeof c === "object" && typeof (c as Record<string, unknown>).title === "string"
+                ? `《${(c as Record<string, unknown>).title}》`
+                : "",
+            )
+            .filter(Boolean)
+            .join("、");
+          chunks.push(
+            [titleText ? `片单「${titleText}」` : "", descText, names].filter(Boolean).join(" "),
+          );
+          continue;
+        }
+        if (toolName === "askUserChoice") {
+          const question = typeof input?.question === "string" ? input.question.trim() : "";
+          const selected =
+            typeof out?.selectedLabel === "string" ? `已选：${out.selectedLabel.trim()}` : "";
+          if (question || selected) chunks.push([question, selected].filter(Boolean).join(" "));
+          continue;
+        }
+        if (titleText || reasonText || msgText) {
+          chunks.push(
+            [titleText ? `《${titleText}》` : "", reasonText, msgText].filter(Boolean).join(" "),
+          );
+        }
+      }
+    }
+    return chunks.join(" ").replace(/\s+/g, " ").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function matchesMuseSearchTokens(text: string, tokens: readonly string[]): boolean {
+  if (!text || tokens.length === 0) return false;
+  const lower = text.toLowerCase();
+  return tokens.every((tok) => lower.includes(tok.toLowerCase()));
+}
+
+export function buildMuseMessageSearchSnippet(
+  text: string,
+  tokens: readonly string[],
+  maxLen = 240,
+): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  const lower = clean.toLowerCase();
+  let matchIdx = -1;
+  let matchLen = 0;
+  for (const tok of tokens) {
+    const idx = lower.indexOf(tok.toLowerCase());
+    if (idx >= 0 && (matchIdx === -1 || idx < matchIdx)) {
+      matchIdx = idx;
+      matchLen = tok.length;
+    }
+  }
+  if (matchIdx <= 0) {
+    return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+  }
+  const half = Math.max(20, Math.floor((maxLen - matchLen) / 2));
+  let start = Math.max(0, matchIdx - half);
+  let end = Math.min(clean.length, start + maxLen);
+  if (end - start < maxLen) {
+    start = Math.max(0, end - maxLen);
+  }
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < clean.length ? "…" : "";
+  const bodyBudget = Math.max(16, maxLen - prefix.length - suffix.length);
+  const body = clean.slice(start, start + bodyBudget).trim();
+  return `${prefix}${body}${suffix}`;
+}
+
+export const VALID_MUSE_ROLES_LIST = ["user", "assistant"] as const;
+export const VALID_MUSE_CHANNELS_LIST = ["web", "telegram", "wechat"] as const;
+const VALID_MUSE_ROLES = new Set<string>(VALID_MUSE_ROLES_LIST);
+const VALID_MUSE_CHANNELS = new Set<string>(VALID_MUSE_CHANNELS_LIST);
+export const MUSE_VALID_SQL_PREDICATE = `role IN (${VALID_MUSE_ROLES_LIST.map((r) => `'${r}'`).join(", ")}) AND channel IN (${VALID_MUSE_CHANNELS_LIST.map((c) => `'${c}'`).join(", ")})`;
+
+function normalizeMuseListLimit(limit: number | undefined): number {
+  if (typeof limit !== "number" || !Number.isFinite(limit)) return 60;
+  return Math.max(1, Math.min(500, Math.trunc(limit)));
 }
 
 /** Thrown by createAccount when the username is already taken. */
@@ -580,6 +1143,149 @@ export class DuplicateUsernameError extends Error {
     super(`Username already exists: ${username}`);
     this.name = "DuplicateUsernameError";
   }
+}
+
+export const MUSE_TOOL_CALL_SETTING_PREFIX = "muse:tool_call:";
+
+export interface DurableMuseToolCallResult {
+  ok: boolean;
+  status: string;
+  httpStatus: number;
+  message: string;
+  landedCount?: number | undefined;
+  deduplicated?: boolean | undefined;
+}
+
+export interface DurableMuseToolCallUncertainResult {
+  ok: false;
+  status: "aborted_in_flight";
+  httpStatus: 503;
+  message: string;
+}
+
+export type DurableMuseToolCallRecord =
+  | { state: "in_progress"; token: string; expiresAt: number }
+  | { state: "done"; token: string; result: DurableMuseToolCallResult; expiresAt: number }
+  | { state: "aborted_uncertain"; result: DurableMuseToolCallUncertainResult }
+  | { state: "released"; token: string };
+
+const DURABLE_TOOL_CALL_UUID_V4_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isValidDurableToolCallToken(value: unknown): value is string {
+  return typeof value === "string" && DURABLE_TOOL_CALL_UUID_V4_RE.test(value);
+}
+
+function isValidHttpStatusCode(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 200 && value <= 599;
+}
+
+function parseDurableMuseToolCallResult(raw: unknown): DurableMuseToolCallResult | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.ok !== "boolean") return null;
+  if (typeof r.status !== "string" || r.status.length === 0) return null;
+  if (!isValidHttpStatusCode(r.httpStatus)) return null;
+  if (typeof r.message !== "string") return null;
+  if (
+    r.landedCount !== undefined &&
+    (typeof r.landedCount !== "number" || !Number.isInteger(r.landedCount) || r.landedCount < 0)
+  ) {
+    return null;
+  }
+  if (r.deduplicated !== undefined && typeof r.deduplicated !== "boolean") return null;
+  return {
+    ok: r.ok,
+    status: r.status,
+    httpStatus: r.httpStatus,
+    message: r.message,
+    ...(r.landedCount !== undefined ? { landedCount: r.landedCount } : {}),
+    ...(r.deduplicated !== undefined ? { deduplicated: r.deduplicated } : {}),
+  };
+}
+
+/**
+ * Single canonical parser shared by both claim verification (`execute-action.ts`) and
+ * expired-record pruning (InMemory/SQLite/Postgres repositories). Any record rejected here
+ * (empty string, invalid JSON, missing `token`/`result`, invalid `httpStatus`, etc.) is
+ * treated as malformed fail-closed and NEVER pruned.
+ */
+export function parseDurableMuseToolCallSetting(raw: string): DurableMuseToolCallRecord | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.state === "released") {
+    if (!isValidDurableToolCallToken(obj.token)) return null;
+    return { state: "released", token: obj.token };
+  }
+  if (obj.state === "in_progress") {
+    if (
+      !isValidDurableToolCallToken(obj.token) ||
+      typeof obj.expiresAt !== "number" ||
+      !Number.isFinite(obj.expiresAt)
+    ) {
+      return null;
+    }
+    return { state: "in_progress", token: obj.token, expiresAt: obj.expiresAt };
+  }
+  if (obj.state === "done") {
+    if (
+      !isValidDurableToolCallToken(obj.token) ||
+      typeof obj.expiresAt !== "number" ||
+      !Number.isFinite(obj.expiresAt)
+    ) {
+      return null;
+    }
+    const result = parseDurableMuseToolCallResult(obj.result);
+    if (!result) return null;
+    return { state: "done", token: obj.token, result, expiresAt: obj.expiresAt };
+  }
+  if (obj.state === "aborted_uncertain") {
+    const result = parseDurableMuseToolCallResult(obj.result);
+    if (
+      !result ||
+      result.ok !== false ||
+      result.status !== "aborted_in_flight" ||
+      result.httpStatus !== 503 ||
+      result.message.length === 0
+    ) {
+      return null;
+    }
+    return {
+      state: "aborted_uncertain",
+      result: {
+        ok: false,
+        status: "aborted_in_flight",
+        httpStatus: 503,
+        message: result.message,
+      },
+    };
+  }
+  return null;
+}
+
+/**
+ * Pure predicate deciding whether a `muse:tool_call:*` account setting is safe to delete.
+ * Uses the exact same validator as the claim path so malformed records (e.g. expired `done`
+ * missing `result`, expired `in_progress` missing `token`, invalid `httpStatus`) are NEVER pruned.
+ */
+export function isPrunableMuseToolCallSetting(raw: string, nowMs: number, key?: string): boolean {
+  const parsed = parseDurableMuseToolCallSetting(raw);
+  if (!parsed) return false;
+  if (parsed.state === "released") return true;
+  if (parsed.state === "in_progress") {
+    if (key?.startsWith(`${MUSE_TOOL_CALL_SETTING_PREFIX}cue-intent:`)) return false;
+    return parsed.expiresAt <= nowMs;
+  }
+  if (parsed.state === "done") {
+    return parsed.expiresAt <= nowMs;
+  }
+  return false;
 }
 
 export class InMemoryWorkflowRepository implements WorkflowRepository {
@@ -600,14 +1306,70 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   private readonly driveSpaceCache = new Map<string, DriveSpaceCacheEntry>();
   private readonly episodeCopies = new Map<string, EpisodeCopy>();
   private readonly playbackProgress = new Map<string, PlaybackProgress>();
+  private readonly playbackWriters = new Map<string, PlaybackWriterRecord>();
+  private readonly playbackWriterSessions = new Map<string, PlaybackWriterSessionRecord>();
   private readonly localSubtitles = new Map<string, LocalSubtitle>();
+  private readonly syncStates = new Map<string, SyncStateRow>();
+
+  async getSyncStateRecord(key: SyncStateKey): Promise<SyncStateRow | null> {
+    const row = this.syncStates.get(syncStateKey(key));
+    return row ? { ...row } : null;
+  }
+
+  async listSyncStateRecords(accountId: string): Promise<SyncStateRow[]> {
+    return [...this.syncStates.values()].filter(row => row.accountId === accountId).map(row => ({ ...row }));
+  }
+
+  async listSyncAcquisitionTickets(accountId: string): Promise<SyncStateRow[]> {
+    return [...this.syncStates.values()].filter(row => row.accountId === accountId &&
+      row.coll === "lease" && row.logicalKey.startsWith("acquire:")).map(row => ({ ...row }));
+  }
+
+  async upsertSyncStateRecord({ expectedLocalHash, ...row }: SyncStateWrite): Promise<boolean> {
+    const key = syncStateKey(row);
+    if (expectedLocalHash !== undefined && (this.syncStates.get(key)?.localHash ?? null) !== expectedLocalHash) return false;
+    this.syncStates.set(key, row);
+    return true;
+  }
+
+  async markSyncStatePushed(input: SyncStateReceipt): Promise<boolean> {
+    if (input.expectedConfig !== undefined && await this.getAccountSetting(input.accountId, SYNC_LOCAL_CONFIG_KEY) !== input.expectedConfig) return false;
+    const key = syncStateKey(input);
+    const row = this.syncStates.get(key);
+    if (!row || (input.expectedConfig !== undefined && row.localHash !== input.pushedHash)) return false;
+    this.syncStates.set(key, { ...row, remoteRev: input.remoteRev, pushedHash: input.pushedHash });
+    return true;
+  }
+
+  async clearSyncState(accountId: string, replacementConfig?: string, guard?: SyncStateResetGuard): Promise<boolean> {
+    if (guard && !await this.compareAndSetAccountSettingsBatch(accountId, SYNC_LOCAL_CONFIG_KEY, guard.expectedConfig,
+      [...(guard.settings ?? []), ...(replacementConfig === undefined ? [] : [{ key: SYNC_LOCAL_CONFIG_KEY, value: replacementConfig }])])) return false;
+    for (const [key, row] of this.syncStates) if (row.accountId === accountId) this.syncStates.delete(key);
+    if (!guard && replacementConfig !== undefined) await this.setAccountSetting(accountId, SYNC_LOCAL_CONFIG_KEY, replacementConfig);
+    return true;
+  }
+
+  async listAllLocalSubtitles(accountId: string): Promise<LocalSubtitle[]> {
+    return [...this.localSubtitles.values()].filter(row => row.accountId === accountId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)).map(row => ({ ...row }));
+  }
   private readonly tmdbEnrichments = new Map<string, TmdbEnrichmentRecord>();
+  private readonly museMessages = new Map<string, MuseMessageRecord>();
+  private readonly museThreads = new Map<string, MuseThreadRecord>();
+  private readonly museSpaces = new Map<string, MuseSpaceRecord>();
+  private readonly userMemories = new Map<string, UserMemoryRecord>();
 
   async getSetting(key: string): Promise<string | null> {
     return this.settings.get(key) ?? null;
   }
 
-  async setSetting(key: string, value: string): Promise<void> {
+  async setSetting(key: string, value: string, guard?: SettingRevision): Promise<void> {
+    const revisionKey = patrolRevisionKey(key);
+    if (guard) {
+      assertPatrolRevisionGuard(revisionKey, guard);
+      if ((this.settings.get(revisionKey!) ?? null) !== guard.expected) throw new Error("setting_conflict");
+    }
+    if (revisionKey) this.settings.set(revisionKey, guard?.revision ?? crypto.randomUUID());
     this.settings.set(key, value);
   }
 
@@ -617,11 +1379,15 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       return existing;
     }
     this.settings.set(key, value);
+    const revisionKey = patrolRevisionKey(key);
+    if (revisionKey) this.settings.set(revisionKey, crypto.randomUUID());
     return value;
   }
 
   async deleteSetting(key: string): Promise<void> {
-    this.settings.delete(key);
+    const deleted = this.settings.delete(key);
+    const revisionKey = patrolRevisionKey(key);
+    if (deleted && revisionKey) this.settings.set(revisionKey, crypto.randomUUID());
   }
 
   async getAccountSetting(accountId: string, key: string): Promise<string | null> {
@@ -635,6 +1401,70 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       this.accountSettings.set(accountId, bucket);
     }
     bucket.set(key, value);
+  }
+
+  async setAccountSettingsBatch(
+    accountId: string,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<void> {
+    let bucket = this.accountSettings.get(accountId);
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      this.accountSettings.set(accountId, bucket);
+    }
+    for (const entry of entries) {
+      bucket.set(entry.key, entry.value);
+    }
+  }
+
+  async compareAndSetAccountSettingsBatch(
+    accountId: string,
+    guardKey: string,
+    expectedValue: string | null,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean> {
+    return this.compareAndSetAccountSettingsGuarded(
+      accountId,
+      [{ key: guardKey, expectedValue }],
+      entries,
+    );
+  }
+
+  async compareAndSetAccountSettingsGuarded(
+    accountId: string,
+    guards: ReadonlyArray<{ key: string; expectedValue: string | null }>,
+    entries: ReadonlyArray<{ key: string; value: string }>,
+  ): Promise<boolean> {
+    let bucket = this.accountSettings.get(accountId);
+    for (const guard of guards) {
+      const current = bucket?.get(guard.key) ?? null;
+      if (current !== guard.expectedValue) {
+        return false;
+      }
+    }
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      this.accountSettings.set(accountId, bucket);
+    }
+    for (const entry of entries) {
+      bucket.set(entry.key, entry.value);
+    }
+    return true;
+  }
+
+  async pruneExpiredMuseToolCallSettings(accountId: string, nowMs: number): Promise<number> {
+    const bucket = this.accountSettings.get(accountId);
+    if (!bucket) return 0;
+    const MAX_DELETES = 100;
+    let removed = 0;
+    for (const [key, value] of [...bucket.entries()]) {
+      if (removed >= MAX_DELETES) break;
+      if (key.startsWith(MUSE_TOOL_CALL_SETTING_PREFIX) && isPrunableMuseToolCallSetting(value, nowMs, key)) {
+        bucket.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   async compareAndSetAccountSetting(
@@ -855,8 +1685,24 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return [...this.accounts.values()].map((account) => ({ ...account }));
   }
 
-  async createSession(session: Session): Promise<void> {
+  async listRemoteSessions(accountId: string, now: string): Promise<Session[]> {
+    return Array.from(this.sessions.values())
+      .filter(s => s.accountId === accountId && s.remoteDevice && s.expiresAt > now)
+      .sort((a,b) => b.createdAt.localeCompare(a.createdAt))
+      .map(s => ({ ...s }));
+  }
+
+  async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
+    const account = this.accounts.get(accountId);
+    if (!account || account.passwordHash || !hash) return false;
+    await this.setAccountPassword(accountId, hash);
+    return true;
+  }
+
+  async createSession(session: Session, expectedHash?: string): Promise<boolean> {
+    if (expectedHash !== undefined && this.accounts.get(session.accountId)?.passwordHash !== expectedHash) return false;
     this.sessions.set(session.id, { ...session });
+    return true;
   }
 
   async getSession(id: string): Promise<Session | null> {
@@ -889,6 +1735,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     const acct = this.accounts.get(accountId);
     if (acct) {
       this.accounts.set(accountId, { ...acct, passwordHash });
+      await this.deleteSessionsForAccount(accountId);
     }
   }
 
@@ -934,6 +1781,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       runId: copy.runId,
       recordedAt: copy.recordedAt,
     };
+    if (copy.subtitleFiles && copy.subtitleFiles.length > 0) next.subtitleFiles = copy.subtitleFiles.map((file) => ({ ...file }));
+    if (copy.bindingSource) next.bindingSource = copy.bindingSource;
     if (resolvedStatus === "missing_on_drive") {
       next.fileStatus = "missing_on_drive";
     }
@@ -967,13 +1816,51 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       } else if (copy.fileStatus === undefined && samePhysicalFiles) {
         resolvedVerifiedAt = existing?.verifiedAt;
       }
+      const filesChanged = Boolean(existing && copy.fileIds.length > 0 &&
+        (existing.fileIds.length !== copy.fileIds.length || existing.fileIds.some((id, index) => id !== copy.fileIds[index])));
       const next = this.normalizeEpisodeCopy(copy, resolvedStatus, resolvedVerifiedAt, {
         fileIds: mergedFileIds,
         sizeBytes: sizeBytes ?? existing?.sizeBytes ?? null,
-        quality: copy.quality ?? existing?.quality ?? null,
+        quality: (filesChanged && existing?.fileIds.length) || existing?.runId === "virtual_emby_backfill"
+          ? copy.quality : copy.quality ?? existing?.quality ?? null,
       });
+      const nextSubtitleFiles = filesChanged || !existing
+        ? (copy.subtitleFiles ?? [])
+        : copy.subtitleFiles && copy.subtitleFiles.length > 0
+          ? copy.subtitleFiles
+          : (existing.subtitleFiles ?? []);
+      if (nextSubtitleFiles.length > 0) next.subtitleFiles = nextSubtitleFiles.map((file) => ({ ...file }));
+      const nextBindingSource = filesChanged || !existing ? copy.bindingSource : copy.bindingSource ?? existing.bindingSource;
+      if (nextBindingSource) next.bindingSource = nextBindingSource;
       this.episodeCopies.set(key, next);
     }
+  }
+
+  async upsertIndexedEpisodeCopies(copies: readonly EpisodeCopy[]): Promise<number> {
+    let changed = 0;
+    for (const copy of copies) {
+      const key = this.episodeCopyKey(copy.trackedSeasonId, copy.episodeCode, copy.storageId);
+      const existing = this.episodeCopies.get(key);
+      if (!existing) {
+        this.episodeCopies.set(key, this.normalizeEpisodeCopy(copy, copy.fileStatus, copy.verifiedAt));
+        changed += 1;
+      } else if (existing.fileStatus !== "missing_on_drive" && existing.fileIds.length === 0) {
+        const rawSize =
+          copy.sizeBytes !== null && copy.sizeBytes !== undefined && Number.isFinite(copy.sizeBytes)
+            ? Math.trunc(copy.sizeBytes)
+            : null;
+        this.episodeCopies.set(
+          key,
+          this.normalizeEpisodeCopy(copy, "present", copy.verifiedAt, {
+            fileIds: [...copy.fileIds],
+            sizeBytes: rawSize ?? existing.sizeBytes ?? null,
+            quality: existing.runId === "virtual_emby_backfill" ? copy.quality : copy.quality ?? existing.quality ?? null,
+          }),
+        );
+        changed += 1;
+      }
+    }
+    return changed;
   }
 
   async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
@@ -994,32 +1881,29 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     storageId: string;
     fileId: string;
     verifiedAt: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     const key = this.episodeCopyKey(input.trackedSeasonId, input.episodeCode, input.storageId);
     const existing = this.episodeCopies.get(key);
-    if (existing && existing.fileIds.length > 0 && !existing.fileIds.includes(input.fileId)) {
-      // Ignore stale/mismatched 404 after the copy was refreshed with a different fileId.
-      return;
-    }
-    if (existing && existing.fileIds.length > 1) {
-      const remaining = existing.fileIds.filter((id) => id !== input.fileId);
-      if (remaining.length > 0) {
-        this.episodeCopies.set(
-          key,
-          this.normalizeEpisodeCopy(existing, existing.fileStatus, input.verifiedAt, {
-            fileIds: remaining,
-          }),
-        );
-        return;
-      }
-    }
-    await this.setEpisodeCopyFileStatus({
-      trackedSeasonId: input.trackedSeasonId,
-      episodeCode: input.episodeCode,
-      storageId: input.storageId,
-      fileStatus: "missing_on_drive",
-      verifiedAt: input.verifiedAt,
-    });
+    const ep = this.episodesBySeason.get(seasonScopeKey(input.trackedSeasonId, input.storageId))
+      ?.find(e => e.episodeCode === input.episodeCode);
+    const next = pruneMissingFile(existing, ep, input.fileId);
+    if (!next) return false;
+    const base = existing ?? { trackedSeasonId: input.trackedSeasonId, episodeCode: input.episodeCode,
+      storageId: input.storageId, fileIds: [], quality: null, sizeBytes: null, runId: "", recordedAt: input.verifiedAt };
+    this.episodeCopies.set(key, this.normalizeEpisodeCopy({ ...base, ...next }, next.fileStatus, input.verifiedAt));
+    return true;
+  }
+
+  async verifyCopyStatus(expected: EpisodeCopy, status: EpisodeCopyFileStatus, verifiedAt: string, nextFileIds?: readonly string[]): Promise<boolean> {
+    const key = this.episodeCopyKey(expected.trackedSeasonId, expected.episodeCode, expected.storageId);
+    const current = this.episodeCopies.get(key);
+    if (!current || current.runId !== expected.runId || current.recordedAt !== expected.recordedAt ||
+        (current.fileStatus ?? "present") !== (expected.fileStatus ?? "present") ||
+        (current.verifiedAt ?? null) !== (expected.verifiedAt ?? null) ||
+        JSON.stringify(current.fileIds) !== JSON.stringify(expected.fileIds)) return false;
+    const base = nextFileIds?.length ? { ...current, fileIds: [...nextFileIds] } : current;
+    this.episodeCopies.set(key, this.normalizeEpisodeCopy(base, status, verifiedAt));
+    return true;
   }
 
   async setEpisodeCopyFileStatus(input: {
@@ -1071,6 +1955,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
   async upsertPlaybackProgress(entry: PlaybackProgress): Promise<void> {
     const key = playbackProgressKey(entry);
+    const resetAt = entry.resetAt === undefined ? this.playbackProgress.get(key)?.resetAt : entry.resetAt;
     this.playbackProgress.set(key, {
       accountId: entry.accountId,
       tmdbId: Math.trunc(entry.tmdbId),
@@ -1082,7 +1967,219 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       played: Boolean(entry.played),
       playCount: Math.max(0, Math.trunc(entry.playCount)),
       lastPlayedAt: entry.lastPlayedAt,
+      ...(resetAt == null ? {} : { resetAt }),
     });
+  }
+
+  async commitPlaybackReport(report: PlaybackReportWriteInput): Promise<PlaybackReportResult> {
+    const wkey = normalizePlaybackWriterKey(report.item);
+    const writerKey = JSON.stringify([wkey.accountId, wkey.mediaNamespace, wkey.tmdbId, wkey.seasonNumber, wkey.episodeNumber]);
+    const session = playbackReportSessionId(report);
+    const sessionKey = session === undefined ? null : JSON.stringify([writerKey, report.source, session]);
+    const progressKey = playbackProgressKey({
+      ...report.item,
+      seasonNumber: wkey.seasonNumber,
+      episodeNumber: wkey.episodeNumber,
+    });
+    const prevProgress = this.playbackProgress.get(progressKey);
+    const existing = prevProgress ? { ...prevProgress } : null;
+    const writer = this.playbackWriters.get(writerKey) ?? null;
+    const sessionState = sessionKey ? this.playbackWriterSessions.get(sessionKey) ?? null : null;
+    const decision = evaluatePlaybackReportDecision({ report, existing, writer, sessionState });
+    if (decision.upsertRow) {
+      const entry = decision.upsertRow;
+      const upsertKey = playbackProgressKey(entry);
+      const resetAt = entry.resetAt === undefined ? this.playbackProgress.get(upsertKey)?.resetAt : entry.resetAt;
+      this.playbackProgress.set(upsertKey, {
+        accountId: entry.accountId,
+        tmdbId: Math.trunc(entry.tmdbId),
+        mediaType: entry.mediaType,
+        seasonNumber: Math.trunc(entry.seasonNumber),
+        episodeNumber: Math.trunc(entry.episodeNumber),
+        positionTicks: Math.max(0, Math.trunc(entry.positionTicks)),
+        durationTicks: Math.max(0, Math.trunc(entry.durationTicks)),
+        played: Boolean(entry.played),
+        playCount: Math.max(0, Math.trunc(entry.playCount)),
+        lastPlayedAt: entry.lastPlayedAt,
+        ...(resetAt == null ? {} : { resetAt }),
+      });
+    }
+    if (decision.retirePendingSessions) {
+      for (const [k, s] of this.playbackWriterSessions) {
+        if (
+          s.accountId === wkey.accountId &&
+          s.mediaNamespace === wkey.mediaNamespace &&
+          s.tmdbId === wkey.tmdbId &&
+          s.seasonNumber === wkey.seasonNumber &&
+          s.episodeNumber === wkey.episodeNumber &&
+          !s.retired &&
+          s.generation === 0
+        ) {
+          this.playbackWriterSessions.set(k, { ...s, retired: true, updatedAt: report.now });
+        }
+      }
+    }
+    for (const s of [decision.retiredSession, decision.nextSession]) {
+      if (s) this.playbackWriterSessions.set(JSON.stringify([writerKey, s.source, s.sessionId]), { ...s });
+    }
+    if (decision.nextWriter) {
+      this.playbackWriters.set(writerKey, { ...decision.nextWriter });
+    }
+    return decision.result;
+  }
+
+  async invalidatePlaybackWriters(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    seasonNumber?: number;
+    episodeNumber?: number;
+    now: string;
+  }): Promise<void> {
+    const isMovie = input.mediaType === "movie";
+    const ns: "movie" | "tv" = isMovie ? "movie" : "tv";
+    const tmdbId = Math.trunc(input.tmdbId);
+    const sNum = isMovie ? 1 : input.seasonNumber === undefined ? undefined : Math.trunc(input.seasonNumber);
+    const eNum = isMovie ? 1 : input.episodeNumber === undefined ? undefined : Math.trunc(input.episodeNumber);
+    const matches = (w: { accountId: string; mediaNamespace: "movie" | "tv"; tmdbId: number; seasonNumber: number; episodeNumber: number }) =>
+      w.accountId === input.accountId &&
+      w.mediaNamespace === ns &&
+      w.tmdbId === tmdbId &&
+      (sNum === undefined || w.seasonNumber === sNum) &&
+      (eNum === undefined || w.episodeNumber === eNum);
+    for (const [k, s] of this.playbackWriterSessions) {
+      if (matches(s) && !s.retired) {
+        this.playbackWriterSessions.set(k, { ...s, retired: true, updatedAt: input.now });
+      }
+    }
+    for (const [k, w] of this.playbackWriters) {
+      if (matches(w)) {
+        this.playbackWriters.set(k, {
+          ...w,
+          sessionId: "",
+          generation: w.generation + 1,
+          lastOrder: null,
+          terminal: true,
+          resumed: false,
+          updatedAt: input.now,
+        });
+      }
+    }
+    if (sNum !== undefined && eNum !== undefined) {
+      const exactKey = JSON.stringify([input.accountId, ns, tmdbId, sNum, eNum]);
+      if (!this.playbackWriters.has(exactKey)) {
+        this.playbackWriters.set(exactKey, {
+          accountId: input.accountId,
+          mediaNamespace: ns,
+          tmdbId,
+          seasonNumber: sNum,
+          episodeNumber: eNum,
+          source: "web",
+          sessionId: "",
+          generation: 1,
+          lastOrder: null,
+          terminal: true,
+          resumed: false,
+          lastReceiptJson: null,
+          updatedAt: input.now,
+        });
+      }
+    }
+  }
+
+  async markTitlePlaybackProgress(input: {
+    accountId: string;
+    mediaType: MediaType;
+    tmdbId: number;
+    played: boolean;
+    targets?: ReadonlyArray<{ seasonNumber: number; episodeNumber: number }>;
+    now: string;
+  }): Promise<{ changed: boolean }> {
+    const tmdbId = Math.trunc(input.tmdbId);
+    const isMovie = input.mediaType === "movie";
+    const ns: "movie" | "tv" = isMovie ? "movie" : "tv";
+    const existingRows = [...this.playbackProgress.values()].filter((row) =>
+      row.accountId === input.accountId &&
+      row.tmdbId === tmdbId &&
+      (isMovie ? row.mediaType === "movie" : row.mediaType !== "movie"),
+    );
+    let changed = false;
+    if (!input.played) {
+      for (const row of existingRows) {
+        if (!row.played && row.positionTicks === 0 && !row.lastPlayedAt) continue;
+        changed = true;
+        const key = playbackProgressKey(row);
+        this.playbackProgress.set(key, {
+          ...row,
+          positionTicks: 0,
+          played: false,
+          lastPlayedAt: input.now,
+        });
+      }
+    } else {
+      const targets = isMovie
+        ? [{ seasonNumber: 1, episodeNumber: 1 }]
+        : input.targets && input.targets.length > 0
+          ? input.targets
+          : [{ seasonNumber: 1, episodeNumber: 1 }];
+      const existingMap = new Map(existingRows.map((r) => [`${r.seasonNumber}:${r.episodeNumber}`, r]));
+      for (const t of targets) {
+        const sNum = Math.trunc(t.seasonNumber);
+        const eNum = Math.trunc(t.episodeNumber);
+        const prev = existingMap.get(`${sNum}:${eNum}`);
+        changed = true;
+        const nextRow: PlaybackProgress = {
+          accountId: input.accountId,
+          tmdbId,
+          mediaType: input.mediaType,
+          seasonNumber: sNum,
+          episodeNumber: eNum,
+          positionTicks: 0,
+          durationTicks: prev?.durationTicks ?? 0,
+          played: true,
+          playCount: prev?.played ? prev.playCount : (prev?.playCount ?? 0) + 1,
+          lastPlayedAt: input.now,
+          ...(prev?.resetAt == null ? {} : { resetAt: prev.resetAt }),
+        };
+        this.playbackProgress.set(playbackProgressKey(nextRow), nextRow);
+        const exactKey = JSON.stringify([input.accountId, ns, tmdbId, sNum, eNum]);
+        const prevWriter = this.playbackWriters.get(exactKey);
+        this.playbackWriters.set(exactKey, {
+          accountId: input.accountId,
+          mediaNamespace: ns,
+          tmdbId,
+          seasonNumber: sNum,
+          episodeNumber: eNum,
+          source: "web",
+          sessionId: "",
+          generation: (prevWriter?.generation ?? 0) + 1,
+          lastOrder: null,
+          terminal: true,
+          resumed: false,
+          lastReceiptJson: null,
+          updatedAt: input.now,
+        });
+      }
+    }
+    for (const [k, s] of this.playbackWriterSessions) {
+      if (s.accountId === input.accountId && s.mediaNamespace === ns && s.tmdbId === tmdbId && !s.retired) {
+        this.playbackWriterSessions.set(k, { ...s, retired: true, updatedAt: input.now });
+      }
+    }
+    for (const [k, w] of this.playbackWriters) {
+      if (w.accountId === input.accountId && w.mediaNamespace === ns && w.tmdbId === tmdbId && w.updatedAt !== input.now) {
+        this.playbackWriters.set(k, {
+          ...w,
+          sessionId: "",
+          generation: w.generation + 1,
+          lastOrder: null,
+          terminal: true,
+          resumed: false,
+          updatedAt: input.now,
+        });
+      }
+    }
+    return { changed };
   }
 
   async getPlaybackProgress(input: {
@@ -1191,6 +2288,24 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return { ...found };
   }
 
+  async listTitlesMissingGenreIndex(accountId: string): Promise<GenreIndexTarget[]> {
+    const missing = new Map<string, GenreIndexTarget>();
+    for (const { title } of await this.listTrackedSeasonStates(accountId)) {
+      if (title.genres === undefined) missing.set(title.id, { id: title.id, tmdbId: title.tmdbId, type: title.type });
+    }
+    return [...missing.values()];
+  }
+
+  async compareAndSetTitleGenres(input: GenreIndexFill): Promise<boolean> {
+    const genres = normalizeGenreIds(input.genres);
+    if (!genres) return false;
+    const rows = [...this.workflowRuns.values()].filter(row => isVisibleTrackedSnapshot(row) && row.title.id === input.id);
+    if (!rows.some(row => row.accountId === input.accountId && row.season.mediaTitleId === input.id) ||
+        rows.some(({ title }) => title.tmdbId !== input.tmdbId || title.type !== input.type || title.genres !== undefined)) return false;
+    for (const row of rows) row.title.genres = genres;
+    return true;
+  }
+
   async getTmdbEnrichment(input: {
     tmdbKind: TmdbEnrichmentKind;
     tmdbId: number;
@@ -1223,10 +2338,13 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     const out: TmdbEnrichmentMeta[] = [];
     for (const record of this.tmdbEnrichments.values()) {
       if (allowed.has(`${record.tmdbKind}:${record.tmdbId}`)) {
+        const genreIds = record.seasonNumber === 0 ? normalizeGenreIds(record.titleData?.genreIds) : undefined;
         out.push({
           tmdbKind: record.tmdbKind,
           tmdbId: record.tmdbId,
           seasonNumber: record.seasonNumber,
+          ...(genreIds ? { genreIds } : {}),
+          ...(record.titleData?.lastEpisodeToAir !== undefined ? { broadcastChecked: true } : {}),
           ...(record.titleData?.status ? { status: record.titleData.status } : {}),
           fetchedAt: record.fetchedAt,
         });
@@ -1256,27 +2374,257 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     this.tmdbEnrichments.set(tmdbEnrichmentKey(normalized), normalized);
   }
 
+  async appendMuseMessage(entry: MuseMessageRecord): Promise<void> {
+    if (!VALID_MUSE_ROLES.has(entry.role)) {
+      throw new Error(`Invalid Muse message role: ${String(entry.role)}`);
+    }
+    if (!VALID_MUSE_CHANNELS.has(entry.channel)) {
+      throw new Error(`Invalid Muse message channel: ${String(entry.channel)}`);
+    }
+    const existing = this.museMessages.get(entry.id);
+    if (existing) {
+      // Idempotent retry: preserve original timestamp, owner, and role so retries never overwrite another role.
+      if (existing.accountId !== entry.accountId || existing.role !== entry.role) return;
+      this.museMessages.set(entry.id, {
+        ...existing,
+        partsJson: entry.partsJson,
+        channel: entry.channel,
+      });
+      return;
+    }
+    this.museMessages.set(entry.id, { ...entry });
+  }
+
+  async getMuseMessageById(accountId: string, messageId: string): Promise<MuseMessageRecord | null> {
+    const existing = this.museMessages.get(messageId);
+    if (
+      !existing ||
+      existing.accountId !== accountId ||
+      !VALID_MUSE_ROLES.has(existing.role) ||
+      !VALID_MUSE_CHANNELS.has(existing.channel)
+    ) {
+      return null;
+    }
+    return { ...existing };
+  }
+
+  async findMuseMessageByToolCallId(accountId: string, toolCallId: string): Promise<MuseMessageRecord | null> {
+    const rows = [...this.museMessages.values()]
+      .filter(
+        (m) =>
+          m.accountId === accountId &&
+          m.role === "assistant" &&
+          VALID_MUSE_CHANNELS.has(m.channel) &&
+          m.partsJson.includes(toolCallId),
+      )
+      .sort((a, b) =>
+        a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : b.id.localeCompare(a.id),
+      );
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.partsJson) as unknown;
+        if (
+          Array.isArray(parsed) &&
+          parsed.some((p) => p && typeof p === "object" && (p as { toolCallId?: unknown }).toolCallId === toolCallId)
+        ) {
+          return { ...row };
+        }
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  async compareAndUpdateMuseMessageParts(
+    accountId: string,
+    messageId: string,
+    expectedPartsJson: string,
+    nextPartsJson: string,
+  ): Promise<boolean> {
+    const existing = this.museMessages.get(messageId);
+    if (!existing || existing.accountId !== accountId || existing.partsJson !== expectedPartsJson) {
+      return false;
+    }
+    this.museMessages.set(messageId, { ...existing, partsJson: nextPartsJson });
+    return true;
+  }
+
+  async listMuseMessages(
+    accountId: string,
+    options?: {
+      limit?: number;
+      after?: { createdAt: string; id: string };
+      before?: { createdAt: string; id: string };
+    },
+  ): Promise<MuseMessageRecord[]> {
+    const limit = normalizeMuseListLimit(options?.limit);
+    let rows = [...this.museMessages.values()]
+      .filter((m) => m.accountId === accountId && VALID_MUSE_ROLES.has(m.role) && VALID_MUSE_CHANNELS.has(m.channel))
+      .sort((a, b) =>
+        a.createdAt < b.createdAt
+          ? -1
+          : a.createdAt > b.createdAt
+            ? 1
+            : a.id < b.id
+              ? -1
+              : a.id > b.id
+                ? 1
+                : 0,
+      );
+    if (options?.after) {
+      const { createdAt, id } = options.after;
+      rows = rows.filter((m) => m.createdAt > createdAt || (m.createdAt === createdAt && m.id > id));
+      return rows.slice(0, limit).map((m) => ({ ...m }));
+    }
+    if (options?.before) {
+      const { createdAt, id } = options.before;
+      rows = rows.filter((m) => m.createdAt < createdAt || (m.createdAt === createdAt && m.id < id));
+      return rows.slice(-limit).map((m) => ({ ...m }));
+    }
+    return rows.slice(-limit).map((m) => ({ ...m }));
+  }
+
+  async searchMuseMessages(
+    accountId: string,
+    query: string,
+    options?: { excludeMessageIds?: readonly string[]; limit?: number },
+  ): Promise<MuseMessageSearchHit[]> {
+    if (!accountId || accountId === "acct_unauthenticated") return [];
+    const tokens = parseMuseSearchTokens(query);
+    if (tokens.length === 0) return [];
+    const limit = Math.min(20, Math.max(1, Math.floor(options?.limit ?? 8)));
+    const excludeSet = new Set(options?.excludeMessageIds ?? []);
+
+    const candidates = [...this.museMessages.values()]
+      .filter(
+        (m) =>
+          m.accountId === accountId &&
+          (m.role === "user" || m.role === "assistant") &&
+          !excludeSet.has(m.id),
+      )
+      .sort(
+        (a, b) =>
+          b.createdAt.localeCompare(a.createdAt) || (a.id === b.id ? 0 : a.id > b.id ? -1 : 1),
+      );
+
+    const hits: MuseMessageSearchHit[] = [];
+    for (const msg of candidates) {
+      const text = extractSearchableMuseMessageText(msg.partsJson);
+      if (!matchesMuseSearchTokens(text, tokens)) continue;
+      hits.push({
+        id: msg.id,
+        role: msg.role,
+        snippet: buildMuseMessageSearchSnippet(text, tokens, 240),
+        createdAt: msg.createdAt,
+      });
+      if (hits.length >= limit) break;
+    }
+    return hits;
+  }
+
+  async deleteMuseMessage(accountId: string, messageId: string): Promise<void> {
+    const existing = this.museMessages.get(messageId);
+    if (existing && existing.accountId === accountId) {
+      this.museMessages.delete(messageId);
+    }
+  }
+
+  async clearMuseMessages(accountId: string): Promise<void> {
+    for (const [id, msg] of this.museMessages.entries()) {
+      if (msg.accountId === accountId) this.museMessages.delete(id);
+    }
+    this.museThreads.delete(accountId);
+    // Synchronous update so overlapping clears NEVER read the same epoch across an await.
+    let bucket = this.accountSettings.get(accountId);
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      this.accountSettings.set(accountId, bucket);
+    }
+    const prevEpoch = Number(bucket.get(MUSE_THREAD_EPOCH_SETTING_KEY)) || 0;
+    bucket.set(MUSE_THREAD_EPOCH_SETTING_KEY, String(prevEpoch + 1));
+  }
+
+  async getMuseThread(accountId: string): Promise<MuseThreadRecord | null> {
+    const found = this.museThreads.get(accountId);
+    return found ? { ...found } : null;
+  }
+
+  async upsertMuseThread(entry: MuseThreadRecord): Promise<void> {
+    this.museThreads.set(entry.accountId, { ...entry });
+  }
+
+  async compareAndUpsertMuseThread(
+    entry: MuseThreadRecord,
+    expectedCompactedThroughId: string | null,
+    expectedEpoch?: string | null,
+  ): Promise<boolean> {
+    if (expectedEpoch !== undefined) {
+      const currentRaw = this.accountSettings.get(entry.accountId)?.get(MUSE_THREAD_EPOCH_SETTING_KEY) ?? null;
+      const normCurrent = currentRaw && currentRaw !== "0" ? currentRaw : "0";
+      const normExpected = expectedEpoch && expectedEpoch !== "0" ? expectedEpoch : "0";
+      if (normCurrent !== normExpected) return false;
+    }
+    const existing = this.museThreads.get(entry.accountId) ?? null;
+    if (expectedCompactedThroughId === null) {
+      if (existing !== null) return false;
+      this.museThreads.set(entry.accountId, { ...entry });
+      return true;
+    }
+    if (!existing || existing.compactedThroughId !== expectedCompactedThroughId) {
+      return false;
+    }
+    this.museThreads.set(entry.accountId, { ...entry });
+    return true;
+  }
+
+  async upsertMuseSpace(entry: MuseSpaceRecord): Promise<void> {
+    this.museSpaces.set(`${entry.accountId}::${entry.slug}`, {
+      ...entry,
+      kind: normalizeMuseSpaceKind(entry.kind),
+    });
+  }
+
+  async listMuseSpaces(accountId: string): Promise<MuseSpaceRecord[]> {
+    return [...this.museSpaces.values()]
+      .filter((s) => s.accountId === accountId)
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt))
+      .map((s) => ({ ...s, kind: normalizeMuseSpaceKind(s.kind) }));
+  }
+
+  async deleteMuseSpace(accountId: string, slug: string): Promise<void> {
+    this.museSpaces.delete(`${accountId}::${slug}`);
+  }
+
+  async upsertUserMemory(entry: UserMemoryRecord): Promise<void> {
+    this.userMemories.set(`${entry.accountId}::${entry.key}`, { ...entry });
+  }
+
+  async listUserMemories(accountId: string): Promise<UserMemoryRecord[]> {
+    return [...this.userMemories.values()]
+      .filter((m) => m.accountId === accountId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((m) => ({ ...m }));
+  }
+
+  async deleteUserMemory(accountId: string, key: string): Promise<void> {
+    this.userMemories.delete(`${accountId}::${key}`);
+  }
+
   async obtainedEpisodesForSeason(
     trackedSeasonId: string,
     accountId: string = DEFAULT_ACCOUNT_ID,
   ): Promise<CrossDriveEpisodeOwnership[]> {
     const copies = await this.listEpisodeCopies(trackedSeasonId);
-    const storages = new Set<string>();
-    for (const snapshot of this.workflowRuns.values()) {
-      if (
-        snapshot.season.id === trackedSeasonId &&
-        (snapshot.accountId ?? DEFAULT_ACCOUNT_ID) === accountId
-      ) {
-        storages.add(snapshot.connectedStorageId ?? UNSCOPED_STORAGE);
-      }
-    }
+    const storages = this.currentSeasonDrives(trackedSeasonId, { accountId, connectedStorageId: null })
+      .map(snapshot => snapshot.connectedStorageId ?? UNSCOPED_STORAGE);
     const ownedStorages = new Set(
       (await this.listConnectedStorages(accountId)).map((s) => s.id),
     );
     for (const sid of storages) {
       if (sid !== UNSCOPED_STORAGE) ownedStorages.add(sid);
     }
-    const driveEpisodeBuckets = [...storages].map((storageId) => ({
+    const driveEpisodeBuckets = storages.map((storageId) => ({
       storageId,
       episodes: this.episodesBySeason.get(seasonScopeKey(trackedSeasonId, storageId)) ?? [],
     }));
@@ -1313,10 +2661,10 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     });
   }
 
-  async listDeadLinkKeys(options?: { now?: string }): Promise<string[]> {
+  async listDeadLinkKeys(options?: { now?: string; permanentOnly?: boolean }): Promise<string[]> {
     const now = options?.now ?? new Date().toISOString();
     return [...this.deadLinks.values()]
-      .filter((link) => link.expiresAt === null || link.expiresAt > now)
+      .filter((link) => link.expiresAt === null || (!options?.permanentOnly && link.expiresAt > now))
       .map((link) => link.key);
   }
 
@@ -1374,6 +2722,50 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return false;
   }
 
+  async listCuePosterPaths(accountId: string) {
+    const scope = normalizeScope(accountId);
+    const latestBySeason = new Map<string, { startedAt: string; posterPath: string | null | undefined }>();
+    for (const snapshot of this.workflowRuns.values()) {
+      if (!isVisibleTrackedSnapshot(snapshot) || !scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId)) {
+        continue;
+      }
+      const key = seasonScopeKey(snapshot.season.id, snapshot.connectedStorageId);
+      const current = latestBySeason.get(key);
+      if (!current || snapshot.workflowRun.startedAt.localeCompare(current.startedAt) > 0) {
+        latestBySeason.set(key, {
+          startedAt: snapshot.workflowRun.startedAt,
+          posterPath: snapshot.title.posterPath,
+        });
+      }
+    }
+    const paths = new Set<string>();
+    for (const { posterPath } of latestBySeason.values()) {
+      if (posterPath) paths.add(posterPath);
+    }
+    return [...paths].sort().slice(0, CUE_POSTER_PREVIEW_LIMIT);
+  }
+
+  async listAgentMemoryWorks(accountId: string) {
+    const byTitle = new Map<string, { count: number; latestUpdatedAt: string }>();
+    for (const row of this.agentMemories.values()) {
+      if (row.accountId !== accountId || row.scope !== "title" || !row.titleKey) continue;
+      const existing = byTitle.get(row.titleKey);
+      if (!existing) {
+        byTitle.set(row.titleKey, { count: 1, latestUpdatedAt: row.updatedAt });
+      } else {
+        existing.count += 1;
+        if (row.updatedAt > existing.latestUpdatedAt) existing.latestUpdatedAt = row.updatedAt;
+      }
+    }
+    const ordered = [...byTitle.entries()].sort(([keyA, a], [keyB, b]) => {
+      if (a.latestUpdatedAt !== b.latestUpdatedAt) {
+        return a.latestUpdatedAt > b.latestUpdatedAt ? -1 : 1;
+      }
+      return keyA < keyB ? -1 : keyA > keyB ? 1 : 0;
+    });
+    return Promise.all(ordered.map(async ([key, { count }]) => ({ key, count, title: await this.getMediaTitleName(key) })));
+  }
+
   async getMediaTitleName(titleKey: string): Promise<string | null> {
     for (const snapshot of this.workflowRuns.values()) {
       if (snapshot.title.id === titleKey) return snapshot.title.title;
@@ -1403,9 +2795,15 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
   // ---- user requests (see user-requests.ts). No await between read and write → atomic.
   async createUserMessage(input: Parameters<UserRequestStore["createUserMessage"]>[0]): Promise<UserMessage> {
+    const id = input.id?.trim() || `msg_${globalThis.crypto.randomUUID()}`;
+    const existing = this.userMessages.get(id);
+    if (existing) {
+      if (!sameWork(existing, input)) throw new Error("User message ID is unavailable");
+      return structuredClone(existing);
+    }
     const busy = [...this.userMessages.values()].some((m) => sameWork(m, input) && m.status === "processing");
     const row: UserMessage = {
-      id: `msg_${globalThis.crypto.randomUUID()}`,
+      id,
       accountId: input.accountId, drive: input.drive, titleKey: input.titleKey,
       body: input.body, episodeTags: [...input.episodeTags],
       status: "pending", urgent: busy, runId: null, reply: null,
@@ -1413,6 +2811,11 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     };
     this.userMessages.set(row.id, row);
     return structuredClone(row);
+  }
+
+  async getUserMessage(input: Parameters<UserRequestStore["getUserMessage"]>[0]): Promise<UserMessage | null> {
+    const row = this.userMessages.get(input.id);
+    return row?.accountId === input.accountId ? structuredClone(row) : null;
   }
 
   async listUserMessages(scope: UserMessageScope): Promise<UserMessage[]> {
@@ -1626,10 +3029,16 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return out;
   }
 
-  async saveWorkflowRunSnapshot(
-    input: PersistWorkflowRunSnapshotInput & { keepCurrentEpisodes?: boolean; requireTrackedSeason?: boolean },
-  ): Promise<void> {
-    const { keepCurrentEpisodes, requireTrackedSeason: _requireTrackedSeason, ...snapshot } = input;
+  // SQL stores a shared title independently of the per-season snapshots.
+  private preserveTitleGenres(title: MediaTitle): MediaTitle {
+    const rows = [...this.workflowRuns.values()].filter(row => row.title.id === title.id);
+    const next = withTitleGenres(title, rows[0]?.title.genres);
+    if (next.genres) for (const row of rows) row.title.genres = next.genres;
+    return next;
+  }
+
+  async saveWorkflowRunSnapshot(input: SaveWorkflowRunSnapshotInput): Promise<void> {
+    const { keepCurrentEpisodes, requireTrackedSeason: _requireTrackedSeason, expectedRunning, ...snapshot } = input;
     validateWorkflowRunSnapshot(snapshot);
 
     const cloned = cloneWorkflowValue(snapshot);
@@ -1639,6 +3048,11 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     // doesn't re-thread it) must keep the storage the run was queued onto, not
     // null it out. This is the storage analogue of §7's account-ownership lesson.
     const existing = this.workflowRuns.get(cloned.workflowRun.id);
+    if (expectedRunning && (!existing || existing.accountId !== cloned.accountId ||
+        (existing.connectedStorageId ?? null) !== (cloned.connectedStorageId ?? null) ||
+        !isSameRunningReservation(existing.workflowRun, expectedRunning))) {
+      throw new WorkflowRunReservationLostError();
+    }
     cloned.connectedStorageId =
       cloned.connectedStorageId ?? existing?.connectedStorageId ?? null;
     // Synchronous with the write below: no await, so an untrack cannot land between them.
@@ -1653,11 +3067,17 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     }
     const bucketKey = seasonScopeKey(cloned.season.id, cloned.connectedStorageId);
     if (keepCurrentEpisodes === true) {
-      const current = this.episodesBySeason.get(bucketKey);
-      if (current) cloned.episodes = cloneWorkflowValue(current);
+      const current = this.latestSeasonRecordSync(cloned.season.id, cloned.connectedStorageId);
+      if (current) {
+        cloned.title = cloneWorkflowValue(current.title);
+        cloned.season = cloneWorkflowValue(current.season);
+      }
+      const currentEpisodes = this.episodesBySeason.get(bucketKey);
+      if (currentEpisodes) cloned.episodes = cloneWorkflowValue(currentEpisodes);
       this.workflowRuns.set(cloned.workflowRun.id, cloned);
       return;
     }
+    cloned.title = this.preserveTitleGenres(cloned.title);
     this.workflowRuns.set(cloned.workflowRun.id, cloned);
     this.episodesBySeason.set(bucketKey, cloneWorkflowValue(cloned.episodes));
   }
@@ -1741,8 +3161,21 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       cloned.episodes = cloneWorkflowValue(this.episodesBySeason.get(bucketKey) ?? current.episodes);
       this.workflowRuns.set(cloned.workflowRun.id, cloned);
     } else {
+      cloned.title = this.preserveTitleGenres(cloned.title);
       this.workflowRuns.set(cloned.workflowRun.id, cloned);
       this.episodesBySeason.set(bucketKey, cloneWorkflowValue(cloned.episodes));
+      if (input.refreshSiblingSchedules) {
+        for (const row of this.workflowRuns.values()) {
+          if (row.accountId !== cloned.accountId || row.connectedStorageId === storageValue ||
+              row.season.mediaTitleId !== cloned.season.mediaTitleId || row.season.seasonNumber !== cloned.season.seasonNumber ||
+              this.latestSeasonRecordSync(row.season.id, row.connectedStorageId) !== row) continue;
+          const key = seasonScopeKey(row.season.id, row.connectedStorageId);
+          const updated = siblingSchedule(row.season, this.episodesBySeason.get(key) ?? [], cloned);
+          row.season = updated.season;
+          row.episodes = cloneWorkflowValue(updated.episodes);
+          this.episodesBySeason.set(key, updated.episodes);
+        }
+      }
     }
 
     return {
@@ -1891,6 +3324,18 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       .map((snapshot) => withDerivedEpisodeSummaries(cloneWorkflowValue(snapshot)));
   }
 
+  async listWorkflowRunActivity({ accountId, finishedSince, limit }: WorkflowRunActivityQuery): Promise<WorkflowRunActivity[]> {
+    return Array.from(this.workflowRuns.values()).filter(({ accountId: owner, workflowRun: run }) =>
+      owner === accountId && isUserVisibleWorkflowKind(run.kind) && !isStagingJanitorId(run.id) && !isStagingJanitorId(run.trackedSeasonId) &&
+      (isActiveWorkflowStatus(run.status) || (run.status !== "reserved" && run.finishedAt !== null && run.finishedAt >= finishedSince)),
+    ).sort(({ workflowRun: a }, { workflowRun: b }) =>
+      Number(isActiveWorkflowStatus(b.status)) - Number(isActiveWorkflowStatus(a.status)) ||
+      (b.finishedAt ?? b.startedAt).localeCompare(a.finishedAt ?? a.startedAt) || a.id.localeCompare(b.id),
+    ).slice(0, limit).map(({ workflowRun, title, season, connectedStorageId }) => cloneWorkflowValue({
+      workflowRun, title, seasonNumber: season.seasonNumber, connectedStorageId: connectedStorageId ?? null,
+    }));
+  }
+
   async findActiveStagingRecovery(input: {
     accountId: string;
     connectedStorageId: string | null;
@@ -1958,7 +3403,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     // Only an init run owns its season's tracking. Anything else (a replace_request
     // on a library that already has files) is just removed — plus, for a replace
     // run, any messages it held go back to pending.
-    if (!tearsDownTrackingOnCancel(stored.workflowRun.kind)) {
+    if (stored.workflowRun.repair || !tearsDownTrackingOnCancel(stored.workflowRun.kind)) {
       if (stored.workflowRun.kind === "replace_request") {
         // The user cancelled: nothing of this work stays urgent, or the idle scan would
         // queue it again within seconds. It waits for the patrol (or 现在处理).
@@ -2101,24 +3546,40 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return { status: "retried" };
   }
 
+  private currentSeasonDrives(trackedSeasonId: string, scope: WorkflowScope) {
+    // Compare only the current snapshot of each drive. A superseded run may
+    // have had a higher count before a metadata correction.
+    const current = new Map<string, PersistWorkflowRunSnapshotInput>();
+    for (const snapshot of this.workflowRuns.values()) {
+      if (snapshot.season.id !== trackedSeasonId || !isVisibleTrackedSnapshot(snapshot) ||
+          !scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId)) continue;
+      const drive = snapshot.connectedStorageId ?? UNSCOPED_STORAGE;
+      const previous = current.get(drive);
+      if (!previous || snapshot.workflowRun.startedAt >= previous.workflowRun.startedAt) current.set(drive, snapshot);
+    }
+    return [...current.values()].sort((a, b) => {
+      const left = a.connectedStorageId ?? UNSCOPED_STORAGE;
+      const right = b.connectedStorageId ?? UNSCOPED_STORAGE;
+      const progress = b.season.latestAiredEpisode - a.season.latestAiredEpisode;
+      if (progress !== 0 || left === right) return progress;
+      return left < right ? -1 : 1;
+    });
+  }
+
   async getTrackedSeasonState(
     trackedSeasonId: string,
     scopeArg: ScopeArg = undefined,
   ): Promise<TrackedSeasonState | null> {
     const scope = normalizeScope(scopeArg);
-    const latestSnapshot = Array.from(this.workflowRuns.values())
-      .filter(
-        (snapshot) =>
-          isVisibleTrackedSnapshot(snapshot) &&
-          snapshot.season.id === trackedSeasonId &&
-          scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId),
-      )
-      .sort((a, b) => b.workflowRun.startedAt.localeCompare(a.workflowRun.startedAt))[0];
+    const drives = this.currentSeasonDrives(trackedSeasonId, scope);
+    const latestSnapshot = drives[0];
     if (!latestSnapshot) {
       return null;
     }
 
+    const maxTotalEpisodes = Math.max(...drives.map(d => d.season.totalEpisodes));
     return cloneWorkflowValue({
+      ...(maxTotalEpisodes > latestSnapshot.season.totalEpisodes ? { maxTotalEpisodes } : {}),
       accountId: latestSnapshot.accountId ?? DEFAULT_ACCOUNT_ID,
       connectedStorageId: latestSnapshot.connectedStorageId ?? null,
       title: latestSnapshot.title,
@@ -2234,6 +3695,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   }
 
   async listNotifications(input?: {
+    trackedSeasonId?: string;
     limit?: number;
     accountId?: string;
     connectedStorageId?: string | null;
@@ -2246,6 +3708,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     );
     const since = input?.since;
     const all = [...this.workflowRuns.values()]
+      .filter(snapshot => input?.trackedSeasonId === undefined || snapshot.workflowRun.trackedSeasonId === input.trackedSeasonId)
       .filter((snapshot) => scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId))
       .flatMap((snapshot) =>
         snapshot.notifications.map((notification) => ({
@@ -2259,7 +3722,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       )
       .filter((notification) => isUserVisibleNotificationKind(notification.kind))
       .filter((notification) => since === undefined || notification.createdAt >= since);
-    all.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    all.sort((left, right) => right.createdAt.localeCompare(left.createdAt) ||
+      (left.id === right.id ? 0 : left.id < right.id ? 1 : -1));
     return all.slice(0, input?.limit ?? 100);
   }
 
@@ -2308,7 +3772,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
         episodes: [],
       });
       this.workflowRuns.set(expired.workflowRun.id, expired);
-      this.episodesBySeason.set(seasonScopeKey(expired.season.id, expired.connectedStorageId), []);
+      if (!expired.workflowRun.repair) this.episodesBySeason.set(seasonScopeKey(expired.season.id, expired.connectedStorageId), []);
     }
   }
 }
@@ -2435,6 +3899,7 @@ export function findStagingRecoveryIn(
 
 export function workflowSnapshotFromReservation(input: ReserveWorkflowRunInput): PersistWorkflowRunSnapshotInput {
   const {
+    refreshSiblingSchedules: _refreshSiblingSchedules,
     blockIfEpisodeStatesExist: _blockIfEpisodeStatesExist,
     requireTrackedSeason: _requireTrackedSeason,
     keepCurrentEpisodes: _keepCurrentEpisodes,

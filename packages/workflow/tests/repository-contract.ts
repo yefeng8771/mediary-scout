@@ -1,15 +1,20 @@
+import { commitCalibration } from "../src/calibration-store.js";
 import { describe, it, expect, afterEach } from "vitest";
 import {
   DuplicateUsernameError,
+  failWorkflowRun,
+  WorkflowRunReservationLostError,
   type ReserveWorkflowRunInput,
   type TrackedSeasonState,
   type WorkflowRepository,
 } from "../src/repository.js";
 import type { Account } from "../src/account-credentials.js";
-import type { TransferAttempt } from "../src/domain.js";
+import { createEpisodeStates, type TransferAttempt } from "../src/domain.js";
+import { getTrackedSeasonStatusView } from "../src/queries.js";
 import { workflowPersistenceFixture } from "./workflow-fixtures.js";
 import { queueReplaceRequest } from "../src/replace-request.js";
 import { handleWorkflowRunFailure } from "../src/worker.js";
+import { createStubAcquisitionModel, FakeResourceProvider, FakeStorageExecutor, runScheduledType3Monitoring } from "../src/index.js";
 
 /** A factory that yields a FRESH, empty repository and a teardown. Postgres/SQLite
  *  return async; InMemory is sync — accept both. */
@@ -34,6 +39,303 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       return repo;
     }
 
+    it("P4.5 refreshes one schedule across three drives without copying ownership, even on a no-coverage patrol", async () => {
+      const repository = await fresh();
+      const { title, season, workflowRun } = workflowPersistenceFixture();
+      const trackedSeasonId = title.id + "_s1";
+      const drives = ["115", "quark", "guangya", "other"];
+      for (const drive of drives) {
+        const s = { ...season, id: trackedSeasonId, totalEpisodes: drive === "guangya" ? 28 : 32, latestAiredEpisode: 28,
+          storageDirectoryId: "dir_" + drive };
+        const episodes = createEpisodeStates({ ...s, trackedSeasonId });
+        for (const [index, ep] of episodes.entries()) {
+          if (drive === "115" && index < 28 || drive === "quark" && [28, 29].includes(index)) {
+            Object.assign(ep, { obtained: true, verifiedFileIds: [drive + ep.episodeCode] });
+          }
+        }
+        await repository.saveWorkflowRunSnapshot({ title, season: s, episodes, connectedStorageId: drive,
+          accountId: drive === "other" ? "acct_other" : "acct_default",
+          workflowRun: { ...workflowRun, id: "seed_" + drive, trackedSeasonId },
+          notifications: [], transferAttempts: [], decisions: [], resourceSnapshots: [] });
+      }
+      const results = await runScheduledType3Monitoring({ repository, storage: new FakeStorageExecutor(),
+        model: createStubAcquisitionModel(), resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
+        storageParentDirectoryId: "root", now: () => "2026-12-30T00:00:00Z",
+        isPatrolPaused: async ({ accountId }) => accountId !== "acct_default",
+        syncSeasonMetadata: async () => ({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31,
+          airDates: new Map([[32, "2026-12-30"], [33, "2026-12-31"]]), episodeTitles: new Map([[32, "重逢"]]) }),
+      });
+      expect(results).toMatchObject([{ status: "ran", workflowStatus: "no_coverage" }]);
+      expect((await repository.listNotifications())[0]?.report?.realMissing).toEqual(["E31", "E32"]);
+      const rows = await repository.listAllTrackedSeasonStates();
+      expect(rows).toHaveLength(4);
+      expect(rows.filter(r => r.accountId === "acct_default").map(r => r.season.latestAiredEpisode)).toEqual([32, 32, 32]);
+      for (const { season, episodes, connectedStorageId: drive } of rows) {
+        if (drive === "other") { expect(season.latestAiredEpisode).toBe(28); continue; }
+        expect(season).toMatchObject({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31 });
+        if (drive !== "115") expect(season.storageDirectoryId).toBe("dir_" + drive);
+        expect(episodes[31]).toMatchObject({ airDate: "2026-12-30", airStatus: "aired", title: "重逢", obtained: false });
+        expect(episodes[32]).toMatchObject({ airDate: "2026-12-31", airStatus: "unaired", verifiedFileIds: [] });
+        expect(episodes.filter(e => e.obtained)).toHaveLength(drive === "115" ? 28 : drive === "quark" ? 2 : 0);
+        for (const e of episodes) expect(e.verifiedFileIds).toEqual(e.obtained ? [drive + e.episodeCode] : []);
+      }
+    });
+
+    it("uses the freshest airing evidence across drives without mixing pinned inventories", async () => {
+      const repository = await fresh();
+      const base = workflowPersistenceFixture();
+      const trackedSeasonId = "tmdb_tv_283938_s1";
+      const title = { ...base.title, id: "tmdb_tv_283938", tmdbId: 283938, title: "学生会也有洞！" };
+      const scope = { accountId: "acct_default", connectedStorageId: null };
+      for (const [drive, latestAiredEpisode, day, owned] of [
+        ["old-a", 4, 24, []], ["old-b", 4, 23, []],
+        ["current", 11, 20, [1, 2, 3, 4, 5, 6, 7, 11]], ["split", 10, 21, [8, 9, 10]],
+      ] as const) {
+        const season = { ...base.season, id: trackedSeasonId, mediaTitleId: title.id, totalEpisodes: 12, latestAiredEpisode };
+        const episodes = createEpisodeStates({ ...season, trackedSeasonId });
+        for (const n of owned) Object.assign(episodes[n - 1]!, { obtained: true, verifiedFileIds: [drive + n] });
+        if (drive === "split") episodes[7]!.metadataStatus = "provider_ahead";
+        await repository.saveWorkflowRunSnapshot({
+          ...scope, connectedStorageId: drive, title, season, episodes,
+          workflowRun: { ...base.workflowRun, id: drive, trackedSeasonId, startedAt: `2026-12-${day}T00:00:00Z` },
+          resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+        });
+      }
+      const view = await getTrackedSeasonStatusView({ repository, trackedSeasonId, scope });
+      expect(view?.episodes.slice(7, 11).map(e => [e.airStatus, e.metadataStatus, e.displayState, e.drives?.[0]?.storageId]))
+        .toEqual(["split", "split", "split", "current"].map(drive => ["aired", "confirmed", "obtained", drive]));
+      expect(view).toMatchObject({ latestAiredEpisode: 11, obtainedCount: 11, providerAheadEpisodes: [], missingAiredCount: 0 });
+      expect((await repository.getTrackedSeasonState(trackedSeasonId, scope))?.connectedStorageId).toBe("current");
+      const pinned = await getTrackedSeasonStatusView({ repository, trackedSeasonId, scope: { ...scope, connectedStorageId: "old-a" } });
+      expect(pinned).toMatchObject({ latestAiredEpisode: 4, obtainedCount: 0 });
+      expect(pinned?.episodes[7]).toMatchObject({ airStatus: "unaired", obtained: false });
+    });
+
+    it("keeps the longer schedule and dated episodes from a less advanced drive", async () => {
+      const repository = await fresh();
+      const { title, season, workflowRun } = workflowPersistenceFixture();
+      const trackedSeasonId = season.id;
+      for (const [drive, totalEpisodes, latestAiredEpisode] of [["a", 10, 10], ["b", 12, 9]] as const) {
+        const episodes = createEpisodeStates({ trackedSeasonId, seasonNumber: 1, totalEpisodes, latestAiredEpisode });
+        if (drive === "b") {
+          Object.assign(episodes[9]!, { airDate: "2099-10-10", title: "远方", obtained: true, verifiedFileIds: ["file"] });
+          Object.assign(episodes[10]!, { airDate: "2099-10-17", title: "下一集" });
+        }
+        await repository.saveWorkflowRunSnapshot({
+          title, connectedStorageId: drive, season: { ...season, totalEpisodes, latestAiredEpisode },
+          workflowRun: { ...workflowRun, id: drive }, episodes,
+          resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+        });
+      }
+      const view = await getTrackedSeasonStatusView({ repository, trackedSeasonId });
+      expect(view?.totalEpisodes).toBe(12);
+      expect(view?.episodes.slice(9)).toMatchObject([
+        { airDate: "2099-10-10", title: "远方", airStatus: "unaired", displayState: "provider_ahead" },
+        { airDate: "2099-10-17", title: "下一集", obtained: false, displayState: "unaired" },
+        { episodeCode: "S01E12", obtained: false, displayState: "unaired" },
+      ]);
+    });
+
+    it("resolves tied drives and conflicting fallback dates independently of insertion order", async () => {
+      const { title, season, workflowRun } = workflowPersistenceFixture();
+      const trackedSeasonId = season.id;
+      const progress = { a: 10, Z: 10, b: 9, c: 8 };
+      for (const order of [["a", "Z", "b", "c"], ["c", "b", "Z", "a"]] as const) {
+        const repository = await fresh();
+        for (const drive of order) {
+          const latestAiredEpisode = progress[drive];
+          const totalEpisodes = drive === "c" ? 12 : 10;
+          const episodes = createEpisodeStates({ trackedSeasonId, seasonNumber: 1, totalEpisodes: 10, latestAiredEpisode });
+          if (drive !== "Z") episodes[9]!.airDate = drive === "a" ? "2001-01-01" : "2099-01-01";
+          if (drive === "c") episodes.push({ ...episodes[0]!, episodeCode: "S02E20" });
+          await repository.saveWorkflowRunSnapshot({
+            title, connectedStorageId: drive, season: { ...season, totalEpisodes, latestAiredEpisode },
+            workflowRun: { ...workflowRun, id: drive }, episodes,
+            resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+          });
+        }
+        expect((await repository.getTrackedSeasonState(trackedSeasonId))?.connectedStorageId).toBe("Z");
+        const view = await getTrackedSeasonStatusView({ repository, trackedSeasonId });
+        expect(view?.totalEpisodes).toBe(12);
+        expect(view?.episodes).toHaveLength(10);
+        expect(view?.episodes[9]).toMatchObject({ airDate: "2001-01-01", airStatus: "aired" });
+      }
+    });
+
+    it("compares the current drive correction even when two snapshots share the same timestamp", async () => {
+      const repository = await fresh();
+      const { title, season, workflowRun } = workflowPersistenceFixture();
+      for (const [drive, latestAiredEpisode] of [["a", 11], ["a", 4], ["b", 10]] as const) {
+        await repository.saveWorkflowRunSnapshot({
+          title, connectedStorageId: drive, season: { ...season, totalEpisodes: 12, latestAiredEpisode },
+          workflowRun: { ...workflowRun, id: drive + latestAiredEpisode },
+          episodes: createEpisodeStates({ trackedSeasonId: season.id, seasonNumber: 1, totalEpisodes: 12, latestAiredEpisode }),
+          resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+        });
+      }
+      expect((await repository.getTrackedSeasonState(season.id))?.connectedStorageId).toBe("b");
+    });
+
+    it("CAS-fills only missing tracked genre IDs, without changing episode/copy evidence or stale-snapshot loss", async () => {
+      const repo = await fresh();
+      const accountId = "acct_default";
+      const fixture = workflowPersistenceFixture();
+      const { id, type, tmdbId } = fixture.title;
+      const target = { id, type, tmdbId };
+      const fill = { ...target, accountId, genres: [35, 16, 35] };
+      expect(await repo.compareAndSetTitleGenres!(fill)).toBe(false);
+      await repo.saveWorkflowRunSnapshot({ ...fixture, accountId });
+      const before = await repo.listTrackedSeasonStates(accountId);
+      const copies = await repo.listEpisodeCopies!(fixture.season.id);
+      expect(await repo.listTitlesMissingGenreIndex!(accountId)).toEqual([target]);
+      expect(await repo.listTitlesMissingGenreIndex!("other")).toEqual([]);
+      for (const change of [{ accountId: "other" }, { tmdbId: 999 }, { type: "movie" as const }, { genres: [0] }]) {
+        expect(await repo.compareAndSetTitleGenres!({ ...fill, ...change })).toBe(false);
+      }
+      expect(await repo.compareAndSetTitleGenres!(fill)).toBe(true);
+      expect(await repo.listTrackedSeasonStates(accountId)).toEqual(before.map(s => ({ ...s, title: { ...s.title, genres: [16, 35] } })));
+      expect(await repo.listEpisodeCopies!(fixture.season.id)).toEqual(copies);
+      await repo.saveWorkflowRunSnapshot({ ...fixture, accountId });
+      expect((await repo.listTrackedSeasonStates(accountId))[0]!.title.genres).toEqual([16, 35]);
+      await repo.saveWorkflowRunSnapshot({ ...fixture, accountId, title: { ...fixture.title, genres: [] } });
+      expect(await repo.compareAndSetTitleGenres!(fill)).toBe(false);
+      expect(await repo.listTitlesMissingGenreIndex!(accountId)).toEqual([]);
+      expect((await repo.listTrackedSeasonStates(accountId))[0]!.title.genres).toEqual([]);
+      const key = { tmdbKind: "tv", tmdbId, seasonNumber: 0 } as const;
+      await repo.upsertTmdbEnrichment!({ ...key, fetchedAt: "2026-01-01T00:00:00Z",
+        titleData: { genres: ["动画"], genreIds: [35, 16, 35], people: [], studios: [] } });
+      expect(await repo.listTmdbEnrichmentMeta!([key])).toMatchObject([{ ...key, genreIds: [16, 35] }]);
+
+      // runOnly / keepCurrentEpisodes saveWorkflowRunSnapshot must not mutate stored title genres.
+      await repo.saveWorkflowRunSnapshot({
+        ...fixture,
+        accountId,
+        keepCurrentEpisodes: true,
+        title: { ...fixture.title, genres: [99] },
+      });
+      expect((await repo.listTrackedSeasonStates(accountId))[0]!.title.genres).toEqual([]);
+      expect((await repo.getWorkflowRunSnapshot(fixture.workflowRun.id, accountId))!.title.genres).toEqual([]);
+
+      // reserveWorkflowRun returns normalized and inherited genres matching the database row.
+      const resRepo = await fresh();
+      const resFixture = workflowPersistenceFixture();
+      const reservedNormalized = await resRepo.reserveWorkflowRun({
+        accountId,
+        title: { ...resFixture.title, genres: [35, 16, 35] },
+        season: resFixture.season,
+        workflowRun: { ...resFixture.workflowRun, id: "run_genre_norm", status: "queued" },
+        episodes: resFixture.episodes,
+        resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+      });
+      expect(reservedNormalized.status).toBe("reserved");
+      if (reservedNormalized.status === "reserved") {
+        expect(reservedNormalized.snapshot.title.genres).toEqual([16, 35]);
+      }
+      const { genres: _omitted, ...titleWithoutGenres } = resFixture.title;
+      const reservedInherited = await resRepo.reserveWorkflowRun({
+        accountId,
+        title: titleWithoutGenres,
+        season: { ...resFixture.season, id: `${resFixture.title.id}_s2`, seasonNumber: 2 },
+        workflowRun: { ...resFixture.workflowRun, id: "run_genre_inherit", trackedSeasonId: `${resFixture.title.id}_s2`, status: "queued" },
+        episodes: [],
+        resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+      });
+      expect(reservedInherited.status).toBe("reserved");
+      if (reservedInherited.status === "reserved") {
+        expect(reservedInherited.snapshot.title.genres).toEqual([16, 35]);
+      }
+    });
+
+    if (name !== "InMemory") describe("library calibration snapshots", () => {
+      const accountId = "acct_default";
+      const guard = { key: "virtual_emby_backfill_status", value: "our-lease" };
+      async function seed() {
+        const repo = await fresh();
+        for (const id of ["a", "b"]) await repo.upsertConnectedStorage({
+          id, accountId, provider: "pan115", providerUid: id, label: id, payload: {},
+          createdAt: "2026-12-01T00:00:00Z", rootCid: "root", tvCid: "tv", moviesCid: "movie", animeCid: "anime",
+        });
+        const fixture = workflowPersistenceFixture();
+        fixture.episodes[0]!.obtained = true;
+        fixture.episodes[0]!.verifiedFileIds = [];
+        await repo.saveWorkflowRunSnapshot({ ...fixture, accountId, connectedStorageId: "a" });
+        await repo.setAccountSetting(accountId, guard.key, guard.value);
+        const observed = await repo.readSyncProjection!(accountId);
+        const copy = { trackedSeasonId: fixture.season.id, episodeCode: "S01E01", storageId: "b",
+          fileIds: ["919988877766655544"], recordedAt: "2026-12-05T00:00:00Z", sizeBytes: 2_500_000_000,
+          quality: null, runId: "real_original", fileStatus: "present" as const, verifiedAt: "2026-12-15T00:00:00Z" };
+        const updates = [{ seasonId: fixture.season.id, storageId: "b", directoryId: "right", copies: [copy] }];
+        return { repo, fixture, copy, updates, save: () => commitCalibration({ repo, accountId, observed, updates, guard }) };
+      }
+      it("prunes just one dead legacy file, retains a sibling and ignores a stale failure", async () => {
+        const {repo,fixture}=await seed();
+        const ep = fixture.episodes[0]!;
+        ep.verifiedFileIds=["dead","good"];
+        await repo.saveWorkflowRunSnapshot({...fixture,accountId,connectedStorageId:"a"});
+        const mark = (fileId:string) => repo.markEpisodeCopyFileMissing!({trackedSeasonId:fixture.season.id,
+          episodeCode:ep.episodeCode, storageId:"a",fileId,verifiedAt:"2026-12-15T12:00:00Z"});
+        await mark("unknown");
+        expect(await repo.listEpisodeCopies!(fixture.season.id)).toEqual([]);
+        await mark("dead");
+        await mark("dead");
+        const [survivor] = await repo.listEpisodeCopies!(fixture.season.id);
+        expect(survivor?.fileIds).toEqual(["good"]);
+        expect(survivor?.fileStatus ?? "present").toBe("present");
+        expect((await repo.readSyncProjection!(accountId)).episode_copies[0]?.file_status).toBe("present");
+        await mark("good");
+        expect(await repo.listEpisodeCopies!(fixture.season.id)).toMatchObject([{fileIds:["good"],fileStatus:"missing_on_drive"}]);
+        expect((await repo.listEpisodeStates(fixture.season.id,{accountId,connectedStorageId:"a"}))[0]?.obtained).toBe(true);
+      });
+      it("persists cross-drive evidence without inventing an acquisition or changing tracking history", async () => {
+        const { repo, fixture, copy, save } = await seed();
+        const before = await repo.readSyncProjection!(accountId);
+        await repo.setSetting("unrelated", "unchanged");
+        expect(await save()).toBe(true);
+        const states = await repo.listTrackedSeasonStates({ accountId, connectedStorageId: null });
+        expect(states).toHaveLength(2);
+        expect(states.find(s => s.connectedStorageId === "a")?.episodes).toEqual(fixture.episodes);
+        const other = states.find(s => s.connectedStorageId === "b")!;
+        expect(other.season.storageDirectoryId).toBe("right");
+        expect(other.episodes.filter(e => e.obtained).map(e => e.episodeCode)).toEqual(["S01E01"]);
+        const after = await repo.readSyncProjection!(accountId);
+        expect(after.playback_progress).toEqual(before.playback_progress);
+        expect(after.episode_copies).toHaveLength(1);
+        expect((await repo.listEpisodeCopies!(fixture.season.id))[0]!.fileIds).toEqual(copy.fileIds);
+        expect(await save()).toBe(false);
+        expect(await repo.getSetting("unrelated")).toBe("unchanged");
+      });
+      it("never writes through a superseded lease or stale drive binding", async () => {
+        const { repo, fixture, save } = await seed();
+        await repo.setAccountSetting(accountId, guard.key, "different-lease");
+        expect(await save()).toBe(false);
+        await repo.setAccountSetting(accountId, guard.key, guard.value);
+        await repo.upsertConnectedStorage({ id: "b", accountId, provider: "pan115", providerUid: "b",
+          tvCid: "new-tv", payload: {}, createdAt: "2026-12-01T00:00:00Z" });
+        expect(await save()).toBe(false);
+        expect(await repo.listEpisodeCopies!(fixture.season.id)).toEqual([]);
+      });
+      it("does not undo an untrack while cloud listings were in progress", async () => {
+        const { repo, fixture, save } = await seed();
+        await repo.untrackTitle(fixture.title.tmdbId, { accountId, connectedStorageId: "a" }, "tv");
+        expect(await save()).toBe(false);
+        expect(await repo.listEpisodeCopies!(fixture.season.id)).toEqual([]);
+        expect(await repo.listTrackedSeasonStates({accountId, connectedStorageId:null})).toEqual([]);
+      });
+    });
+
+    it("reads only the current account's acquisition leases for activity polling", async () => {
+      const repo = await fresh();
+      const logicalKey = "acquire:115:owner:movie:23";
+      for (const [accountId, coll, key] of [
+        ["owner", "lease", logicalKey], ["other", "lease", logicalKey], ["owner", "setting", logicalKey],
+        ["owner", "lease", "patrol"], ["owner", "lease", "acquireX:other"], ["owner", "lease", "ACQUIRE:other"],
+      ] as const) {
+        await repo.upsertSyncStateRecord!({ accountId, coll, logicalKey: key, remoteRev: 2,
+          localHash: "a", pushedHash: "a", updatedAt: "2026-10-10T00:00:00Z", envelopeJson: "{}" });
+      }
+      expect(await repo.listSyncAcquisitionTickets!("owner")).toMatchObject([{ accountId: "owner", coll: "lease", logicalKey }]);
+    });
+
     describe("settings", () => {
       it("round-trips an instance setting and returns null for unknown keys", async () => {
         const repo = await fresh();
@@ -42,6 +344,52 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         expect(await repo.getSetting("daily_sweep_time")).toBe("06:00");
         await repo.setSetting("daily_sweep_time", "07:30"); // upsert overwrites
         expect(await repo.getSetting("daily_sweep_time")).toBe("07:30");
+      });
+
+      it.each(["daily_sweep_times", "patrol_max_concurrent_runs"])("serializes competing %s revisions and rejects a stale undo after an ABA change", async key => {
+        const repo = await fresh();
+        const version = key + ":revision";
+        expect(await repo.getSetting(version)).toBeNull();
+        const values = key === "daily_sweep_times" ? ['["00:00"]', '["23:59"]'] : ["1", "5"];
+        const writes = await Promise.allSettled(values.map((value, i) =>
+          repo.setSetting(key, value, { expected: null, revision: "rev-" + i })));
+        expect(writes.filter(r => r.status === "fulfilled")).toHaveLength(1);
+        const rejected = writes.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+        expect(rejected).toHaveLength(1);
+        expect((rejected[0]!.reason as Error).message).toBe("setting_conflict");
+        const winner = writes.findIndex(r => r.status === "fulfilled");
+        const first = await repo.getSetting(version);
+        expect(first).toBe("rev-" + winner);
+        expect(await repo.getSetting(key)).toBe(values[winner]);
+        await expect(repo.setSetting(key, values[1 - winner]!, { expected: first, revision: first! })).rejects.toThrow("setting_conflict");
+        expect(await repo.getSetting(key)).toBe(values[winner]);
+        const guardedRace = await Promise.allSettled(values.map((value, i) =>
+          repo.setSetting(key, value, { expected: first, revision: "rev-next-" + i })));
+        expect(guardedRace.filter(r => r.status === "fulfilled")).toHaveLength(1);
+        const guardedRejected = guardedRace.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+        expect(guardedRejected).toHaveLength(1);
+        expect((guardedRejected[0]!.reason as Error).message).toBe("setting_conflict");
+        const secondWinner = guardedRace.findIndex(r => r.status === "fulfilled");
+        const second = await repo.getSetting(version);
+        expect(second).toBe("rev-next-" + secondWinner);
+        await repo.setSetting(key, values[1 - secondWinner]!);
+        await repo.setSetting(key, values[secondWinner]!);
+        expect(await repo.getSetting(version)).not.toBe(second);
+        await expect(repo.setSetting(key, "stale", { expected: second, revision: "rev-old" })).rejects.toThrow("setting_conflict");
+        const beforeDelete = await repo.getSetting(version);
+        await repo.deleteSetting(key);
+        expect(await repo.getSetting(version)).not.toBe(beforeDelete);
+        await expect(repo.setSetting(key, "recreate", { expected: beforeDelete, revision: "rev-after-del" })).rejects.toThrow("setting_conflict");
+        if (repo.setSettingIfAbsent) {
+          const beforeAbsent = await repo.getSetting(version);
+          expect(await repo.setSettingIfAbsent(key, values[0]!)).toBe(values[0]);
+          const afterAbsent = await repo.getSetting(version);
+          expect(afterAbsent).not.toBe(beforeAbsent);
+          expect(await repo.setSettingIfAbsent(key, values[1]!)).toBe(values[0]);
+          expect(await repo.getSetting(version)).toBe(afterAbsent);
+          await expect(repo.setSetting(key, "stale-absent", { expected: beforeAbsent, revision: "rev-stale-absent" })).rejects.toThrow("setting_conflict");
+        }
+        expect(await repo.getSetting(key)).toBe(values[0]);
       });
 
       it("deleteSetting removes a key and is a no-op for unknown keys", async () => {
@@ -83,6 +431,26 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         await repo.claimUserMessages({ ...scope, runId: "run_1", now: t1 });
         expect(await repo.editUserMessage({ accountId: "acct_a", id: a.id, body: "x", episodeTags: [], now: t1 })).toBeNull();
         expect(await repo.withdrawUserMessage({ accountId: "acct_a", id: a.id, now: t1 })).toBe(false);
+      });
+
+      it("reuses a supplied message ID without overwriting or resurrecting the existing row", async () => {
+        const repo = await fresh();
+        const id = "msg_order_stable-request";
+        const input = { ...scope, id: ` ${id} `, body: "原留言", episodeTags: ["S01E01"], now: t0 };
+        const [first, second] = await Promise.all([repo.createUserMessage(input), repo.createUserMessage(input)]);
+        expect(first.id).toBe(id);
+        expect(second).toEqual(first);
+        expect(await repo.listUserMessages(scope)).toEqual([first]);
+        expect(await repo.getUserMessage({ accountId: "acct_b", id })).toBeNull();
+        await expect(repo.createUserMessage({ ...input, accountId: "acct_b" })).rejects.toThrow();
+        await expect(repo.createUserMessage({ ...input, titleKey: "tmdb_tv_999" })).rejects.toThrow();
+
+        expect(await repo.withdrawUserMessage({ ...scope, id, now: t1 })).toBe(true);
+        const withdrawn = { ...first, status: "withdrawn", updatedAt: t1 };
+        expect(await repo.getUserMessage({ ...scope, id })).toEqual(withdrawn);
+        expect(await repo.createUserMessage({ ...input, body: "重试时的不同留言", now: t1 })).toEqual(withdrawn);
+        expect(await repo.listUserMessages(scope)).toEqual([]);
+        expect((await repo.createUserMessage({ ...input, id: " " })).id).toMatch(/^msg_[\da-f-]{36}$/);
       });
 
       it("never lets another account touch a message", async () => {
@@ -953,6 +1321,52 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         );
       });
 
+      it("sets an initial password only once and never replaces a configured one", async () => {
+        const repo = await fresh();
+        await ensureDefaultAccount(repo);
+        const attempts = await Promise.all(["first", "second"].map(hash => repo.setInitialPassword("acct_default", hash)));
+        expect(attempts.filter(Boolean)).toHaveLength(1);
+        expect((await repo.getAccountById("acct_default"))?.passwordHash).toBe(attempts[0] ? "first" : "second");
+        expect(await repo.setInitialPassword("acct_default", "unexpected")).toBe(false);
+        expect(await repo.setInitialPassword("absent", "ignored")).toBe(false);
+      });
+
+      it("revokes every browser at reset and rejects stale concurrent logins", async () => {
+        const repo = await fresh();
+        await ensureDefaultAccount(repo);
+        const session = { id: "here", accountId: "acct_default", createdAt: "2026-01-01", expiresAt: "2026-01-03" };
+        await repo.setAccountPassword(session.accountId, "before");
+        expect(await repo.createSession(session, "before")).toBe(true);
+        await repo.setAccountPassword(session.accountId, "after");
+        expect(await repo.getSession("here")).toBeNull();
+        expect(await repo.createSession(session, "before")).toBe(false);
+        expect(await repo.getSession("here")).toBeNull();
+      });
+
+      it("lists only live remote browsers for this account, keeping legacy sessions separate", async () => {
+        const repo = await fresh();
+        const base = { accountId: "acct_x", createdAt: "2026-01-01", expiresAt: "2026-01-03" };
+        await repo.createSession({ ...base, id: "existing" });
+        const current = { ...base, id: "here", remoteDevice: "Safari · iPhone", remoteOrigin: "https://cinema.example", remoteEntry: "proxy" as const };
+        await repo.createSession(current);
+        await repo.createSession({ ...current, id: "peer", accountId: "acct_y" });
+        await repo.createSession({ ...current, id: "past", expiresAt: "2026-01-02" });
+        const legacyDeviceOnly = { ...base, id: "device-only", remoteDevice: "Legacy Safari" };
+        await repo.createSession(legacyDeviceOnly);
+        const listed = await repo.listRemoteSessions("acct_x", "2026-01-02");
+        expect(listed).toHaveLength(2);
+        expect(listed).toEqual(expect.arrayContaining([current, legacyDeviceOnly]));
+        const readLegacy = listed.find(s => s.id === "device-only")!;
+        expect(readLegacy).not.toHaveProperty("remoteOrigin");
+        expect(readLegacy).not.toHaveProperty("remoteEntry");
+        expect(await repo.getSession("here")).toEqual(current);
+        expect(await repo.getSession("device-only")).toEqual(legacyDeviceOnly);
+        await repo.deleteSession("here");
+        expect(await repo.listRemoteSessions("acct_x", "2026-01-02")).toEqual([legacyDeviceOnly]);
+        expect(await repo.getSession("existing")).toMatchObject(base);
+        expect(await repo.getSession("peer")).not.toBeNull();
+      });
+
       it("round-trips and deletes a session", async () => {
         const repo = await fresh();
         await repo.createSession({
@@ -1041,6 +1455,28 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
     });
 
     describe("episode_copies", () => {
+      it("does not promote a historical requested resolution to file evidence on later patrols", async () => {
+        const repo = await fresh();
+        const row = { trackedSeasonId: "tmdb_movie_3_movie", episodeCode: "S01E01", storageId: "cs_2",
+          fileIds: ["same-file"], sizeBytes: 2100, quality: "4K", runId: "virtual_emby_backfill", recordedAt: "2026-11-08T00:00:00Z" };
+        for (const fileIds of [[], row.fileIds]) {
+          await repo.upsertEpisodeCopies!([row, { ...row, fileIds, quality: null, runId: "later_patrol" }]);
+          expect((await repo.listEpisodeCopies!(row.trackedSeasonId))[0]).toMatchObject({ fileIds: row.fileIds, quality: null });
+        }
+        await repo.upsertEpisodeCopies!([row, { ...row, quality: "1080P", runId: "verified" }]);
+        expect((await repo.listEpisodeCopies!(row.trackedSeasonId))[0]?.quality).toBe("1080P");
+      });
+
+      it("does not apply a replaced file's resolution to a different unknown copy", async () => {
+        const repo = await fresh();
+        const row = { trackedSeasonId: "tmdb_tv_9_s1", episodeCode: "S01E01", storageId: "cs_1",
+          fileIds: ["hi"], sizeBytes: 2100, quality: "4K", runId: "known", recordedAt: "2026-11-08T00:00:00.000Z" };
+        await repo.upsertEpisodeCopies!([row, { ...row, quality: null }]);
+        expect((await repo.listEpisodeCopies!(row.trackedSeasonId))[0]?.quality).toBe("4K");
+        await repo.upsertEpisodeCopies!([{ ...row, runId: "replace", fileIds: ["unlabelled"], quality: null }]);
+        expect((await repo.listEpisodeCopies!(row.trackedSeasonId))[0]).toMatchObject({fileIds:["unlabelled"],quality:null});
+      });
+
       // issue #369: a later write that knows less (an already-current patrol carries no
       // file ids, size or quality) must never erase what an earlier write recorded.
       it("upsert keeps known file ids, size and quality when a later write lacks them, and takes them when it has them", async () => {
@@ -1111,6 +1547,32 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         expect((await repo.reserveWorkflowRun(reIded("run_a"))).status).toBe("reserved");
         const again = await repo.reserveWorkflowRun(reIded("run_b"));
         expect(again.status).toBe("already_active");
+      });
+
+      it("fences late failure writes when a queue claim reuses the same run id and startedAt", async () => {
+        const repo = await fresh();
+        const queued = reIded("run_reclaimed");
+        const kind = queued.workflowRun.kind;
+        await repo.saveWorkflowRunSnapshot(queued);
+        const at = "2026-06-11T09:00:00.000Z";
+        const first = (await repo.claimNextQueuedWorkflowRun({ kind, now: at }))!;
+        expect(await repo.requeueRunningWorkflowRuns(at)).toBe(1);
+        const next = (await repo.claimNextQueuedWorkflowRun({ kind, now: at }))!;
+        expect(next.workflowRun).toMatchObject({ id: first.workflowRun.id, startedAt: first.workflowRun.startedAt, status: "running" });
+
+        await expect(repo.saveWorkflowRunSnapshot({ ...first,
+          workflowRun: failWorkflowRun(first.workflowRun, "stale failure", at),
+          expectedRunning: first.workflowRun, keepCurrentEpisodes: true, episodes: [],
+        })).rejects.toBeInstanceOf(WorkflowRunReservationLostError);
+        expect((await repo.getWorkflowRunSnapshot(first.workflowRun.id))?.workflowRun).toEqual(next.workflowRun);
+
+        await repo.saveWorkflowRunSnapshot({ ...next,
+          workflowRun: failWorkflowRun(next.workflowRun, "current failure", at),
+          expectedRunning: next.workflowRun, keepCurrentEpisodes: true, episodes: [],
+        });
+        const failed = await repo.getWorkflowRunSnapshot(next.workflowRun.id);
+        expect(failed?.workflowRun.status).toBe("failed");
+        expect(failed?.episodes).toEqual(next.episodes);
       });
 
       it("two concurrent title-locked reservations for the same title: exactly one is reserved", async () => {
@@ -1924,6 +2386,30 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
     });
 
     describe("agent_steps + progress", () => {
+      it("lists account-scoped active and recent terminal headers without staging runs, before the limit", async () => {
+        const repo = await fresh();
+        const sample = workflowPersistenceFixture();
+        const accountId = "acct_mobile";
+        const now = "2026-06-22T00:15:00.000Z";
+        const older = "2026-06-22T00:00:00.000Z";
+        const progress = { activity: "转存", phase: "transfer", percent: 70, updatedAt: now };
+        const save = (workflowRun: typeof sample.workflowRun, owner = accountId) => {
+          const season = owner === accountId ? sample.season : { ...sample.season, id: `${sample.season.id}_other` };
+          return repo.saveWorkflowRunSnapshot({ ...sample, accountId: owner, season,
+            workflowRun: { ...workflowRun, trackedSeasonId: season.id },
+            episodes: sample.episodes.map(ep => ({ ...ep, trackedSeasonId: season.id })), notifications: [], resourceSnapshots: [], decisions: [], transferAttempts: [] });
+        };
+        await save({ ...sample.workflowRun, id: "visible", kind: "type3_monitor", status: "running", startedAt: older, finishedAt: null, progress });
+        await save({ ...sample.workflowRun, id: "recent", kind: "type2_init", status: "failed", finishedAt: now });
+        await save({ ...sample.workflowRun, id: "too-old", kind: "type2_init", status: "succeeded", finishedAt: older });
+        await save({ ...sample.workflowRun, id: "hidden", kind: "staging_recovery", status: "queued", startedAt: now, finishedAt: null });
+        await save({ ...sample.workflowRun, id: "other", kind: "replace_request", status: "running", startedAt: now, finishedAt: null }, "acct_other");
+        const rows = await repo.listWorkflowRunActivity({ accountId, finishedSince: "2026-06-22T00:10:00.000Z", limit: 2 });
+        expect(rows.map(r => r.workflowRun.id)).toEqual(["visible", "recent"]);
+        expect(rows[0]).toMatchObject({ title: { tmdbId: sample.title.tmdbId }, seasonNumber: sample.season.seasonNumber,
+          connectedStorageId: null, workflowRun: { progress } });
+      });
+
       const step = (ordinal: number, toolName: string) => ({
         ordinal,
         toolName,
@@ -2041,6 +2527,30 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
           connectedStorageId: "cs_notif",
         });
         expect(got.map((n) => n.id)).toEqual(["notification_1"]);
+      });
+
+      it("scopes the latest patrol receipt by account and season across drives", async () => {
+        const repo = await fresh();
+        const snapshot = workflowPersistenceFixture();
+        await repo.saveWorkflowRunSnapshot({ ...snapshot, connectedStorageId: "cs_notif" });
+        const trackedSeasonId = snapshot.workflowRun.trackedSeasonId;
+        await repo.saveWorkflowRunSnapshot({
+          ...snapshot, connectedStorageId: "second",
+          workflowRun: { ...snapshot.workflowRun, id: "later" },
+          notifications: [{ ...snapshot.notifications[0]!, id: "second-notice", workflowRunId: "later", createdAt: snapshot.notifications[0]!.createdAt }],
+          decisions: [], resourceSnapshots: [], transferAttempts: [],
+        });
+        await repo.saveWorkflowRunSnapshot({
+          ...snapshot, connectedStorageId: "second",
+          season: { ...snapshot.season, id: "another", seasonNumber: 2 },
+          workflowRun: { ...snapshot.workflowRun, id: "other-run", trackedSeasonId: "another" },
+          notifications: [{ ...snapshot.notifications[0]!, id: "other-notice", workflowRunId: "other-run", createdAt: "2026-07-02T00:00:00Z" }],
+          episodes: [], decisions: [], resourceSnapshots: [], transferAttempts: [],
+        });
+        const latest = await repo.listNotifications({ trackedSeasonId, accountId: "acct_default", limit: 1 });
+        expect(latest.map(n => n.id)).toEqual(["second-notice"]);
+        expect(await repo.listNotifications({ trackedSeasonId, accountId: "other" })).toHaveLength(0);
+        expect(await repo.listNotifications({ trackedSeasonId: "another-season", accountId: "acct_default" })).toHaveLength(0);
       });
 
       it("listNotifications applies a future `since` cutoff (returns []) and a scope mismatch (returns [])", async () => {

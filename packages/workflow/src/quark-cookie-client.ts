@@ -17,8 +17,8 @@
  */
 
 import { parseFiniteMetric } from "./domain.js";
-import { fetchWithTimeout } from "./fetch-with-timeout.js";
-import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
+import { withResponseBodyTimeout, throwIfAborted } from "./fetch-with-timeout.js";
+import { confirmsFileAbsence, DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 
 /** The per-brand half of the family protocol: everything that actually differs. */
 export interface CloudDriveProfile {
@@ -96,6 +96,7 @@ export const UC_PROFILE: CloudDriveProfile = {
 };
 
 const DEFAULT_LIST_PAGE_SIZE = 50;
+const MAX_AUTO_LIST_PAGES = 100;
 const DEFAULT_POLL_ATTEMPTS = 12;
 const DEFAULT_POLL_DELAY_MS = 800;
 const DEFAULT_HTTP_TIMEOUT_MS = 20_000;
@@ -112,6 +113,7 @@ export interface QuarkHttpInit {
   headers: Record<string, string>;
   body?: string;
   signal?: AbortSignal;
+  credentials?: RequestCredentials;
 }
 
 export type QuarkFetchJson = (url: string, init: QuarkHttpInit) => Promise<unknown>;
@@ -129,6 +131,7 @@ export interface QuarkCookieClientOptions {
   /** Optional header-aware transport for `/file/download`, which rotates `__puus`
    *  via `Set-Cookie`. Defaults to real fetch when `fetchJson` is not injected. */
   fetchDownloadResponse?: QuarkFetchDownloadResponse;
+  credentials?: RequestCredentials;
   userAgent?: string;
   /** Injectable sleep between task-poll attempts (tests pass a no-op). */
   sleep?: (ms: number) => Promise<void>;
@@ -193,29 +196,22 @@ export class QuarkCookieClient {
     }
     this.cookie = cookie;
     this.profile = options.profile ?? QUARK_PROFILE;
-    this.fetchJson = options.fetchJson ?? defaultFetchJson;
-    this.fetchDownloadResponse =
-      options.fetchDownloadResponse ??
-      (options.fetchJson
-        ? async (url, init) => ({ body: await this.fetchJson(url, init), setCookies: [] })
-        : defaultFetchDownloadResponse);
+    const credentials = options.credentials === undefined ? {} : { credentials: options.credentials };
+    const fetchJson = options.fetchJson ?? defaultFetchJson;
+    const fetchDownload = options.fetchDownloadResponse ?? (options.fetchJson
+      ? async (url: string, init: QuarkHttpInit) => ({ body: await fetchJson(url, init), setCookies: [] })
+      : defaultFetchDownloadResponse);
+    this.fetchJson = (url, init) => fetchJson(url, { ...init, ...credentials });
+    this.fetchDownloadResponse = (url, init) => fetchDownload(url, { ...init, ...credentials });
     this.userAgent = options.userAgent ?? this.profile.userAgent;
     this.sleepFn = options.sleep ?? sleep;
     this.pollAttempts = options.pollAttempts ?? DEFAULT_POLL_ATTEMPTS;
     this.pollDelayMs = options.pollDelayMs ?? DEFAULT_POLL_DELAY_MS;
   }
 
-  /** Immediate children of a directory (file/sort, one page; size covers a media leaf). */
+  /** Immediate children of a directory; auto-paginate unless `page` is specified. */
   async listItems(input: { directoryId: string; page?: number; size?: number }): Promise<QuarkItem[]> {
-    const response = await this.getJson("/1/clouddrive/file/sort", [
-      ["pdir_fid", input.directoryId],
-      ["_page", String(input.page ?? 1)],
-      ["_size", String(input.size ?? DEFAULT_LIST_PAGE_SIZE)],
-      ["_fetch_total", "1"],
-      ["_sort", "file_type:asc,updated_at:desc"],
-    ]);
-    const data = unwrap(response, this.errCode("LIST_ITEMS_FAILED"));
-    return listFrom(data);
+    return this.listPages("/1/clouddrive/file/sort", [["pdir_fid", input.directoryId]], "LIST_ITEMS_FAILED", input);
   }
 
   /** A single file/directory's identity incl. its immediate parent (pdir_fid).
@@ -230,6 +226,26 @@ export class QuarkCookieClient {
       pdir_fid: stringValue(recordValue(data, "pdir_fid")),
       dir: recordValue(data, "dir") === true,
     };
+  }
+
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown"> {
+    throwIfAborted(input.signal);
+    const fileId = input.fileId.trim();
+    if (!fileId) return "unknown";
+    try {
+      const data = unwrap(await this.getJson("/1/clouddrive/file/info", [["fid", fileId]], input.signal), this.errCode("FILE_INFO_FAILED"));
+      throwIfAborted(input.signal);
+      if (!isRecord(data) || stringValue(recordValue(data, "fid")) !== fileId) return "unknown";
+      if (recordValue(data, "trashed") === true || recordValue(data, "in_trash") === true) return "missing";
+      return recordValue(data, "dir") === true ? "unknown" : "present";
+    } catch (error) {
+      if (input.signal?.aborted || isQuarkAuthError(error)) throw error;
+      if (isFamilyNotFoundError(error)) return "missing";
+      if (error instanceof QuarkApiError && error.code !== 429 && !/频繁|rate\s*limit|too\s*many|throttl|busy|系统繁忙/i.test(error.apiMessage)) {
+        return "unknown";
+      }
+      throw error;
+    }
   }
 
   async createFolder(input: { name: string; parentId: string }): Promise<string> {
@@ -261,7 +277,7 @@ export class QuarkCookieClient {
     return stoken;
   }
 
-  /** Step 2: list the files inside a share (each carries share_fid_token for save). */
+  /** Step 2: list share files and their save tokens; auto-paginate unless `page` is specified. */
   async listShareDetail(input: {
     pwd_id: string;
     stoken: string;
@@ -269,20 +285,14 @@ export class QuarkCookieClient {
     page?: number;
     size?: number;
   }): Promise<QuarkShareItem[]> {
-    const response = await this.getJson("/1/clouddrive/share/sharepage/detail", [
+    return this.listPages("/1/clouddrive/share/sharepage/detail", [
       ["pwd_id", input.pwd_id],
       ["stoken", input.stoken],
       ["pdir_fid", input.pdirFid ?? "0"],
       ["force", "0"],
-      ["_page", String(input.page ?? 1)],
-      ["_size", String(input.size ?? DEFAULT_LIST_PAGE_SIZE)],
       ["_fetch_banner", "0"],
       ["_fetch_share", "0"],
-      ["_fetch_total", "1"],
-      ["_sort", "file_type:asc,updated_at:desc"],
-    ]);
-    const data = unwrap(response, this.errCode("SHARE_DETAIL_FAILED"));
-    return listFrom(data) as QuarkShareItem[];
+    ], "SHARE_DETAIL_FAILED", input);
   }
 
   /** Step 3: save selected share files into a destination directory; returns task_id. */
@@ -391,6 +401,7 @@ export class QuarkCookieClient {
    *    bare players get 403/412, so `supportsRedirect` is `false` (served via Range proxy).
    */
   async getDownloadUrl(input: { fileId: string; signal?: AbortSignal }): Promise<DriveDownloadLink> {
+    throwIfAborted(input.signal);
     const downloadUserAgent = this.profile.downloadUserAgent ?? this.profile.userAgent;
     const { body, setCookies } = await this.fetchDownloadResponse(
       `${this.profile.baseUrl}/1/clouddrive/file/download?${this.profile.query}`,
@@ -404,34 +415,28 @@ export class QuarkCookieClient {
         ...(input.signal ? { signal: input.signal } : {}),
       },
     );
+    throwIfAborted(input.signal);
     let data: unknown;
     try {
       data = unwrap(body, this.errCode("DOWNLOAD_FAILED"));
     } catch (error) {
-      if (isQuarkAuthError(error)) {
-        throw error;
-      }
-      if (isFamilyNotFoundError(error)) {
-        throw new DriveFileNotFoundError(
-          this.profile.key,
-          input.fileId,
-          error instanceof Error ? error.message : String(error),
-        );
+      if (!isQuarkAuthError(error) && isFamilyNotFoundError(error)) {
+        throw new DriveFileNotFoundError(this.profile.key, input.fileId, error instanceof Error ? error.message : String(error));
       }
       throw error;
     }
     const items = Array.isArray(data) ? data.filter(isRecord) : isRecord(data) ? [data] : [];
     const first = items[0];
-    if (!first) {
-      throw new DriveFileNotFoundError(this.profile.key, input.fileId, "empty download response");
-    }
+    if (!first) throw new Error(`${this.errCode("DOWNLOAD_FAILED")}: empty download response`);
+    const returnedFid = stringValue(recordValue(first, "fid"));
+    if (returnedFid && returnedFid !== input.fileId) throw new Error(`${this.errCode("DOWNLOAD_FAILED")}: response fid mismatch`);
     const url = stringValue(recordValue(first, "download_url"));
     if (!url) {
       throw new Error(`${this.errCode("DOWNLOAD_FAILED")}: response missing download_url`);
     }
     const fileName = stringValue(recordValue(first, "file_name"));
     const fileSize = numberValue(recordValue(first, "size"));
-    const effectiveCookie = mergeCookies(this.cookie, setCookies);
+    const effectiveCookie = mergeCookies(this.cookie, setCookies.flatMap(splitSetCookieHeader));
     return {
       url,
       headers: {
@@ -446,7 +451,68 @@ export class QuarkCookieClient {
     };
   }
 
-  private async getJson(path: string, params: Array<[string, string]>): Promise<unknown> {
+  private async listPages(
+    path: string,
+    params: Array<[string, string]>,
+    failureSuffix: string,
+    input: { page?: number; size?: number },
+  ): Promise<QuarkItem[]> {
+    const pageSize = input.size ?? DEFAULT_LIST_PAGE_SIZE;
+    const failureCode = this.errCode(failureSuffix);
+    const fetchPage = async (page: number) => {
+      const response = await this.getJson(path, [
+        ...params,
+        ["_page", String(page)],
+        ["_size", String(pageSize)],
+        ["_fetch_total", "1"],
+        ["_sort", "file_type:asc,updated_at:desc"],
+      ]);
+      const list = recordValue(unwrap(response, failureCode), "list");
+      return { list, total: recordValue(recordValue(response, "metadata"), "_total") };
+    };
+    if (input.page !== undefined) {
+      const { list } = await fetchPage(input.page);
+      return arrayValue(list).filter(isRecord) as QuarkItem[];
+    }
+
+    const items: QuarkItem[] = [];
+    const seenFids = new Set<string>();
+    let rawCount = 0;
+    let total: number | undefined;
+    for (let page = 1; page <= MAX_AUTO_LIST_PAGES; page += 1) {
+      const { list, total: reported } = await fetchPage(page);
+      if (!Array.isArray(list)) throw new Error(`${failureCode}: missing data.list on page ${page}`);
+      if (typeof reported === "number" && Number.isInteger(reported) && reported >= 0) total = reported;
+
+      const priorCount = items.length;
+      for (const item of list as unknown[]) {
+        if (!isRecord(item) || Array.isArray(item)) throw new Error(`${failureCode}: malformed data.list entry on page ${page}`);
+        const fid = stringValue(item.fid);
+        if (fid) {
+          if (seenFids.has(fid)) continue;
+          seenFids.add(fid);
+        }
+        items.push(item);
+      }
+      // Stop on an empty or replayed page. Do not return a partial directory or
+      // share as complete when the server explicitly says there are more items.
+      if (items.length === priorCount) {
+        if (total !== undefined && rawCount < total) {
+          throw new Error(`${failureCode}: incomplete listing on page ${page} (${rawCount}/${total} entries)`);
+        }
+        return items;
+      }
+
+      // `_total` describes the server's raw listing, not our deduplicated output.
+      rawCount += list.length;
+      if (total === undefined ? list.length < pageSize : rawCount >= total) return items;
+    }
+
+    // Partial success could cause a transfer to omit files or cleanup to see a false empty directory.
+    throw new Error(`${this.errCode("LIST_PAGE_LIMIT")}: ${path} exceeded ${MAX_AUTO_LIST_PAGES} pages`);
+  }
+
+  private async getJson(path: string, params: Array<[string, string]>, signal?: AbortSignal): Promise<unknown> {
     const query = new URLSearchParams(this.profile.query);
     for (const [key, value] of params) {
       query.set(key, value);
@@ -454,6 +520,7 @@ export class QuarkCookieClient {
     return this.fetchJson(`${this.profile.baseUrl}${path}?${query.toString()}`, {
       method: "GET",
       headers: this.headers(),
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -501,27 +568,12 @@ async function defaultFetchDownloadResponse(
   url: string,
   init: QuarkHttpInit,
 ): Promise<{ body: unknown; setCookies: string[] }> {
-  const requestInit: RequestInit = { method: init.method, headers: init.headers };
-  if (init.body !== undefined) {
-    requestInit.body = init.body;
-  }
-  if (init.signal !== undefined) {
-    requestInit.signal = init.signal;
-  }
-  const response = await fetchWithTimeout(url, requestInit, DEFAULT_HTTP_TIMEOUT_MS);
-  const setCookies =
-    typeof response.headers.getSetCookie === "function"
-      ? response.headers.getSetCookie()
-      : (() => {
-          const single = response.headers.get("set-cookie");
-          return single ? splitSetCookieHeader(single) : [];
-        })();
-  const text = await response.text();
-  try {
-    return { body: JSON.parse(text) as unknown, setCookies };
-  } catch {
-    throw new Error(`QUARK_HTTP_FAILED: ${response.status}`);
-  }
+  return withResponseBodyTimeout(url, init, DEFAULT_HTTP_TIMEOUT_MS, async response => {
+    const lines = response.headers.getSetCookie?.();
+    const folded = lines?.length ? null : response.headers.get("set-cookie");
+    const setCookies = folded ? [folded] : lines ?? [];
+    return { body: await readQuarkJson(response), setCookies };
+  });
 }
 
 /** Split a comma-joined `Set-Cookie` header without breaking commas inside `Expires=Day, DD Mon YYYY...`.
@@ -566,8 +618,8 @@ export function mergeCookies(baseCookie: string, setCookies: readonly string[]):
     const lowerAttrs = segments.slice(1).map((s) => s.toLowerCase());
     const isDeleted = lowerAttrs.some((attr) => {
       if (attr.startsWith("max-age=")) {
-        const n = Number(attr.slice("max-age=".length));
-        return Number.isFinite(n) && n <= 0;
+        const rawMaxAge = attr.slice("max-age=".length).trim();
+        return /^[+-]?\d+$/.test(rawMaxAge) && Number(rawMaxAge) <= 0;
       }
       if (attr.startsWith("expires=")) {
         const ts = Date.parse(attr.slice("expires=".length));
@@ -586,28 +638,42 @@ export function mergeCookies(baseCookie: string, setCookies: readonly string[]):
   return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
 }
 
-function isFamilyNotFoundError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return /\bcode=(?:41008|41002|23000|23001)\b|file\s*not\s*found|文件不存在|已删除/i.test(error.message);
+class QuarkApiError extends Error {
+  constructor(genericPrefix: string, readonly code: number, readonly apiMessage: string) {
+    super(`${genericPrefix}: code=${code} ${apiMessage}`);
+    this.name = "QuarkApiError";
+  }
 }
 
-async function defaultFetchJson(url: string, init: QuarkHttpInit): Promise<unknown> {
-  const requestInit: RequestInit = { method: init.method, headers: init.headers };
-  if (init.body !== undefined) {
-    requestInit.body = init.body;
-  }
-  if (init.signal !== undefined) {
-    requestInit.signal = init.signal;
-  }
-  const response = await fetchWithTimeout(url, requestInit, DEFAULT_HTTP_TIMEOUT_MS);
+function isFamilyNotFoundError(error: unknown): boolean {
+  return error instanceof QuarkApiError && error.code === 41008 && (!error.apiMessage || confirmsFileAbsence(error.apiMessage));
+}
+
+function defaultFetchJson(url: string, init: QuarkHttpInit): Promise<unknown> {
+  return withResponseBodyTimeout(url, init, DEFAULT_HTTP_TIMEOUT_MS, readQuarkJson);
+}
+
+async function readQuarkJson(response: Response): Promise<unknown> {
   // Quark returns its {code:31001} auth body WITH HTTP 401, so parse the JSON
   // regardless of status — the code (not the HTTP status) is the real signal.
   const text = await response.text();
+  let parsed: unknown;
   try {
-    return JSON.parse(text) as unknown;
+    parsed = JSON.parse(text) as unknown;
   } catch {
+    if (response.status === 401) throw new QuarkAuthError("QUARK_AUTH_FAILED: HTTP 401", 401);
     throw new Error(`QUARK_HTTP_FAILED: ${response.status}`);
   }
+  if (response.status === 401 && (!isRecord(parsed) || numberValue(parsed["code"]) !== FAMILY_AUTH_CODE)) {
+    throw new QuarkAuthError("QUARK_AUTH_FAILED: HTTP 401", 401);
+  }
+  if (response.status === 403 && isRecord(parsed) && numberValue(parsed["code"]) === FAMILY_AUTH_CODE) {
+    return parsed;
+  }
+  if (!response.ok && response.status !== 401) {
+    throw new Error(`QUARK_HTTP_FAILED: ${response.status}`);
+  }
+  return parsed;
 }
 
 /**
@@ -616,17 +682,30 @@ async function defaultFetchJson(url: string, init: QuarkHttpInit): Promise<unkno
  * generic Error carrying the server message (fail-loud — never a silent success).
  */
 function unwrap(response: unknown, genericPrefix: string): unknown {
+  if (!isRecord(response) || Array.isArray(response)) throw new Error(`${genericPrefix}: malformed response`);
+  const status = response["status"];
+  if (Number(status) === 401 && numberValue(response["code"]) !== FAMILY_AUTH_CODE)
+    throw new QuarkAuthError(`${familyOf(genericPrefix)}_AUTH_FAILED: HTTP 401`, 401);
   const code = numberValue(recordValue(response, "code"));
-  if (code === 0) {
-    return recordValue(response, "data");
-  }
   const message = responseMessage(response);
-  if (isAuthFailure(code, message)) {
+  if (code === FAMILY_AUTH_CODE) {
+    throw new QuarkAuthError(`${familyOf(genericPrefix)}_AUTH_FAILED: ${message}`, code);
+  }
+  if (Number(status) === 403 || Number(status) === 404 || Number(status) === 408 ||
+      Number(status) === 425 || Number(status) === 429 || Number(status) >= 500) {
+    throw new Error(`${familyOf(genericPrefix)}_HTTP_FAILED: ${String(status)}`);
+  }
+  if (!Number.isFinite(code)) {
+    if (status === 401) throw new QuarkAuthError(`${familyOf(genericPrefix)}_AUTH_FAILED: HTTP 401`, 401);
+    throw new Error(`${genericPrefix}: missing numeric code`);
+  }
+  if (code === 0) return recordValue(response, "data");
+  if (Number(status) === 401 || isAuthFailure(code, message)) {
     // One class for the whole family (see CloudDriveAuthError). The prefix's brand
     // half carries into the message, so logs read UC_AUTH_FAILED on a UC drive.
     throw new QuarkAuthError(`${familyOf(genericPrefix)}_AUTH_FAILED: ${message}`, code);
   }
-  throw new Error(`${genericPrefix}: code=${code} ${message}`);
+  throw new QuarkApiError(genericPrefix, code, message);
 }
 
 /** "QUARK_SHARE_SAVE_FAILED" → "QUARK" (the brand half of an error code). */
@@ -643,10 +722,6 @@ function isAuthFailure(code: number, message: string): boolean {
 
 function responseMessage(response: unknown): string {
   return stringValue(recordValue(response, "message") ?? recordValue(response, "msg"));
-}
-
-function listFrom(data: unknown): QuarkItem[] {
-  return arrayValue(recordValue(data, "list")).filter(isRecord) as QuarkItem[];
 }
 
 function normalizeCookie(cookie: string | undefined): string {

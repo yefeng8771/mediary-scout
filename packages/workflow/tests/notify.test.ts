@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildNotifyMessage,
   createBarkChannel,
@@ -114,7 +114,8 @@ function recordingFetch(requests: RecordedRequest[], ok = true): NotifyFetch {
       headers: init.headers ?? {},
       body: init.body ?? "",
     });
-    return { ok, status: ok ? 200 : 500 };
+    return Response.json(url.includes("sctapi.ftqq.com") ? { code: 0, data: { errno: 0 } } :
+      { code: 200, errcode: 0 }, { status: ok ? 200 : 500 });
   };
 }
 
@@ -133,6 +134,30 @@ describe("notify channels", () => {
     expect(requests[0]?.url).toBe("https://api.day.app/device_key");
     const body = JSON.parse(requests[0]!.body);
     expect(body).toMatchObject({ title: message.title, body: message.text, group: "media-track" });
+  });
+
+  it("bark posts directly to a full custom http(s) URL without double-prefixing api.day.app", async () => {
+    const requests: RecordedRequest[] = [];
+    const httpsChannel = createBarkChannel({
+      key: "https://bark.example.com/mykey/",
+      fetchImpl: recordingFetch(requests),
+    });
+    await httpsChannel.send(message);
+    expect(requests[0]?.url).toBe("https://bark.example.com/mykey");
+
+    const lanChannel = createBarkChannel({
+      key: "http://192.168.1.5:8080/mykey///",
+      fetchImpl: recordingFetch(requests),
+    });
+    await lanChannel.send(message);
+    expect(requests[1]?.url).toBe("http://192.168.1.5:8080/mykey");
+  });
+
+  it("rejects ServerChan SendKeys before constructing an unsafe URL", () => {
+    for (const sendKey of ["%2e%2e\\admin", "../admin", "a/b", "a?b", "a#b"]) {
+      expect(() => createServerChanChannel({ sendKey, fetchImpl: recordingFetch([]) })).toThrow(/SendKey/i);
+    }
+    expect(() => createServerChanChannel({ sendKey: "SCT_Abc-123", fetchImpl: recordingFetch([]) })).not.toThrow();
   });
 
   it("serverchan posts title/desp with markdown preferred", async () => {
@@ -350,5 +375,37 @@ describe("buildNotifyMessage — rich per-channel push payload (L2)", () => {
       movieReport({ seasonLabel: "第 1 季", mediaType: "tv", year: 2026, status: "airing", lines: ["已获取至最新第 6 集"] }),
     );
     expect(msg.title).toBe("热辣滚烫 第 1 季");
+  });
+
+  it("cancels and skips reading a body when transport resolves after the abort signal fires", async () => {
+    const cancel = vi.fn(async () => undefined);
+    const getReader = vi.fn();
+    vi.useFakeTimers();
+    try {
+      const slow = createBarkChannel({
+        key: "k",
+        fetchImpl: async () => {
+          await new Promise(resolve => setTimeout(resolve, 25_000));
+          return {
+            ok: true,
+            status: 200,
+            body: { cancel, getReader } as unknown as ReadableStream<Uint8Array>,
+          };
+        },
+      });
+      const pending = dispatchNotifications({
+        channels: [slow],
+        notifications: [{ id: "n-late", workflowRunId: "r", kind: "x", title: "T", body: "B", createdAt: "2026-06-16T00:00:00.000Z" }],
+      });
+      await vi.advanceTimersByTimeAsync(20_000);
+      const result = await pending;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(result.sent).toBe(0);
+      expect(result.failures).toHaveLength(1);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(getReader).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

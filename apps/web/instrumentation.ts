@@ -29,4 +29,28 @@ export async function register(): Promise<void> {
   await runStartupMigrations();
   const { startBackgroundWorker } = await import("./lib/background-worker");
   startBackgroundWorker();
+  const { startChannelSupervisor } = await import("./lib/channel-supervisor");
+  startChannelSupervisor();
+  // A broken or offline optional tunnel must never prevent local access.
+  if (process.env.MEDIA_TRACK_PROXY_ORIGIN) {
+    try {
+      await (await import("./lib/proxy-ingress")).startProxyIngress();
+    } catch {
+      console.warn("[proxy-ingress] Could not start the dedicated HTTPS proxy upstream");
+    }
+  }
+  if (process.env.MEDIA_TRACK_REMOTE_ACCESS === "1") {
+    try {
+      (await import("./lib/remote-access")).remoteAccess();
+    } catch {
+      console.warn("[remote-access] Could not restore the local access configuration");
+    }
+  }
+  if (process.env.MEDIA_TRACK_TAILNET === "1") {
+    try {
+      (await import("./lib/tailnet-access")).tailnetAccess();
+    } catch {
+      console.warn("[tailnet] Could not restore the private connection");
+    }
+  }
 }

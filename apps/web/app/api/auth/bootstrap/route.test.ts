@@ -11,9 +11,7 @@ vi.mock("../../../../lib/workflow-runtime", async () => {
   );
   return {
     isRemoteRequest: actual.isRemoteRequest,
-    isMultiUserEnabled: vi.fn(() => false),
     hasLoginPassword: vi.fn(async () => false),
-    getBootstrapState: vi.fn(async () => ({ needsClaim: true, hasExistingLibrary: false })),
   };
 });
 
@@ -22,7 +20,7 @@ import * as runtime from "../../../../lib/workflow-runtime";
 
 const TUNNEL = { "cf-ray": "8f3-abc", "cf-connecting-ip": "203.0.113.7" };
 const get = (headers: Record<string, string> = {}) =>
-  GET(new NextRequest("http://localhost:3000/api/auth/bootstrap", { headers }));
+  GET(new NextRequest("http://localhost:3000/api/auth/bootstrap", { headers: {host:"localhost:3000",...headers} }));
 
 describe("GET /api/auth/bootstrap", () => {
   beforeEach(() => {
@@ -30,12 +28,23 @@ describe("GET /api/auth/bootstrap", () => {
   });
 
   it("tells the login page whether the visitor came through the tunnel (single user)", async () => {
-    expect(await (await get(TUNNEL)).json()).toMatchObject({ singleUser: true, passwordSet: false, remote: true });
-    expect(await (await get()).json()).toMatchObject({ singleUser: true, passwordSet: false, remote: false });
+    expect(await (await get(TUNNEL)).json()).toMatchObject({ passwordSet: false, remote: true });
+    expect(await (await get()).json()).toMatchObject({ passwordSet: false, remote: false });
+    const opentunnelRes = await GET(new NextRequest("https://cinema.example/api/auth/bootstrap", {
+      headers: {
+        host: "cinema.example:443",
+        "x-forwarded-proto": "https",
+        "x-mediary-remote": "opentunnel",
+      },
+    }));
+    expect(await opentunnelRes.json()).toEqual({ passwordSet: false, remote: true, entry: "opentunnel" });
   });
 
-  it("tells the login page whether the visitor came through the tunnel (multi user)", async () => {
-    vi.mocked(runtime.isMultiUserEnabled).mockReturnValue(true);
-    expect(await (await get(TUNNEL)).json()).toMatchObject({ singleUser: false, needsClaim: true, remote: true });
+  it("fails closed when the password state cannot be read", async () => {
+    vi.mocked(runtime.hasLoginPassword).mockResolvedValueOnce("unknown");
+    const response = await get({ "x-mediary-remote": "opentunnel" });
+    expect(response.status).toBe(503);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(await response.json()).toEqual({ passwordSet: "unknown", remote: true });
   });
 });

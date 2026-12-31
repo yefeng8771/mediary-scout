@@ -1,0 +1,48 @@
+import { headers } from "next/headers";
+import { allowsTailnetMedia } from "../../lib/tailnet-media";
+import { isRemoteRequest } from "../../lib/request-boundary";
+import { Suspense } from "react";
+import { connection } from "next/server";
+import { CinemaShell } from "../../components/cinema-shell";
+import { FeedClient } from "../../components/feed/feed-client";
+import { NotificationsSeenMarker } from "../../components/notifications-seen-marker";
+import { getFeedPageData } from "../../lib/feed/feed-server-data";
+
+export default function FeedPage() {
+  return (
+    <Suspense fallback={<FeedShellFallback />}>
+      <FeedSurface />
+    </Suspense>
+  );
+}
+
+function FeedShellFallback() {
+  return (
+    <CinemaShell active="feed">
+      <div
+        className="mx-auto w-full max-w-[1040px] px-[var(--m2-page-gutter)] pt-8 pb-20"
+        aria-busy="true"
+      >
+        <div className="mb-5 h-7 w-36 animate-pulse rounded-lg bg-[var(--m2-paper-1)]" />
+        <div className="mb-8 h-16 animate-pulse rounded-[18px] bg-[var(--m2-paper-1)]" />
+        <div className="h-44 animate-pulse rounded-[20px] bg-[var(--m2-paper-1)]" />
+      </div>
+    </CinemaShell>
+  );
+}
+
+async function FeedSurface() {
+  await connection();
+  const hdrs = await headers();
+  const data = await getFeedPageData(!isRemoteRequest(hdrs) || allowsTailnetMedia(hdrs));
+
+  return (
+    <CinemaShell
+      active="feed"
+      hasSpaceAttention={data.hasSpaceAttention}
+    >
+      <NotificationsSeenMarker />
+      <FeedClient initialData={data} />
+    </CinemaShell>
+  );
+}

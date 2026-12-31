@@ -10,14 +10,16 @@ import type {
   TrackedSeason,
   WorkflowStatus,
 } from "./domain.js";
-import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "./ports.js";
+import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "./ports.js";
 import type { PersistedWorkflowRunSnapshot, QueueClaimOptions, WorkflowRepository } from "./repository.js";
 import {
   AUTO_REQUEUE_BACKOFF_MS,
   AUTO_REQUEUE_MAX,
   claimNextQueuedRun,
   failWorkflowRun,
+  isSameRunningReservation,
   requeueWorkflowRunForRetry,
+  WorkflowRunReservationLostError,
 } from "./repository.js";
 import { isTransientAcquisitionError } from "./acquisition-v2/transient-error.js";
 import type { JevJudge } from "./jev-judge.js";
@@ -34,20 +36,23 @@ import {
 } from "./agent-error.js";
 import { isFreeLlmPreset } from "./agent-model.js";
 import type { TitleResearchOptions } from "./acquisition-v2/title-research.js";
+import type { SubtitleProviderConfig } from "./multi-subtitle-provider.js";
 import { formatReportPushText } from "./notification-report.js";
-import { isMovieUnreleased } from "./domain.js";
+import { episodePartsFromCode, isMovieUnreleased } from "./domain.js";
+import { airDateParts, broadcastMetadataStatus, isEpisodeAired, todayInShanghai } from "./episode-airing.js";
 import {
   runMovieAcquisitionV2AndPersist,
+  runCopyRepairAndPersist,
   runSeriesInitializationV2AndPersist,
   runType2InitializationV2AndPersist,
   runType3MonitoringV2AndPersist,
 } from "./runner-v2.js";
-import { syncSeasonAgainstMetadata } from "./season-sync.js";
+import { airedThrough, normalizeRealEpisodeTitle, syncSeasonAgainstMetadata } from "./season-sync.js";
 import { isBrandStorageAuthError } from "./storage-auth-error.js";
 import { userMessageDrive, type UserMessageScope } from "./user-requests.js";
 // Circular with replace-request.ts (it uses this module's claim helpers); both sides
 // only call the other's functions at run time, never at module evaluation.
-import { queueReplaceRequest } from "./replace-request.js";
+import { queueReplaceRequest, type ReplacementAcquisitionGuard } from "./replace-request.js";
 
 async function maybeFreezeOnBrandAuthError(input: {
   connectedStorageId: string | null | undefined;
@@ -107,6 +112,7 @@ export async function resolveWorkerDeps(
 ): Promise<{
   storage: StorageExecutor;
   resourceProvider: ResourceProvider;
+  metadataProvider: MetadataProvider | undefined;
   model: LanguageModel;
   llmConfig: { baseURL?: string; modelId?: string } | undefined;
   preferredLanguage: string | undefined;
@@ -114,6 +120,7 @@ export async function resolveWorkerDeps(
   selectionPreference: string | undefined;
   storageProvider: string | undefined;
   assrtToken: string | undefined;
+  subtitleConfig: SubtitleProviderConfig | undefined;
   jevJudge: JevJudge | undefined;
   agentMemory: boolean | undefined;
   titleResearch: TitleResearchOptions | undefined;
@@ -126,6 +133,7 @@ export async function resolveWorkerDeps(
   return {
     storage: ctx.storage ?? base.storage,
     resourceProvider: ctx.resourceProvider ?? base.resourceProvider,
+    metadataProvider: resolve ? ctx.metadataProvider : base.metadataProvider,
     model: ctx.model ?? base.model,
     // The failure-copy config must describe the model THIS run actually uses.
     // The resolver's model wins only when it discloses its config; a resolver
@@ -138,7 +146,8 @@ export async function resolveWorkerDeps(
     // cleared its selection preference does not inherit acct_default's text.
     selectionPreference: resolve ? ctx.selectionPreference : base.selectionPreference,
     storageProvider: ctx.storageProvider ?? base.storageProvider,
-    assrtToken: ctx.assrtToken ?? base.assrtToken,
+    assrtToken: resolve ? ctx.assrtToken : base.assrtToken,
+    subtitleConfig: resolve ? ctx.subtitleConfig : base.subtitleConfig,
     // Jev is per-account opt-in: with a resolver, its answer is authoritative even
     // when it has no judge — an account that never configured (or switched off) the
     // prefilter must not inherit a judge that happens to ride in the base deps.
@@ -160,13 +169,14 @@ export async function resolveWorkerDeps(
 
 /**
  * Refresh a tracked season's aired/total counts from TMDB. Returning null (or
- * throwing) leaves the season on its stored counts — the sweep still runs, it
- * just won't discover episodes aired since tracking began.
+ * throwing) falls back to the stored season and cached episode dates.
  */
 export type SeasonMetadataSync = (input: {
   tmdbId: number;
   seasonNumber: number;
-}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number } | null>;
+  accountId?: string;
+}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number; summaryAiredEpisode?: number;
+  airDates?: ReadonlyMap<number, string>; episodeTitles?: ReadonlyMap<number, string> } | null>;
 
 /**
  * §7: per-account worker context. After a run is claimed, the worker resolves the
@@ -184,12 +194,10 @@ export type MayStartRun = () => boolean;
 export interface AccountWorkerContext {
   storage?: StorageExecutor;
   resourceProvider?: ResourceProvider;
+  metadataProvider?: MetadataProvider;
   model?: LanguageModel;
   /** The config (baseURL/modelId only, never the key) that built `model`.
-   *  Informational: the worker consults it only for free-preset-gated
-   *  presentation/recovery (isFreeLlmPreset — failure copy, and the HTTP-status
-   *  transient layer of the free pool's backoff, Copilot r5 M) — it never
-   *  affects execution. Absent → agnostic copy. */
+   *  Used for free-preset failure copy, not retry eligibility. */
   llmConfig?: { baseURL?: string; modelId?: string };
   preferredLanguage?: string;
   qualityPreference?: "high" | "medium";
@@ -198,6 +206,8 @@ export interface AccountWorkerContext {
   storageProvider?: string;
   /** assrt token (Settings → 字幕来源). Undefined = 字幕流程不触发。 */
   assrtToken?: string;
+  /** Multi-source subtitle config (connectors / assrt / SubDL). */
+  subtitleConfig?: SubtitleProviderConfig;
   /** Optional Jev candidate prefilter, resolved per account from Settings. */
   jevJudge?: JevJudge;
   /** Agent memory on/off, resolved per account from Settings (absent = on). */
@@ -231,6 +241,10 @@ export type QueuedType2WorkerResult =
       errorMessage: string;
     };
 
+function explicitDrive(claimed: PersistedWorkflowRunSnapshot) {
+  return !!claimed.connectedStorageId && claimed.workflowRun.auditEvents.some(e => e.data?.pinnedStorageId === claimed.connectedStorageId);
+}
+
 function failureReport(
   claimed: PersistedWorkflowRunSnapshot,
   status: "failed" | "retrying",
@@ -238,6 +252,8 @@ function failureReport(
 ): NotificationReport {
   return {
     titleName: claimed.title.title,
+    ...(explicitDrive(claimed) && { intent: "explicit", requestedAt: Date.parse(claimed.workflowRun.startedAt) }),
+    ...(claimed.workflowRun.kind === "replace_request" && { intent: "replace", requestedAt: Date.parse(claimed.workflowRun.startedAt) }),
     // A replace_request covers every tracked season of the work and is only recorded
     // on its lowest one (the lock): naming that season would label an S02 request
     // 「第 1 季」. Title-level, like its success report (buildReplacementReport).
@@ -261,17 +277,17 @@ function failureReport(
  *  明确识别为 LLM 调用失败（限流/鉴权/5xx）」时替换 agnostic 的「获取失败」
  *  首行；自带模型的用户永远看到 agnostic 文案（不点名任何厂商）。 */
 export const FREE_LLM_POOL_FAILURE_LINE =
-  "AI 模型调用失败：Kilo 公共免费池暂时不可用（限速或服务波动）。可稍后重试，或在 设置 → AI 模型 换成自己的服务。";
+  "AI 模型调用失败：Kilo 公共免费池暂时不可用（限速或服务波动）。可稍后重试；主机用户可在 设置 → 影伴与模型 → 模型中心 换成自己的服务，成员请联系影院主机。";
 
 /** 免费档下「模型下架」（model not found 类）的首行文案。模型没了重试也不会
  *  好，所以它不是 transient（不退避重排）、直接终止并指引用户换模型。 */
 export const FREE_LLM_MODEL_GONE_LINE =
-  "内置免费模型已失效（Kilo 池变动）。请到 设置 → AI 模型 换一个模型或换成自己的服务。";
+  "内置免费模型已失效（Kilo 池变动）。主机用户请到 设置 → 影伴与模型 → 模型中心 换一个模型或换成自己的服务，成员请联系影院主机。";
 
 /**
  * 首行失败标题：免费档 + 可明确识别的 LLM 调用失败 → 点名 Kilo 的可操作文案；
  *  其余一切（自带模型、非 LLM 错误、识别不了的）→ 现有 agnostic 文案。口径
- *  保守：分类器（isLlm*Error）都带非-LLM 上游（网盘品牌/PanSou/Prowlarr）短路，
+ *  保守：分类器（isLlm*Error）都带非-LLM 上游（网盘品牌/connector/Prowlarr）短路，
  *  网盘错/搜索源错绝不冒充「Kilo 挂了」。auth(401/403) 也归入「池不可用」：
  *  免费预设不带 key，从 Kilo 回 401/403 只能是池侧访问策略变了，agnostic 的
  *  「检查 API Key」指引对没配过 key 的免费档用户是误导。
@@ -296,22 +312,11 @@ function failureHeadline(input: {
   return null;
 }
 
-function isTransientForRun(
-  error: unknown,
-  llmConfig: { baseURL?: string; modelId?: string } | undefined,
-): boolean {
-  const httpStatusClassified =
-    isFreeLlmPreset(llmConfig ?? {}) &&
-    (isLlmModelGoneError(error) ||
-      isLlmRateLimitError(error) ||
-      isLlmAuthError(error) ||
-      isLlmServerError(error) ||
-      isLlmHttpStatusError(error));
-  return isTransientAcquisitionError(
-    error,
-    0,
-    httpStatusClassified ? { httpStatusClassified: true } : undefined,
-  );
+function isTransientForRun(error: unknown): boolean {
+  // The HTTP shape check includes rate-limit/server phrases and status codes,
+  // excluding drive/search errors anywhere in the cause chain. Auth/model-gone
+  // checks belong to the free-preset headline above, not retry eligibility.
+  return isTransientAcquisitionError(error, 0, { httpStatusClassified: isLlmHttpStatusError(error) });
 }
 
 /**
@@ -332,34 +337,16 @@ export async function handleWorkflowRunFailure(input: {
    *  A patrol-origin replace run passes "scheduled" so its failure joins the daily digest,
    *  matching the success path (stampReplaceNotification). */
   notificationTrigger?: "user" | "scheduled";
-  /** The effective LLM config of the model THIS run used (base or per-account
-   *  resolver). Consulted ONLY for free-preset-gated presentation/recovery — the
-   *  failure copy (isFreeLlmPreset) and the HTTP-status transient layer (429/5xx
-   *  backoff is the free pool's recovery strategy, Copilot r5 M); never affects
-   *  execution. Absent → agnostic copy + legacy connection-class transient. */
+  /** Optional causal context stamped on replace_request failure notifications. */
+  replaceContext?: NotificationReport["replaceContext"];
+  /** The effective config of the model THIS run used. Absent → agnostic failure copy. */
   llmConfig?: { baseURL?: string; modelId?: string };
 }): Promise<{ status: "auto_requeued" | "failed"; workflowRunId: string; errorMessage: string }> {
   const { claimed, error, repository } = input;
   const nowIso = input.now();
-  // describeAgentRunError maps an LLM auth/401 failure (the agent dying on its
-  // first model call when the BYO LLM key is missing/invalid, issue #49) onto
-  // actionable, provider-agnostic guidance; every other error keeps its original
-  // message. The raw `error` object is untouched, so transient classification +
-  // any logging stay accurate.
   const errorMessage = describeAgentRunError(error);
   const priorCount = claimed.workflowRun.autoRequeueCount ?? 0;
-  // HTTP 状态类退避（429/5xx）是免费池专属恢复策略（spec：已配置 DB/env 的
-  // 用户行为不变）：仅当「当前生效配置 == 出厂免费预设（isFreeLlmPreset）且
-  // 错误能明确识别为 LLM 调用失败」时，才让 transient 判定追加 HTTP 状态类
-  // 匹配。识别 = agent-error.ts 的 isLlm* 分类器任一命中，**或**
-  // isLlmHttpStatusError —— message-only 的状态形态（"Request failed with
-  // status code 429" / "HTTP 520 from gateway"，isLlm* 的短语/数值分类器
-  // 刻意不认裸数字）与 transient 层（开关打开后）实际匹配的形态同源
-  // （nodeCarriesHttpStatusShape），保证门控不再比被门控的能力窄（Copilot
-  // r6 M）。非 LLM 排除保留：网盘/PanSou/Prowlarr 的 429/5xx 不因此进门，
-  // BYO 维持既有保守连接类分类 —— Kilo 免费池的恢复策略不扩大到别人的
-  // 失败上（Copilot r5 M）。
-  const transient = isTransientForRun(error, input.llmConfig);
+  const transient = isTransientForRun(error);
   const willRetry = transient && priorCount < AUTO_REQUEUE_MAX;
 
   // A staging dir that survived the harness cleanup on this failed body rides on
@@ -388,22 +375,26 @@ export async function handleWorkflowRunFailure(input: {
     // 免费档 + 可明确识别的 LLM 调用失败 → 首行换成点名 Kilo 的指引；其余
     // （含重试耗尽的网络中断）保持 agnostic 现状。
     const headline = failureHeadline({ error, llmConfig: input.llmConfig });
+    const retryCause = isLlmHttpStatusError(error) ? "AI 模型调用失败" : "网络中断";
     report = failureReport(claimed, "failed", [
-      headline ?? (transient ? `网络中断,已自动重试 ${priorCount} 次仍失败` : "获取失败"),
+      headline ?? (transient ? `${retryCause},已自动重试 ${priorCount} 次仍失败` : "获取失败"),
       // Pushed verbatim by formatReportPushText, so the same redaction as the retry
       // line; the raw message stays in the run row (failWorkflowRun) for forensics.
       summarizeErrorForNotification(errorMessage),
     ]);
   }
+  const finalReport = input.replaceContext
+    ? { ...report, replaceContext: input.replaceContext }
+    : report;
   const notification: NotificationEvent = {
     id: `notification_${claimed.workflowRun.id}_${willRetry ? `retry${priorCount + 1}` : "failed"}`,
     workflowRunId: claimed.workflowRun.id,
     kind: claimed.workflowRun.kind,
     title: claimed.title.title,
-    body: formatReportPushText(report),
+    body: formatReportPushText(finalReport),
     createdAt: nowIso,
     trigger: input.notificationTrigger ?? "user",
-    report,
+    report: finalReport,
   };
   // One stdout line per failure (console.log — stdout, beside the worker's other
   // lines). Without it the only trace is the run row, which a user retry/cancel
@@ -429,20 +420,33 @@ export async function handleWorkflowRunFailure(input: {
   // episode bucket. The claimed copy is from queue time on InMemory, and a user
   // run is allowed to mark episodes while this recovery sits queued.
   const silent = claimed.workflowRun.kind === "staging_recovery";
+  const isRepair = Boolean(claimed.workflowRun.repair);
   const keepEpisodes = willRetry || claimed.workflowRun.kind === "replace_request";
-  await repository.saveWorkflowRunSnapshot({
-    accountId: claimed.accountId,
-    connectedStorageId: claimed.connectedStorageId,
-    title: claimed.title,
-    season: claimed.season,
-    workflowRun,
-    episodes: keepEpisodes ? claimed.episodes : [],
-    resourceSnapshots: willRetry ? claimed.resourceSnapshots : [],
-    decisions: willRetry ? claimed.decisions : [],
-    transferAttempts: willRetry ? claimed.transferAttempts : [],
-    notifications: silent ? [] : [notification],
-    ...(silent ? { keepCurrentEpisodes: true } : {}),
-  });
+  try {
+    await repository.saveWorkflowRunSnapshot({
+      accountId: claimed.accountId,
+      connectedStorageId: claimed.connectedStorageId,
+      title: claimed.title,
+      season: claimed.season,
+      workflowRun,
+      episodes: keepEpisodes ? claimed.episodes : [],
+      resourceSnapshots: willRetry ? claimed.resourceSnapshots : [],
+      decisions: willRetry ? claimed.decisions : [],
+      transferAttempts: willRetry ? claimed.transferAttempts : [],
+      notifications: silent ? [] : [notification],
+      ...(isRepair ? { expectedRunning: claimed.workflowRun } : {}),
+      ...(silent || isRepair ? { keepCurrentEpisodes: true } : {}),
+    });
+  } catch (saveError) {
+    if (isRepair && saveError instanceof WorkflowRunReservationLostError) {
+      return {
+        status: willRetry ? "auto_requeued" : "failed",
+        workflowRunId: claimed.workflowRun.id,
+        errorMessage,
+      };
+    }
+    throw saveError;
+  }
   // Brand auth (dead cookie/token) — freeze the drive so the queue refuses more
   // work until re-bound. LLM Unauthorized is NOT a brand AuthError; only the
   // five *AuthError classes trigger this. Failures in the freeze hook are log-only.
@@ -505,6 +509,7 @@ export async function runQueuedType2Workflow(input: {
     const result = await runType2InitializationV2AndPersist({
       title: claimed.title,
       season: claimed.season,
+      episodes: claimed.episodes,
       categoryParentId: requireCategoryParent(
         storageParentForTitle(
           claimed.title,
@@ -513,6 +518,7 @@ export async function runQueuedType2Workflow(input: {
         ),
       ),
       resourceProvider: deps.resourceProvider,
+      ...(deps.metadataProvider ? { metadataProvider: deps.metadataProvider } : {}),
       storage: deps.storage,
       model: deps.model,
       repository: input.repository,
@@ -533,6 +539,9 @@ export async function runQueuedType2Workflow(input: {
       ...(deps.assrtToken === undefined
         ? {}
         : { assrtToken: deps.assrtToken }),
+      ...(deps.subtitleConfig === undefined
+        ? {}
+        : { subtitleConfig: deps.subtitleConfig }),
       ...(deps.jevJudge === undefined
         ? {}
         : { jevJudge: deps.jevJudge }),
@@ -548,6 +557,7 @@ export async function runQueuedType2Workflow(input: {
       // so it reflects actual completion, not the claim time.
       workflowRun: {
         id: claimed.workflowRun.id,
+        ...(explicitDrive(claimed) && { pinned: true }),
         startedAt: claimed.workflowRun.startedAt,
         finishedAt: null,
       },
@@ -610,7 +620,7 @@ export async function runScheduledType3Monitoring(input: {
   resourceProvider: ResourceProvider;
   storage: StorageExecutor;
   model: LanguageModel;
-  /** Config that built `model` (used for free-preset HTTP-status transient classification). */
+  /** Config that built `model` (used only for free-preset failure copy). */
   llmConfig?: { baseURL?: string; modelId?: string };
   preferredLanguage?: string;
   qualityPreference?: "high" | "medium";
@@ -628,6 +638,8 @@ export async function runScheduledType3Monitoring(input: {
   now?: () => string;
   createWorkflowRunId?: () => string;
   staleActiveRunTimeoutMs?: number;
+  /** Override the timer for in-patrol backoff (e.g. deterministic tests). */
+  patrolRetryDelay?: (delayMs: number) => Promise<void>;
   syncSeasonMetadata?: SeasonMetadataSync;
   /** §7: resolve each patrolled season's per-account 115 creds + landing CIDs.
    *  The sweep is cross-account; each show runs under its owner's credentials. */
@@ -640,9 +652,17 @@ export async function runScheduledType3Monitoring(input: {
    *  to keep those shows off the same drive as its bound ones when running in
    *  parallel; null when the account has no drive. */
   resolveDriveId?: (accountId: string) => Promise<string | null>;
-  /** Checked before each show's run is reserved; a false stops the rest of the sweep
-   *  from starting (those shows are reported skipped_active). */
+  /** Checked before reservations and again after retry backoff. False stops new work. */
   mayStartRun?: MayStartRun;
+  /** Configuration gate for both ordinary and replacement patrol reservations. */
+  checkAcquisition?: ReplacementAcquisitionGuard;
+  /** Optional per-title pause predicate (e.g. user paused auto-chase in Spaces).
+   *  Paused shows stay in the library & Emby untouched, and simply skip daily patrol. */
+  isPatrolPaused?: (input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+  }) => Promise<boolean> | boolean;
 }): Promise<ScheduledType3Outcome[]> {
   const now = input.now ?? (() => new Date().toISOString());
   // Cross-account: patrol EVERY user's tracked shows, each under its owner's creds.
@@ -691,7 +711,10 @@ export async function runScheduledType3Monitoring(input: {
     // Still in requestKeys, so the ordinary patrol leaves the work alone too.
     if (await onFrozenDrive(accountId, drive === "" ? null : drive)) continue;
     try {
-      await queueReplaceRequest({ repository: input.repository, work: { accountId, drive, titleKey }, now, origin: "patrol" });
+      await queueReplaceRequest({
+        repository: input.repository, work: { accountId, drive, titleKey }, now, origin: "patrol",
+        ...(input.checkAcquisition ? { checkAcquisition: input.checkAcquisition } : {}),
+      });
     } catch (error) {
       // One work's queueing failure must not abort the whole sweep; the next sweep retries it.
       console.error(`[user-message] patrol could not queue a replace request for ${titleKey}: ${String(error)}`);
@@ -711,10 +734,29 @@ export async function runScheduledType3Monitoring(input: {
     }
   }
   const patrolStatesBySeasonKey = new Map<string, (typeof trackedStates)[number]>();
+  let skippedPaused = 0;
   for (const s of trackedStates) {
-    const key = workKey({ accountId: s.accountId, drive: userMessageDrive(s.connectedStorageId), titleKey: s.title.id });
+    const work = { accountId: s.accountId, drive: userMessageDrive(s.connectedStorageId), titleKey: s.title.id };
+    const key = workKey(work);
     if (requestKeys.has(key) || busyKeys.has(key)) continue;
     if (await onFrozenDrive(s.accountId, s.connectedStorageId)) continue;
+    try {
+      if (input.checkAcquisition && !(await input.checkAcquisition(work)).allowed) continue;
+    } catch (error) {
+      console.error(`[patrol] discovery check failed for ${work.accountId}/${work.drive}: ${String(error)}`);
+      continue;
+    }
+    if (
+      input.isPatrolPaused &&
+      (await input.isPatrolPaused({
+        accountId: s.accountId,
+        tmdbId: s.title.tmdbId,
+        mediaType: s.title.type,
+      }))
+    ) {
+      skippedPaused += 1;
+      continue;
+    }
     // One patrol per season across the account's drives, on a row the patrol will act
     // on (patrolTrackedState skips a completed or empty TV row), then on the drive that
     // holds the most of it (ties: listAllTrackedSeasonStates' order, stable by drive) —
@@ -728,6 +770,9 @@ export async function runScheduledType3Monitoring(input: {
   const patrolStates = [...patrolStatesBySeasonKey.values()];
   for (const [drive, count] of skippedOnFrozen) {
     console.log(`[patrol] drive ${drive} is frozen (login expired): skipped ${count} item(s) until it is re-bound`);
+  }
+  if (skippedPaused > 0) {
+    console.log(`[patrol] skipped ${skippedPaused} tracked season(s) with paused auto-chase`);
   }
 
   // One drive at a time, several drives side by side (see runKeyedPool). The key
@@ -759,6 +804,94 @@ export async function runScheduledType3Monitoring(input: {
 }
 
 type ScheduledType3Input = Parameters<typeof runScheduledType3Monitoring>[0];
+
+const PATROL_RETRY_BACKOFF = [
+  { baseMs: 5_000, jitterMs: 7_000 },
+  { baseMs: 15_000, jitterMs: 10_000 },
+] as const;
+const PATROL_RESERVATION_LOST = Symbol("patrol reservation lost");
+
+async function runPatrolWithRetry<T>(
+  runOnce: (onBeforePersist: () => void) => Promise<T>,
+  { repository, mayStartRun, patrolRetryDelay = (ms) => new Promise(resolve => setTimeout(resolve, ms)) }:
+    Pick<ScheduledType3Input, "repository" | "mayStartRun" | "patrolRetryDelay">,
+  reservation: PersistedWorkflowRunSnapshot,
+  now: () => string,
+): Promise<T | typeof PATROL_RESERVATION_LOST> {
+  // Keep the same reservation. Never replay a body that may have written files.
+  for (let attempt = 0; ; attempt++) {
+    let engineFinished = false;
+    try {
+      return await runOnce(() => { engineFinished = true; });
+    } catch (error) {
+      const backoff = PATROL_RETRY_BACKOFF[attempt];
+      if (!backoff || engineFinished || !isTransientForRun(error) ||
+          stagingFailureAuditEvents(error).length > 0 || hasTransferAttemptedOnThrow(error)) {
+        throw error;
+      }
+      await patrolRetryDelay(backoff.baseMs + Math.floor(Math.random() * backoff.jitterMs));
+      // Another worker can reclaim an expired reservation during the wait. In
+      // that case neither replay nor persist a failure over the new owner's work.
+      const current = await repository.getWorkflowRunSnapshot(reservation.workflowRun.id, {
+        accountId: reservation.accountId, connectedStorageId: reservation.connectedStorageId,
+      });
+      if (!current || !isSameRunningReservation(current.workflowRun, reservation.workflowRun)) return PATROL_RESERVATION_LOST;
+      if (mayStartRun && !mayStartRun()) throw error;
+      // Renew liveness under the reservation fence. A reclaimer may have won
+      // between the read above and this write; never replay in that case.
+      const at = now();
+      const progress = current.workflowRun.progress;
+      const updatedAt = progress && progress.updatedAt > at ? progress.updatedAt : at;
+      try {
+        await repository.saveWorkflowRunSnapshot({
+          ...current,
+          expectedRunning: reservation.workflowRun,
+          keepCurrentEpisodes: true,
+          workflowRun: { ...current.workflowRun, progress: {
+            activity: "重试中", phase: "search", percent: 0, ...progress, updatedAt,
+          } },
+        });
+      } catch (cause) {
+        if (cause instanceof WorkflowRunReservationLostError) return PATROL_RESERVATION_LOST;
+        throw cause;
+      }
+      if (mayStartRun && !mayStartRun()) throw error;
+    }
+  }
+}
+
+async function persistPatrolFailure(
+  input: Pick<ScheduledType3Input, "repository" | "onAuthErrorFreeze">,
+  reservation: PersistedWorkflowRunSnapshot,
+  error: unknown,
+  llmConfig: AccountWorkerContext["llmConfig"],
+  now: () => string,
+): Promise<ScheduledType3Outcome> {
+  const { workflowRun: expectedRunning, title, season, episodes, accountId, connectedStorageId } = reservation;
+  const errorMessage = failureHeadline({ error, llmConfig }) ?? describeAgentRunError(error);
+  const workflowRun = failWorkflowRun({
+    ...expectedRunning, auditEvents: [...expectedRunning.auditEvents, ...stagingFailureAuditEvents(error)],
+  }, errorMessage, now());
+  try {
+    await input.repository.saveWorkflowRunSnapshot({
+      accountId, connectedStorageId, title, season, episodes, workflowRun,
+      expectedRunning, keepCurrentEpisodes: true,
+      resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+    });
+  } catch (cause) {
+    if (cause instanceof WorkflowRunReservationLostError) return { trackedSeasonId: season.id, status: "skipped_active" };
+    throw cause;
+  }
+  console.log(
+    `[workflow] run ${workflowRun.id} ${workflowRun.kind} failed` +
+      ` (storage ${connectedStorageId ?? "-"}): ${summarizeErrorForNotification(error instanceof Error ? error.message : String(error))}`,
+  );
+  await maybeFreezeOnBrandAuthError({
+    connectedStorageId, error,
+    ...(input.onAuthErrorFreeze === undefined ? {} : { onAuthErrorFreeze: input.onAuthErrorFreeze }),
+  });
+  return { trackedSeasonId: season.id, status: "failed", workflowRunId: workflowRun.id, errorMessage };
+}
 
 /** Which of a season's per-drive rows the patrol runs on: first one it acts on, then
  *  the one holding the most episodes. Higher wins. */
@@ -801,22 +934,14 @@ async function patrolTrackedState(args: {
     // after tracking began surface as real gaps this sweep can acquire.
     let season = state.season;
     let episodes = state.episodes;
+    let live: Awaited<ReturnType<SeasonMetadataSync>> = null;
     if (input.syncSeasonMetadata) {
       try {
-        const meta = await input.syncSeasonMetadata({
+        live = await input.syncSeasonMetadata({
           tmdbId: state.title.tmdbId,
           seasonNumber: state.season.seasonNumber,
+          accountId: state.accountId,
         });
-        if (meta) {
-          const synced = syncSeasonAgainstMetadata({
-            season,
-            episodes,
-            latestAiredEpisode: meta.latestAiredEpisode,
-            totalEpisodes: meta.totalEpisodes,
-          });
-          season = synced.season;
-          episodes = synced.episodes;
-        }
       } catch (error) {
         console.warn(
           `[patrol] metadata sync failed tmdbId=${state.title.tmdbId} season=${state.season.seasonNumber}: ${error instanceof Error ? error.message : String(error)}`,
@@ -824,19 +949,57 @@ async function patrolTrackedState(args: {
       }
     }
 
-    // What the account's other drives already hold counts as had for the need, but
-    // stays out of this drive's records: the runner gets it separately.
-    let crossDriveObtained: string[] = [];
-    if (input.repository.obtainedEpisodesForSeason) {
-      const crossDrive = await input.repository.obtainedEpisodesForSeason(
-        season.id,
-        state.accountId,
-      );
-      crossDriveObtained = crossDrive.filter((c) => c.obtained).map((c) => c.episodeCode);
-    }
+    // Ownership is shared for acquisition, never for the local file bindings.
+    const crossDrive = await input.repository.obtainedEpisodesForSeason?.(season.id, state.accountId) ?? [];
+    const crossDriveObtained = crossDrive.filter(c => c.obtained).map(c => c.episodeCode);
+    const startedAt = now();
+    const today = todayInShanghai(new Date(startedAt));
+    const dates = new Map<number, string>();
+    let totalEpisodes = Math.max(season.totalEpisodes, live?.totalEpisodes ?? 0);
+    const previous = season.summaryAiredEpisode ?? season.latestAiredEpisode;
+    const cursor = live?.summaryAiredEpisode ?? live?.latestAiredEpisode ?? previous;
+    const cached = await input.repository.getTmdbEnrichment?.({
+      tmdbKind: "tv", tmdbId: state.title.tmdbId, seasonNumber: season.seasonNumber,
+    }).catch(() => null);
+    // Compare freshness per episode. A partial live response cannot stamp
+    // an old date it did not return or discard a correction for another row.
+    const checked = new Map<number, string>();
+    const mergeDate = (n: number, value: string | null | undefined, at?: string) => {
+      const date = value?.trim();
+      if (!date || !airDateParts(date) || !Number.isSafeInteger(n) || n < 1 || n > 50_000) return;
+      totalEpisodes = Math.max(totalEpisodes, n);
+      const prior = checked.get(n);
+      if (prior && (!at || Date.parse(prior) > Date.parse(at))) return;
+      if (!at && date < (dates.get(n) ?? "")) return;
+      dates.set(n, date);
+      if (at) checked.set(n, at);
+    };
+    for (const ep of crossDrive) mergeDate(episodePartsFromCode(ep.episodeCode).episodeNumber, ep.schedule?.airDate, ep.schedule?.airDateCheckedAt);
+    for (const ep of cached?.seasonData?.episodes ?? []) mergeDate(ep.episodeNumber, ep.airDate, cached?.fetchedAt);
+    for (const ep of episodes) mergeDate(episodePartsFromCode(ep.episodeCode).episodeNumber, ep.airDate, ep.airDateCheckedAt);
+    for (const [n, date] of live?.airDates ?? []) mergeDate(n, date, startedAt);
+    // The general season sync protects legacy obtained marks with a floor.
+    // For a patrol ownership cannot establish whether an episode has aired.
+    const synced = syncSeasonAgainstMetadata({ season, episodes, totalEpisodes, latestAiredEpisode: cursor });
+    const summary = Math.min(cursor, totalEpisodes);
+    season = { ...synced.season, latestAiredEpisode: airedThrough(summary, dates, today) };
+    if (live) season.latestAiredSource = "metadata";
+    delete season.summaryAiredEpisode;
+    if (season.latestAiredEpisode !== summary) season.summaryAiredEpisode = summary;
+    const cachedTitles = new Map(cached?.seasonData?.episodes.map(ep => [ep.episodeNumber, ep.name]));
+    episodes = synced.episodes.map(ep => {
+      const n = episodePartsFromCode(ep.episodeCode).episodeNumber;
+      const airDate = dates.get(n) ?? null;
+      const airDateCheckedAt = checked.get(n);
+      if (n > totalEpisodes) return { ...ep, airDate };
+      const aired = isEpisodeAired(airDate, today, n <= summary);
+      const title = normalizeRealEpisodeTitle(live?.episodeTitles?.get(n), n, ep.episodeCode)
+        ?? normalizeRealEpisodeTitle(cachedTitles.get(n), n, ep.episodeCode) ?? ep.title;
+      return { ...ep, title, airDate, ...(airDateCheckedAt && { airDateCheckedAt }), airStatus: aired ? "aired" : "unaired",
+        metadataStatus: broadcastMetadataStatus(ep.metadataStatus, ep.obtained, aired) };
+    });
 
     const workflowRunId = input.createWorkflowRunId?.() ?? crypto.randomUUID();
-    const startedAt = now();
     const staleActiveRunStartedBefore = staleStartedBefore(
       startedAt,
       input.staleActiveRunTimeoutMs,
@@ -849,6 +1012,7 @@ async function patrolTrackedState(args: {
       accountId: state.accountId,
       connectedStorageId: state.connectedStorageId,
       title: state.title,
+      refreshSiblingSchedules: live !== null,
       season,
       workflowRun: {
         id: workflowRunId,
@@ -895,9 +1059,10 @@ async function patrolTrackedState(args: {
     const completionAlreadyNotified =
       (await input.repository.hasSeasonCompletionNotification?.(season.id, state.accountId)) ?? false;
 
-    const runOnce = () =>
+    const runOnce = (onBeforePersist: () => void) =>
       runType3MonitoringV2AndPersist({
         title: state.title,
+        onBeforePersist,
         season,
         episodes,
         crossDriveObtained,
@@ -910,6 +1075,7 @@ async function patrolTrackedState(args: {
           ),
         ),
         resourceProvider: deps.resourceProvider,
+        ...(deps.metadataProvider ? { metadataProvider: deps.metadataProvider } : {}),
         storage: deps.storage,
         model: deps.model,
         repository: input.repository,
@@ -930,6 +1096,9 @@ async function patrolTrackedState(args: {
         ...(deps.assrtToken === undefined
           ? {}
           : { assrtToken: deps.assrtToken }),
+        ...(deps.subtitleConfig === undefined
+          ? {}
+          : { subtitleConfig: deps.subtitleConfig }),
         ...(deps.jevJudge === undefined
           ? {}
           : { jevJudge: deps.jevJudge }),
@@ -946,19 +1115,8 @@ async function patrolTrackedState(args: {
       });
 
     try {
-      let result;
-      try {
-        result = await runOnce();
-      } catch (firstError) {
-        if (
-          !isTransientForRun(firstError, deps.llmConfig) ||
-          stagingFailureAuditEvents(firstError).length > 0 ||
-          hasTransferAttemptedOnThrow(firstError)
-        ) {
-          throw firstError;
-        }
-        result = await runOnce();
-      }
+      const result = await runPatrolWithRetry(runOnce, input, reservation.snapshot, now);
+      if (result === PATROL_RESERVATION_LOST) return { trackedSeasonId: season.id, status: "skipped_active" };
       return {
         trackedSeasonId: state.season.id,
         status: "ran",
@@ -966,52 +1124,7 @@ async function patrolTrackedState(args: {
         workflowStatus: result.status,
       };
     } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : "Workflow failed";
-      console.log(
-        `[workflow] run ${workflowRunId} type3_monitor failed` +
-          ` (storage ${state.connectedStorageId ?? "-"}): ${summarizeErrorForNotification(errorMessage)}`,
-      );
-      await input.repository.saveWorkflowRunSnapshot({
-        accountId: state.accountId,
-        connectedStorageId: state.connectedStorageId,
-        title: state.title,
-        season: state.season,
-        workflowRun: {
-          id: workflowRunId,
-          kind: "type3_monitor",
-          status: "failed",
-          trackedSeasonId: state.season.id,
-          startedAt,
-          finishedAt: now(),
-          auditEvents: [
-            {
-              type: "type3_scheduled",
-              message: "Scheduled Type 3 monitoring reserved",
-            },
-            ...stagingFailureAuditEvents(error),
-            { type: "workflow_failed", message: errorMessage },
-          ],
-        },
-        episodes: state.episodes,
-        resourceSnapshots: [],
-        decisions: [],
-        transferAttempts: [],
-        notifications: [],
-      });
-      await maybeFreezeOnBrandAuthError({
-        connectedStorageId: state.connectedStorageId,
-        error,
-        ...(input.onAuthErrorFreeze === undefined
-          ? {}
-          : { onAuthErrorFreeze: input.onAuthErrorFreeze }),
-      });
-      return {
-        trackedSeasonId: state.season.id,
-        status: "failed",
-        workflowRunId,
-        errorMessage,
-      };
+      return persistPatrolFailure(input, reservation.snapshot, error, deps.llmConfig, now);
     }
   }
 }
@@ -1022,13 +1135,8 @@ async function patrolTrackedState(args: {
  * or no movies parent configured). A reservation guards against a concurrent run.
  */
 async function patrolMovie(args: {
-  input: {
-    repository: WorkflowRepository;
-    createWorkflowRunId?: () => string;
-    staleActiveRunTimeoutMs?: number;
-    onAuthErrorFreeze?: (storageId: string, reason: string) => Promise<void>;
-    mayStartRun?: MayStartRun;
-  };
+  input: Pick<ScheduledType3Input,
+    "repository" | "createWorkflowRunId" | "staleActiveRunTimeoutMs" | "onAuthErrorFreeze" | "mayStartRun" | "patrolRetryDelay">;
   deps: {
     resourceProvider: ResourceProvider;
     storage: StorageExecutor;
@@ -1039,6 +1147,8 @@ async function patrolMovie(args: {
     selectionPreference: string | undefined;
     storageProvider: string | undefined;
     assrtToken: string | undefined;
+    subtitleConfig: SubtitleProviderConfig | undefined;
+    metadataProvider?: MetadataProvider | undefined;
     jevJudge: JevJudge | undefined;
     agentMemory: boolean | undefined;
     titleResearch: TitleResearchOptions | undefined;
@@ -1125,11 +1235,13 @@ async function patrolMovie(args: {
     return { trackedSeasonId: state.season.id, status: "skipped_active" };
   }
 
-  const runOnce = () =>
+  const runOnce = (onBeforePersist: () => void) =>
     runMovieAcquisitionV2AndPersist({
       title: state.title,
+      onBeforePersist,
       categoryParentId: moviesParent,
       resourceProvider: deps.resourceProvider,
+      ...(deps.metadataProvider ? { metadataProvider: deps.metadataProvider } : {}),
       storage: deps.storage,
       model: deps.model,
       repository: input.repository,
@@ -1150,6 +1262,9 @@ async function patrolMovie(args: {
       ...(deps.assrtToken === undefined
         ? {}
         : { assrtToken: deps.assrtToken }),
+      ...(deps.subtitleConfig === undefined
+        ? {}
+        : { subtitleConfig: deps.subtitleConfig }),
       ...(deps.jevJudge === undefined
         ? {}
         : { jevJudge: deps.jevJudge }),
@@ -1168,19 +1283,8 @@ async function patrolMovie(args: {
     });
 
   try {
-    let result;
-    try {
-      result = await runOnce();
-    } catch (firstError) {
-      if (
-        !isTransientForRun(firstError, deps.llmConfig) ||
-        stagingFailureAuditEvents(firstError).length > 0 ||
-        hasTransferAttemptedOnThrow(firstError)
-      ) {
-        throw firstError;
-      }
-      result = await runOnce();
-    }
+    const result = await runPatrolWithRetry(runOnce, input, reservation.snapshot, now);
+    if (result === PATROL_RESERVATION_LOST) return { trackedSeasonId: state.season.id, status: "skipped_active" };
     return {
       trackedSeasonId: state.season.id,
       status: "ran",
@@ -1188,52 +1292,7 @@ async function patrolMovie(args: {
       workflowStatus: result.status,
     };
   } catch (error) {
-    const errorMessage =
-      error instanceof Error ? error.message : "Workflow failed";
-    console.log(
-      `[workflow] run ${workflowRunId} movie_init failed` +
-        ` (storage ${state.connectedStorageId ?? "-"}): ${summarizeErrorForNotification(errorMessage)}`,
-    );
-    await input.repository.saveWorkflowRunSnapshot({
-      accountId: state.accountId,
-      connectedStorageId: state.connectedStorageId,
-      title: state.title,
-      season: state.season,
-      workflowRun: {
-        id: workflowRunId,
-        kind: "movie_init",
-        status: "failed",
-        trackedSeasonId: state.season.id,
-        startedAt,
-        finishedAt: now(),
-        auditEvents: [
-          {
-            type: "movie_patrol_scheduled",
-            message: "Scheduled movie patrol reserved",
-          },
-          ...stagingFailureAuditEvents(error),
-          { type: "workflow_failed", message: errorMessage },
-        ],
-      },
-      episodes: state.episodes,
-      resourceSnapshots: [],
-      decisions: [],
-      transferAttempts: [],
-      notifications: [],
-    });
-    await maybeFreezeOnBrandAuthError({
-      connectedStorageId: state.connectedStorageId,
-      error,
-      ...(input.onAuthErrorFreeze === undefined
-        ? {}
-        : { onAuthErrorFreeze: input.onAuthErrorFreeze }),
-    });
-    return {
-      trackedSeasonId: state.season.id,
-      status: "failed",
-      workflowRunId,
-      errorMessage,
-    };
+    return persistPatrolFailure(input, reservation.snapshot, error, deps.llmConfig, now);
   }
 }
 
@@ -1309,11 +1368,12 @@ export async function runQueuedMovieAcquisition(input: {
       input,
     );
     resolvedLlmConfig = deps.llmConfig;
-    const result = await runMovieAcquisitionV2AndPersist({
+    const request = {
       title: claimed.title,
       categoryParentId:
         deps.moviesParentDirectoryId ?? input.moviesParentDirectoryId,
       resourceProvider: deps.resourceProvider,
+      ...(deps.metadataProvider ? { metadataProvider: deps.metadataProvider } : {}),
       storage: deps.storage,
       model: deps.model,
       repository: input.repository,
@@ -1334,6 +1394,9 @@ export async function runQueuedMovieAcquisition(input: {
       ...(deps.assrtToken === undefined
         ? {}
         : { assrtToken: deps.assrtToken }),
+      ...(deps.subtitleConfig === undefined
+        ? {}
+        : { subtitleConfig: deps.subtitleConfig }),
       ...(deps.jevJudge === undefined
         ? {}
         : { jevJudge: deps.jevJudge }),
@@ -1347,11 +1410,14 @@ export async function runQueuedMovieAcquisition(input: {
       ...(deps.drives === undefined ? {} : { drives: deps.drives }),
       workflowRun: {
         id: claimed.workflowRun.id,
+        ...(explicitDrive(claimed) && { pinned: true }),
         startedAt: claimed.workflowRun.startedAt,
         finishedAt: null,
       },
       now,
-    });
+    };
+    const result = claimed.workflowRun.repair ? await runCopyRepairAndPersist(request, claimed)
+      : await runMovieAcquisitionV2AndPersist(request);
     return {
       status: "ran",
       workflowRunId: claimed.workflowRun.id,
@@ -1428,7 +1494,7 @@ export async function runQueuedSeriesInitialization(input: {
         "Queued series initialization run is missing its season metadata",
       );
     }
-    const result = await runSeriesInitializationV2AndPersist({
+    const request = {
       title: claimed.title,
       seasons,
       categoryParentId: requireCategoryParent(
@@ -1440,6 +1506,7 @@ export async function runQueuedSeriesInitialization(input: {
       ),
       seasonQualityRecord: claimed.season.qualityPreference,
       resourceProvider: deps.resourceProvider,
+      ...(deps.metadataProvider ? { metadataProvider: deps.metadataProvider } : {}),
       storage: deps.storage,
       model: deps.model,
       repository: input.repository,
@@ -1460,6 +1527,9 @@ export async function runQueuedSeriesInitialization(input: {
       ...(deps.assrtToken === undefined
         ? {}
         : { assrtToken: deps.assrtToken }),
+      ...(deps.subtitleConfig === undefined
+        ? {}
+        : { subtitleConfig: deps.subtitleConfig }),
       ...(deps.jevJudge === undefined
         ? {}
         : { jevJudge: deps.jevJudge }),
@@ -1473,11 +1543,17 @@ export async function runQueuedSeriesInitialization(input: {
       ...(deps.drives === undefined ? {} : { drives: deps.drives }),
       workflowRun: {
         id: claimed.workflowRun.id,
+        ...(explicitDrive(claimed) && { pinned: true }),
         startedAt: claimed.workflowRun.startedAt,
         finishedAt: null,
       },
       now,
-    });
+    };
+    if (claimed.workflowRun.repair) {
+      const result = await runCopyRepairAndPersist(request, claimed);
+      return { status: "ran", workflowRunId: claimed.workflowRun.id, workflowStatus: result.status };
+    }
+    const result = await runSeriesInitializationV2AndPersist(request);
     // Finalize the claimed lock run itself; it doubles as season 1's summary
     // record (same tracked season and episode state as the persisted _s1 run).
     const firstSeason = result.seasons[0];

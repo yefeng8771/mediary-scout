@@ -1,47 +1,49 @@
+import { connection, NextResponse, type NextRequest } from "next/server";
 import { isDemoMode } from "../../../../lib/demo-mode";
-import { NextResponse, type NextRequest } from "next/server";
 import { buildThrottleKey } from "../../../../lib/login-throttle";
-import {
-  SESSION_COOKIE_NAME,
-  isMultiUserEnabled,
-  isCookieSecure,
-  hasLoginPassword,
-  loginAccount,
-} from "../../../../lib/workflow-runtime";
+import { browserLabel } from "../../../../lib/remote-identity";
+import { isRemoteRequest, LOGIN_BODY_LIMIT_BYTES, publicScope, REMEMBER_SECONDS, sessionCookieName } from "../../../../lib/request-boundary";
+import { BodyTooLargeError, isSameOriginMutation, readBoundedBodyBytes } from "../../../../lib/subtitle-api-auth";
+import { hasLoginPassword, isCookieSecure, loginAccount } from "../../../../lib/workflow-runtime";
 
-const SESSION_MAX_AGE = 30 * 24 * 60 * 60; // 30 days, seconds
+const headers = { "Cache-Control": "private, no-store" };
+const fail = (error: string, status: number) => NextResponse.json({ error }, { status, headers });
 
-/** Authenticate username+password → set the signed httpOnly session cookie. */
 export async function POST(request: NextRequest) {
-  if (isDemoMode()) return Response.json({ error: "演示站只读" }, { status: 403 });
-  // 多用户一律可登录；单用户仅在已设密码后开放登录（未设密码时无密码可验）。
-  // hasLoginPassword() 读不出状态时返回 "unknown"，此时放行到 loginAccount——
-  // 那里会因为拿不到有效 hash 而失败，不会误发 session。
-  if (!isMultiUserEnabled() && (await hasLoginPassword()) === false) {
-    return NextResponse.json({ error: "这台实例未设置访问密码，无需登录。" }, { status: 404 });
+  await connection();
+  const h = request.headers;
+  const scope = publicScope(h);
+  if (isDemoMode() || !isSameOriginMutation(request) ||
+      (isRemoteRequest(h) && (!scope || h.get("origin") !== scope.remoteOrigin))) return fail("请从影院的访问地址解锁。", 403);
+  if (h.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") return fail("请求必须使用 JSON 格式", 415);
+  let body: { password?: unknown; remember?: unknown } | null;
+  try {
+    body = JSON.parse(new TextDecoder().decode(await readBoundedBodyBytes(request, LOGIN_BODY_LIMIT_BYTES)));
+  } catch (error) {
+    return fail("请检查登录信息。", error instanceof BodyTooLargeError ? 413 : 400);
   }
-  const body = (await request.json().catch(() => ({}))) as { username?: unknown; password?: unknown };
-  const username = typeof body.username === "string" ? body.username : "";
-  const password = typeof body.password === "string" ? body.password : "";
-  // 限流身份必须与登录身份一致。单用户模式忽略用户名（永远登录 acct_default），
-  // 所以限流也不能按用户名分桶——否则攻击者每次换个用户名就换一个桶，
-  // 限流形同虚设而每次仍要付一次 scrypt 的代价。
-  const throttleIdentity = isMultiUserEnabled() ? username : "";
-  const result = await loginAccount(
-    username,
-    password,
-    buildThrottleKey(request.headers, throttleIdentity),
-  );
-  if (!result.ok) {
-    return NextResponse.json({ error: result.error }, { status: 401 });
+  if (!body || typeof body.password !== "string" || !body.password ||
+      body.remember !== undefined && typeof body.remember !== "boolean") return fail("请检查登录信息。", 400);
+  const state = await hasLoginPassword();
+  if (state === "unknown") return fail("暂时无法确认密码状态，请重试。", 503);
+  if (!state) return fail("请先从本机、局域网或 Tailscale 设置实例访问密码。", 403);
+  const key = buildThrottleKey(h, "");
+  const agent = h.get("user-agent") ?? "";
+  const remember = body.remember === true;
+  let result: Awaited<ReturnType<typeof loginAccount>> | null | undefined;
+  try {
+    result = scope?.remoteEntry === "opentunnel"
+      ? await (await import("../../../../lib/remote-access")).remoteAccess()?.login(body.password, key, scope.remoteOrigin, agent, remember)
+      : await loginAccount("", body.password, key, scope ? { ...scope, remember, remoteDevice: browserLabel(agent) } : undefined);
+  } catch {
+    return fail("暂时无法创建登录会话，请重试。", 503);
   }
-  const response = NextResponse.json({ ok: true });
-  response.cookies.set(SESSION_COOKIE_NAME, result.signedCookie, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: isCookieSecure(request),
-    path: "/",
-    maxAge: SESSION_MAX_AGE,
+  if (!result) return fail("远程访问已关闭。", 403);
+  if (!result.ok) return fail(result.error, 401);
+  const response = NextResponse.json({ ok: true }, { headers });
+  response.cookies.set(sessionCookieName(h), result.signedCookie, {
+    httpOnly: true, sameSite: "lax", secure: !!scope || isCookieSecure(request), path: "/",
+    ...(remember && { maxAge: REMEMBER_SECONDS, expires: new Date(result.expiresAt) }),
   });
   return response;
 }

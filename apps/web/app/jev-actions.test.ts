@@ -12,9 +12,9 @@ vi.mock("next/cache", () => ({
  * search. The probe module is mocked — these tests touch no network.
  */
 const probeMock = vi.fn();
+const sendPushMock = vi.fn();
 
 const prevDemo = process.env.MEDIA_TRACK_DEMO_MODE;
-const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
 // The save action resolves the EFFECTIVE key (account → global → env), so these
 // two env vars are part of the fixture and must be isolated per test.
 const prevJevKey = process.env.JEV_API_KEY;
@@ -29,13 +29,15 @@ describe("Jev settings actions", () => {
   // Imported AFTER vi.resetModules() so the class identity matches the one the
   // freshly-loaded actions module throws (a statically imported copy would not).
   let demo: typeof import("../lib/demo-mode");
+  let authenticated = true;
 
   beforeEach(async () => {
     delete process.env.MEDIA_TRACK_DEMO_MODE;
-    delete process.env.MEDIA_TRACK_MULTI_USER;
     delete process.env.JEV_API_KEY;
     delete process.env.JEV_BASE_URL;
+    authenticated = true;
     probeMock.mockReset();
+    sendPushMock.mockReset();
     repo = new InMemoryWorkflowRepository();
     vi.resetModules();
     vi.doMock("../lib/workflow-runtime", async () => {
@@ -45,7 +47,11 @@ describe("Jev settings actions", () => {
       return {
         ...actual,
         getWorkflowRepository: () => repo,
-        getCurrentAccountId: async () => ACCOUNT_ID,
+        getCurrentAccountId: async () => (authenticated ? ACCOUNT_ID : actual.UNAUTHENTICATED_ACCOUNT_ID),
+        requireAuthenticatedAccountId: async () => {
+          if (!authenticated) throw new actual.UnauthenticatedAccountError();
+          return ACCOUNT_ID;
+        },
       };
     });
     // Only the network call is faked; validateJevBaseUrlFormat is a pure function
@@ -53,6 +59,10 @@ describe("Jev settings actions", () => {
     vi.doMock("../lib/jev-probe", async () => {
       const actual = await vi.importActual<typeof import("../lib/jev-probe")>("../lib/jev-probe");
       return { ...actual, probeJev: probeMock };
+    });
+    vi.doMock("@media-track/workflow", async () => {
+      const actual = await vi.importActual<typeof import("@media-track/workflow")>("@media-track/workflow");
+      return { ...actual, sendPushNotifications: sendPushMock };
     });
     rt = await import("../lib/workflow-runtime");
     demo = await import("../lib/demo-mode");
@@ -62,11 +72,10 @@ describe("Jev settings actions", () => {
   afterEach(() => {
     vi.doUnmock("../lib/workflow-runtime");
     vi.doUnmock("../lib/jev-probe");
+    vi.doUnmock("@media-track/workflow");
     vi.resetModules();
     if (prevDemo !== undefined) process.env.MEDIA_TRACK_DEMO_MODE = prevDemo;
     else delete process.env.MEDIA_TRACK_DEMO_MODE;
-    if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
-    else delete process.env.MEDIA_TRACK_MULTI_USER;
     if (prevJevKey !== undefined) process.env.JEV_API_KEY = prevJevKey;
     else delete process.env.JEV_API_KEY;
     if (prevJevBaseUrl !== undefined) process.env.JEV_BASE_URL = prevJevBaseUrl;
@@ -205,13 +214,32 @@ describe("Jev settings actions", () => {
       expect(await repo.getAccountSetting(ACCOUNT_ID, rt.JEV_BASE_URL_SETTING_KEY)).toBeNull();
     });
 
-    it("a custom Base URL with the account's OWN saved key (left blank this time) is probed with that key", async () => {
+    it("same-origin Base URL update with the account's OWN saved key (left blank) reuses that key; cross-origin URL change with blank key is refused BEFORE probing", async () => {
+      await repo.setAccountSetting(ACCOUNT_ID, rt.JEV_BASE_URL_SETTING_KEY, "https://api.typesafe.ai/v1/systemone");
       await repo.setAccountSetting(ACCOUNT_ID, rt.JEV_API_KEY_SETTING_KEY, "sk-mine");
       process.env.JEV_API_KEY = "sk-shared";
       probeMock.mockResolvedValue({ ok: true, model: "m" });
-      const result = await actions.saveJevConfigAction({ apiKey: "", baseUrl: "https://api.typesafe.ai/v1/systemone" });
-      expect(result.success).toBe(true);
-      expect(probeMock.mock.calls[0]![0]).toEqual({ apiKey: "sk-mine", baseUrl: "https://api.typesafe.ai/v1/systemone" });
+
+      // Same-origin path update preserves own saved key
+      const sameOrigin = await actions.saveJevConfigAction({
+        apiKey: "",
+        baseUrl: "https://api.typesafe.ai/v2/systemone",
+      });
+      expect(sameOrigin.success).toBe(true);
+      expect(probeMock.mock.calls[0]![0]).toEqual({
+        apiKey: "sk-mine",
+        baseUrl: "https://api.typesafe.ai/v2/systemone",
+      });
+
+      // Cross-origin change with blank apiKey MUST be refused BEFORE probing (never leak sk-mine to another origin)
+      probeMock.mockClear();
+      const crossOrigin = await actions.saveJevConfigAction({
+        apiKey: "",
+        baseUrl: "https://evil-jev.example/v1/systemone",
+      });
+      expect(crossOrigin.success).toBe(false);
+      expect(crossOrigin.message).toContain("更换");
+      expect(probeMock).not.toHaveBeenCalled();
     });
 
     // A missing scheme would otherwise cost an 8s probe and come back as the
@@ -311,6 +339,28 @@ describe("Jev settings actions", () => {
         demo.DemoReadOnlyError,
       );
       expect(probeMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("authentication guard", () => {
+    it("rejects unauthenticated saveJevConfigAction before probing or writing", async () => {
+      authenticated = false;
+      const result = await actions.saveJevConfigAction({
+        apiKey: "sk-or-1",
+        baseUrl: "https://openrouter.ai/api/alpha/decisions",
+      });
+      expect(result.success).toBe(false);
+      expect(probeMock).not.toHaveBeenCalled();
+      expect(await repo.getAccountSetting(ACCOUNT_ID, rt.JEV_API_KEY_SETTING_KEY)).toBeNull();
+    });
+
+    it("rejects unauthenticated testPushNotificationAction before sending push notifications", async () => {
+      authenticated = false;
+      const result = await actions.testPushNotificationAction({
+        webhook: "https://example.com/hook",
+      });
+      expect(result.success).toBe(false);
+      expect(sendPushMock).not.toHaveBeenCalled();
     });
   });
 });

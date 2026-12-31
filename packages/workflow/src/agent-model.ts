@@ -1,5 +1,25 @@
 import { createOpenAICompatible, type OpenAICompatibleProviderSettings } from "@ai-sdk/openai-compatible";
 import type { LanguageModel } from "ai";
+import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { isPrivateOrReservedIp } from "./safe-external-url.js";
+import {
+  createGuardedEndpointFetch,
+  validateEndpointUrlStatic,
+  type LlmDnsLookup,
+} from "./model-gate.js";
+import {
+  FREE_LLM_PRESET,
+  isFreeLlmPreset,
+  normalizeKiloModelId,
+  normalizeLlmBaseUrl,
+  sanitizeCustomHeaders,
+} from "./model-gate-shared.js";
+
+export {
+  FREE_LLM_PRESET,
+  isFreeLlmPreset,
+  normalizeLlmBaseUrl,
+};
 
 /**
  * The live acquisition agent model factory — a bare OpenAI-compatible
@@ -29,24 +49,32 @@ import type { LanguageModel } from "ai";
 
 const DEFAULT_PROVIDER_NAME = "agent-model";
 
-/**
- * 出厂免费模型预设（Kilo Code 公共免费模型池，无 key 直连）。值逐字固定 ——
- * 改动要走设计复核并随发版更新（Kilo 下架该模型时换默认值即可修）。baseURL
- * 保持 normalize 后形态（无尾斜杠、无 /chat/completions 后缀），isFreeLlmPreset
- * 按此逐字比较。后续 web 层（设置页预填 / 胶囊 / 失败文案）都从这里取值。
- */
-export const FREE_LLM_PRESET: { readonly baseURL: string; readonly modelId: string } = {
-  baseURL: "https://api.kilo.ai/api/gateway",
-  modelId: "nvidia/nemotron-3-ultra-550b-a55b:free",
-};
+export interface AgentModelSsrfPolicy {
+  requireHttps?: boolean;
+  blockPrivateAndLoopback?: boolean;
+  lookupImpl?: LlmDnsLookup;
+  expectedScope?: "private" | "public";
+}
 
+export interface AgentModelRoute {
+  baseURL: string;
+  modelId: string;
+  apiKey?: string;
+  customHeaders?: Record<string, string>;
+}
 export interface AgentModelOptions {
+  fallback?: Readonly<AgentModelRoute & { scope: "private" | "public" }>;
   apiKey?: string;
   baseURL?: string;
   modelId?: string;
+  customHeaders?: Record<string, string>;
   providerName?: string;
   fetch?: typeof fetch;
+  fetchImpl?: typeof fetch;
+  ssrfPolicy?: AgentModelSsrfPolicy;
 }
+
+export type AgentModelConfig = AgentModelOptions;
 
 /**
  * 部分 OpenAI 兼容网关（如 Kilo Code 代理背后的 OpenRouter/NVIDIA 免费池）在
@@ -66,7 +94,7 @@ export interface AgentModelOptions {
  * 400..599 数值 code，否则映射为 502 Bad Gateway），交回 AI SDK 原生的
  * `failedResponseHandler` 解析出可读 message 并按 `statusCode` 自动单步重试。
  */
-function extractEmbeddedErrorStatus(parsed: unknown): number | null {
+function extractEmbeddedErrorStatus(parsed: unknown): number | "unknown" | null {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     return null;
   }
@@ -92,12 +120,159 @@ function extractEmbeddedErrorStatus(parsed: unknown): number | null {
   if (Number.isInteger(numericCode) && numericCode >= 400 && numericCode <= 599) {
     return numericCode;
   }
-  return 502;
+  return "unknown";
 }
 
-function createErrorEnvelopeNormalizingFetch(baseFetch: typeof fetch = globalThis.fetch): typeof fetch {
+const GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator";
+
+/**
+ * Detect whether a base URL targets Google's Gemini API (AI Studio or Vertex AI).
+ */
+export function isGoogleGeminiBaseUrl(raw: string): boolean {
+  const norm = normalizeLlmBaseUrl(raw);
+  if (!norm) return false;
+  try {
+    const host = new URL(norm).hostname.toLowerCase();
+    return (
+      host === "generativelanguage.googleapis.com" ||
+      host === "aiplatform.googleapis.com" ||
+      host.endsWith("-aiplatform.googleapis.com")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Detect whether a model ID refers to a Google Gemini model (including relay-prefixed IDs
+ * such as `google/gemini-4-neon`, `gemini-3-pro`, etc.).
+ */
+export function isGeminiModelId(modelId: string): boolean {
+  const norm = modelId.trim().toLowerCase();
+  if (!norm) return false;
+  return /(?:^|\/)gemini(?:[-.]|$)/.test(norm);
+}
+
+/**
+ * Google Gemini 3+/4+ OpenAI-compatible `/chat/completions` rejects HTTP 400 when an
+ * assistant `tool_calls` message lacks `extra_content.google.thought_signature` (for example,
+ * when replaying historical tool calls produced earlier by another model such as Claude/DeepSeek,
+ * or persisted prior to native `google` provider naming).
+ *
+ * Per Google Gemini 3/4 function-calling spec:
+ * - For parallel tool calls `[tc0, tc1, ...]` within ONE assistant message, ONLY `tc0` carries
+ *   `thought_signature`; subsequent `tc1..tcN` MUST NOT be mutated when `tc0` already has one!
+ * - Real `thought_signature` values emitted by Gemini are ALWAYS preserved verbatim (via
+ *   `name: "google"` in `createAgentProviderConfig`); this ONLY backfills Google's officially
+ *   documented `"skip_thought_signature_validator"` sentinel on `tool_calls[0]` when `tool_calls[0]`
+ *   has none (e.g., cross-model thread history).
+ */
+function backfillMissingGeminiThoughtSignatures(rawBody: string): string {
+  if (!rawBody.includes("tool_calls")) return rawBody;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(rawBody) as Record<string, unknown>;
+  } catch {
+    return rawBody;
+  }
+  const messages = parsed.messages;
+  if (!Array.isArray(messages)) return rawBody;
+  let mutated = false;
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) continue;
+    const rec = msg as Record<string, unknown>;
+    if (rec.role !== "assistant" || !Array.isArray(rec.tool_calls) || rec.tool_calls.length === 0) {
+      continue;
+    }
+    const firstTc = rec.tool_calls[0];
+    if (!firstTc || typeof firstTc !== "object" || Array.isArray(firstTc)) continue;
+    const tcRec = firstTc as Record<string, unknown>;
+    const extra =
+      tcRec.extra_content && typeof tcRec.extra_content === "object" && !Array.isArray(tcRec.extra_content)
+        ? (tcRec.extra_content as Record<string, unknown>)
+        : null;
+    const googleExtra =
+      extra?.google && typeof extra.google === "object" && !Array.isArray(extra.google)
+        ? (extra.google as Record<string, unknown>)
+        : null;
+    if (typeof googleExtra?.thought_signature === "string" && googleExtra.thought_signature.trim()) {
+      // Genuine signature already present on first tool call — leave entire parallel batch untouched!
+      continue;
+    }
+    tcRec.extra_content = {
+      ...(extra ?? {}),
+      google: {
+        ...(googleExtra ?? {}),
+        thought_signature: GEMINI_SKIP_THOUGHT_SIGNATURE,
+      },
+    };
+    mutated = true;
+  }
+  return mutated ? JSON.stringify(parsed) : rawBody;
+}
+
+function mergeOutboundHeaders(
+  headers: HeadersInit | undefined,
+  options: { stripContentLength?: boolean; customHeaders?: Record<string, string> } = {},
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const custom = sanitizeCustomHeaders(options.customHeaders);
+  const customLower = new Set(Object.keys(custom).map((key) => key.toLowerCase()));
+  const put = (key: string, value: string) => {
+    const lower = key.toLowerCase();
+    if (options.stripContentLength && lower === "content-length") return;
+    if (customLower.has(lower)) return;
+    out[key] = value;
+  };
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => put(key, value));
+  } else if (Array.isArray(headers)) {
+    for (const [key, value] of headers) put(key, value);
+  } else if (headers) {
+    for (const [key, value] of Object.entries(headers)) {
+      if (value !== undefined) put(key, String(value));
+    }
+  }
+  for (const [key, value] of Object.entries(custom)) {
+    out[key] = value;
+  }
+  return out;
+}
+
+function createErrorEnvelopeNormalizingFetch(
+  baseFetch: typeof fetch = globalThis.fetch,
+  options: { backfillGeminiThoughtSignatures?: boolean; customHeaders?: Record<string, string> } = {},
+): typeof fetch {
   return async (input, init) => {
-    const response = await baseFetch(input, init);
+    let stripContentLength = false;
+    let body = init?.body;
+    if (
+      options.backfillGeminiThoughtSignatures &&
+      init &&
+      typeof init.body === "string" &&
+      init.body.includes("tool_calls")
+    ) {
+      const patchedBody = backfillMissingGeminiThoughtSignatures(init.body);
+      if (patchedBody !== init.body) {
+        body = patchedBody;
+        stripContentLength = true;
+      }
+    }
+    const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+    const hasCustomHeaders = !!options.customHeaders && Object.keys(options.customHeaders).length > 0;
+    const effectiveInit: RequestInit = {
+      ...(init ?? {}),
+      ...(stripContentLength || hasCustomHeaders
+        ? {
+            headers: mergeOutboundHeaders(baseHeaders, {
+              stripContentLength,
+              ...(hasCustomHeaders ? { customHeaders: options.customHeaders } : {}),
+            }),
+          }
+        : {}),
+      ...(body !== undefined ? { body } : {}),
+    };
+    const response = await baseFetch(input, effectiveInit);
     if (!response.ok) {
       return response;
     }
@@ -125,10 +300,14 @@ function createErrorEnvelopeNormalizingFetch(baseFetch: typeof fetch = globalThi
     if (status === null) {
       return response;
     }
+    const headers = new Headers(response.headers);
+    // Keep the SDK's historic 502 handling for unknown envelopes, but do not
+    // reinterpret e.g. a policy rejection as permission to switch providers.
+    if (status === "unknown") headers.set("x-mediary-unknown-status", "1");
     return new Response(text, {
-      status,
+      status: status === "unknown" ? 502 : status,
       statusText: response.statusText || "Upstream Error",
-      headers: response.headers,
+      headers,
     });
   };
 }
@@ -144,7 +323,7 @@ export function llmConfigError(cfg: { apiKey?: string; baseURL?: string; modelId
   const baseURL = (cfg.baseURL ?? "").trim();
   const modelId = (cfg.modelId ?? "").trim();
   if (baseURL === "" || modelId === "") {
-    return "未配置 AI 模型。请到「设置 → AI 模型」填写 Base URL 和模型名(任意 OpenAI 兼容服务,自带);云端服务还需 API Key,本地模型可留空。";
+    return "未配置 AI 模型。请到「设置 → 影伴与模型 → 模型中心」选择服务商或填写服务地址和模型名；云端服务还需填写密钥，本地模型可留空。";
   }
   return null;
 }
@@ -178,21 +357,170 @@ export function createAgentProviderConfig(options: AgentModelOptions = {}): {
   // A blank/whitespace key (e.g. AGENT_MODEL_API_KEY= in .env) → send NEITHER
   // (keyless local LLM — ollama/LM Studio; sending an empty key would 401) (C1).
   const key = options.apiKey?.trim();
-  const providerSettings: OpenAICompatibleProviderSettings = {
-    name: options.providerName ?? DEFAULT_PROVIDER_NAME,
-    baseURL: options.baseURL!.trim(),
-    fetch: createErrorEnvelopeNormalizingFetch(options.fetch),
-    ...(key ? { apiKey: key, headers: { "api-key": key } } : {}),
+  const trimmedBaseURL = options.baseURL!.trim();
+  const trimmedModelId = options.modelId!.trim();
+  const isGemini = isGoogleGeminiBaseUrl(trimmedBaseURL) || isGeminiModelId(trimmedModelId);
+  // CRITICAL: `@ai-sdk/openai-compatible@2.x` stores Gemini `thought_signature` under
+  // `providerMetadata[providerSettings.name]` when streaming/generating, yet reads it back
+  // strictly from `part.providerOptions?.google?.thoughtSignature` when serializing step 2+!
+  // Forcing `name: "google"` on Gemini endpoints AND relays routing Gemini models ensures real
+  // thought signatures round-trip verbatim across multi-step tool loops.
+  const customFetch = options.fetchImpl ?? options.fetch;
+  let guardedBaseFetch: typeof fetch;
+  if (!customFetch) {
+    guardedBaseFetch = createGuardedEndpointFetch(options.ssrfPolicy);
+  } else if (options.ssrfPolicy?.lookupImpl) {
+    guardedBaseFetch = createGuardedEndpointFetch({
+      ...options.ssrfPolicy,
+      fetchImpl: customFetch,
+    });
+  } else {
+    // Offline test `fetch` override: keep static URL safety + `redirect: "error"` without live DNS.
+    guardedBaseFetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const targetUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const staticCheck = validateEndpointUrlStatic(targetUrl, options.ssrfPolicy);
+      if (!staticCheck.ok) {
+        throw new TypeError(staticCheck.error);
+      }
+      const res = await customFetch(input, { ...(init ?? {}), redirect: "error" });
+      if (res.status >= 300 && res.status < 400) {
+        throw new TypeError("Redirect disallowed (redirect: error)");
+      }
+      return res;
+    }) as typeof fetch;
+  }
+
+  const safeCustomHeaders = sanitizeCustomHeaders(options.customHeaders);
+  const providerHeaders = {
+    ...(key ? { "api-key": key } : {}),
+    ...safeCustomHeaders,
   };
-  return { providerSettings, modelId: options.modelId!.trim() };
+  const providerSettings: OpenAICompatibleProviderSettings = {
+    name: isGemini ? "google" : (options.providerName ?? DEFAULT_PROVIDER_NAME),
+    baseURL: trimmedBaseURL,
+    fetch: createErrorEnvelopeNormalizingFetch(guardedBaseFetch, {
+      backfillGeminiThoughtSignatures: isGemini,
+      customHeaders: safeCustomHeaders,
+    }),
+    ...(key ? { apiKey: key } : {}),
+    ...(Object.keys(providerHeaders).length > 0 ? { headers: providerHeaders } : {}),
+  };
+  return { providerSettings, modelId: trimmedModelId };
 }
 
-/** Build the live LanguageModel from explicit options (DB settings). Honors the
- *  user's Settings → AI 模型 config (BYO self-host). Throws the agnostic config
- *  error when baseURL/modelId are missing. */
-export function createAgentModel(options: AgentModelOptions = {}): LanguageModel {
+/** Build the live LanguageModel from explicit options (DB settings). All
+ *  providers use standard OpenAI-compatible Chat Completions. */
+function singleModel(options: AgentModelOptions): LanguageModelV3 {
   const { providerSettings, modelId } = createAgentProviderConfig(options);
   return createOpenAICompatible(providerSettings)(modelId);
+}
+
+function transientFailure(error: unknown) {
+  if (!error || typeof error !== "object") return false;
+  const e = error as { statusCode?: unknown; responseHeaders?: Record<string, string> };
+  if (e.responseHeaders?.["x-mediary-unknown-status"]) return false;
+  const code = e.statusCode ?? extractEmbeddedErrorStatus(error);
+  return code === 429 || code === 502 || code === 503 || code === 504;
+}
+
+function samePrivacyScope(options: AgentModelOptions, fallback: NonNullable<AgentModelOptions["fallback"]>) {
+  const remote = fallback.scope === "public";
+  for (const url of [options.baseURL, fallback.baseURL]) {
+    const check = validateEndpointUrlStatic(url ?? "", { requireHttps: remote, blockPrivateAndLoopback: remote });
+    if (!check.ok || (!remote && check.literalIp && !isPrivateOrReservedIp(check.literalIp.address))) return false;
+  }
+  return !isFreeLlmPreset(options) || isFreeLlmPreset(fallback);
+}
+
+/** Maximum preamble frames inspected before giving up on pre-output failover.
+ * Counts discarded raw frames as well as stream-start / response-metadata. */
+const STREAM_PREAMBLE_FRAME_LIMIT = 8;
+
+/** A stream can open successfully and yield a gateway error as its first
+ * event. Hold only preamble metadata. Once output or a tool begins, the
+ * original stream owns the rest of the response, including any late errors. */
+async function startStream(model: LanguageModelV3, call: LanguageModelV3CallOptions) {
+  // The OpenAI-compatible SDK drops numeric gateway codes when converting
+  // an SSE error into a string. Inspect the original frame before conversion.
+  const result = await model.doStream({ ...call, includeRawChunks: true });
+  const reader = result.stream.getReader();
+  const prefix: LanguageModelV3StreamPart[] = [];
+  for (let frame = 0; frame < STREAM_PREAMBLE_FRAME_LIMIT; frame++) {
+    const part = await reader.read();
+    if (part.done) break;
+    const event = part.value;
+    let failure: unknown = null;
+    if (event.type === "raw") failure = event.rawValue;
+    else if (event.type === "error") failure = event.error;
+    if (transientFailure(failure)) {
+      void reader.cancel().catch(() => {});
+      throw failure;
+    }
+    if (event.type === "raw") {
+      if (call.includeRawChunks) prefix.push(event);
+      continue;
+    }
+    prefix.push(event);
+    if (event.type !== "stream-start" && event.type !== "response-metadata") break;
+  }
+  return { ...result, stream: new ReadableStream<LanguageModelV3StreamPart>({
+    start(controller) { for (const event of prefix) controller.enqueue(event); },
+    async pull(controller) {
+      for (;;) {
+        const part = await reader.read();
+        if (part.done) return controller.close();
+        if (part.value.type === "raw" && !call.includeRawChunks) continue;
+        controller.enqueue(part.value);
+        return;
+      }
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  }) };
+}
+
+/** One factory invocation is one task. All SDK retries and subsequent tool
+ * steps stay on the selected provider. Never share this state between tasks. */
+export function createAgentModel(options: AgentModelOptions = {}): LanguageModel {
+  const fallback = options.fallback;
+  if (!fallback || !samePrivacyScope(options, fallback)) return singleModel(options);
+  const ssrfPolicy = { ...options.ssrfPolicy, expectedScope: fallback.scope };
+  const primary = singleModel({ ...options, ssrfPolicy });
+  const standby = singleModel({
+    ...fallback, ssrfPolicy,
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    ...(options.fetch ? { fetch: options.fetch } : {}),
+    ...(options.providerName ? { providerName: options.providerName } : {}),
+  });
+  let selected = primary;
+  let invocations = 0;
+  async function invoke<T>(call: LanguageModelV3CallOptions,
+    attempt: (model: LanguageModelV3, params: LanguageModelV3CallOptions, first: boolean) => PromiseLike<T>): Promise<T> {
+    const last = call.prompt.at(-1)?.role;
+    const first = ++invocations === 1 && last !== "tool" && last !== "assistant";
+    // Per-request headers and provider options can be bound to the primary.
+    // The standby must construct its own authentication and protocol options.
+    const backupCall = () => {
+      const { headers: _headers, providerOptions: _options, ...params } = call;
+      return attempt(standby, params, false);
+    };
+    if (selected === standby) return backupCall();
+    try { return await attempt(primary, call, first); }
+    catch (error) {
+      if (!first || invocations !== 1 || call.abortSignal?.aborted || !transientFailure(error)) throw error;
+      selected = standby;
+      return backupCall();
+    }
+  }
+  const model: LanguageModelV3 = {
+    specificationVersion: "v3",
+    get provider() { return selected.provider; },
+    get modelId() { return selected.modelId; },
+    get supportedUrls() { return selected.supportedUrls; },
+    doGenerate: call => invoke(call, (target, params) => target.doGenerate(params)),
+    doStream: call => invoke(call, (target, params, first) => first ? startStream(target, params) : target.doStream(params)),
+  };
+  return model;
 }
 
 /** An env value counts as「没配置」when it is unset OR blank — the shipped
@@ -212,6 +540,46 @@ function pickEnvValue(modern: string | undefined, legacy: string | undefined): s
   return isBlankEnvValue(modern) ? legacy : modern;
 }
 
+function canonicalEnvEndpoint(raw: string | undefined): string | null {
+  if (isBlankEnvValue(raw)) return null;
+  const trimmed = raw!.trim();
+  if (!/^https?:\/\/[^/@?#\\]+(?:\/|$)/i.test(trimmed) || /[\s\x00-\x1f\x7f?#\\]/.test(trimmed)) {
+    return null;
+  }
+  try {
+    const url = new URL(normalizeLlmBaseUrl(trimmed));
+    if (url.username || url.password || url.search || url.hash) return null;
+    return url.origin + url.pathname.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+function sameEnvEndpoint(left: string | undefined, right: string | undefined): boolean {
+  const base = canonicalEnvEndpoint(left);
+  return base !== null && base === canonicalEnvEndpoint(right);
+}
+
+export function resolveAgentModelEnvApiKey(env: NodeJS.ProcessEnv): string | undefined {
+  const modernKey = env.AGENT_MODEL_API_KEY;
+  const legacyKey = env.XIAOMI_MIMO_API_KEY;
+  const selectedUrl = pickEnvValue(env.AGENT_MODEL_BASE_URL, env.XIAOMI_MIMO_BASE_URL);
+  // Half-configured env (key set, both URLs blank) still surfaces to llmConfigError.
+  if (isBlankEnvValue(selectedUrl)) {
+    const picked = pickEnvValue(modernKey, legacyKey);
+    return isBlankEnvValue(picked) ? undefined : picked;
+  }
+
+  // Only consider credentials whose own tier names the exact normalized endpoint
+  // (protocol, host, port, and case-sensitive path after removing trailing slashes
+  // and /chat/completions or /messages). An orphaned modern key or a legacy key for
+  // a different tenant path on the same origin must never be borrowed.
+  const modernCandidate = sameEnvEndpoint(selectedUrl, env.AGENT_MODEL_BASE_URL) ? modernKey : undefined;
+  const legacyCandidate = sameEnvEndpoint(selectedUrl, env.XIAOMI_MIMO_BASE_URL) ? legacyKey : undefined;
+  const picked = pickEnvValue(modernCandidate, legacyCandidate);
+  return isBlankEnvValue(picked) ? undefined : picked;
+}
+
 /**
  * Build the live LanguageModel from env. Reads AGENT_MODEL_* with XIAOMI_MIMO_*
  * as the fallback (back-compat: existing instances that set the legacy keys keep
@@ -227,7 +595,7 @@ function pickEnvValue(modern: string | undefined, legacy: string | undefined): s
  * 不动（显式 options 缺值仍 fail-fast）。
  */
 export function createAgentModelFromEnv(env: NodeJS.ProcessEnv = process.env): LanguageModel {
-  const apiKey = pickEnvValue(env.AGENT_MODEL_API_KEY, env.XIAOMI_MIMO_API_KEY);
+  const apiKey = resolveAgentModelEnvApiKey(env);
   const baseURL = pickEnvValue(env.AGENT_MODEL_BASE_URL, env.XIAOMI_MIMO_BASE_URL);
   const modelId = pickEnvValue(env.AGENT_MODEL_ID, env.XIAOMI_MIMO_MODEL_ID);
   if (isBlankEnvValue(apiKey) && isBlankEnvValue(baseURL) && isBlankEnvValue(modelId)) {
@@ -236,52 +604,70 @@ export function createAgentModelFromEnv(env: NodeJS.ProcessEnv = process.env): L
   const options: AgentModelOptions = {};
   if (apiKey !== undefined) options.apiKey = apiKey;
   if (baseURL !== undefined) options.baseURL = baseURL;
-  if (modelId !== undefined) options.modelId = modelId;
-  // 生效配置等于免费池预设（Copilot r4 High）→ 残留 key 就地丢弃，不得发给
-  // Kilo 第三方免费池。与 web 解析层 resolveAgentModelConfig 守同一不变量
-  // （生效值==预设 → 返回值不带 key）：残留 key 属于用户自带服务（如
-  // DeepSeek），作为 Authorization/api-key 头发给免费池既无意义又泄露。
-  // 本工厂服务直接读 env 的调用方（worker 直连 / CLI / §6a 脚本），不能只靠
-  // web 层防护。回落分支无需处理 —— FREE_LLM_PRESET 本身无 key。
-  if (isFreeLlmPreset(options)) delete options.apiKey;
-  const { providerSettings, modelId: id } = createAgentProviderConfig(options);
-  return createOpenAICompatible(providerSettings)(id);
-}
-
-/**
- * Normalize a user-entered OpenAI-compatible base URL. The provider appends
- * `/chat/completions` itself, so a pasted full endpoint (or trailing slashes)
- * must be stripped — otherwise requests hit `…/chat/completions/chat/completions`
- * (404). Empty / whitespace-only → "".
- */
-export function normalizeLlmBaseUrl(raw: string): string {
-  let s = raw.trim();
-  if (!s) return "";
-  s = s.replace(/\/+$/, "");
-  s = s.replace(/\/chat\/completions$/i, "");
-  s = s.replace(/\/+$/, "");
-  return s;
-}
-
-/**
- * 判定一份 LLM 配置是否（等价于）出厂免费预设：baseURL 过 normalizeLlmBaseUrl、
- * modelId 过 trim 后与 FREE_LLM_PRESET 逐字比较 —— 不做模糊/近名匹配，判定
- * 「免费用了 Kilo」必须精确（它决定胶囊、失败文案、换回按钮的呈现）。任一
- * 输入 blank → false：blank 不是任何确定的配置。设置页与 worker 失败文案
- * （后续任务）都用它区分免费档与用户自带模型。
- */
-export function isFreeLlmPreset(cfg: { baseURL?: string; modelId?: string }): boolean {
-  const baseURL = normalizeLlmBaseUrl(cfg.baseURL ?? "");
-  const modelId = (cfg.modelId ?? "").trim();
-  if (baseURL === "" || modelId === "") {
-    return false;
+  if (modelId !== undefined) options.modelId = normalizeKiloModelId(baseURL ?? "", modelId);
+  // Env has no Custom-tab selection. A preset URL + free ID is anonymous.
+  if (baseURL && options.modelId && isFreeLlmPreset({ baseURL, modelId: options.modelId })) {
+    return createAgentModel({ ...FREE_LLM_PRESET, modelId: options.modelId });
   }
-  return baseURL === FREE_LLM_PRESET.baseURL && modelId === FREE_LLM_PRESET.modelId;
+  return createAgentModel(options);
 }
 
 // Invisible codepoints not covered by the regex \s class: zero-width space,
 // zero-width non-joiner, zero-width joiner. (NBSP U+00A0 and BOM U+FEFF ARE in \s.)
 const INVISIBLE_CODEPOINTS = new Set([0x200b, 0x200c, 0x200d, 0xfeff]);
+
+export type ReasoningProviderOptions = Record<
+  string,
+  Record<string, string | number | boolean | Record<string, string>>
+>;
+
+/**
+ * Build safe, vendor-verified reasoning `providerOptions` so modern flagship reasoning models
+ * run at full thinking depth (never throttled to 512 tokens or `low`!) while avoiding
+ * HTTP 400 on legacy non-reasoning models or third-party relays that reject unknown vendor fields.
+ *
+ * - Official Google AI Studio / Vertex AI (Gemini 2.5+ / 3+ / 4+):
+ *   `{ openaiCompatible: { reasoningEffort: effort } }`
+ * - Official `api.openai.com` (GPT-5+ / GPT-6+ / o1 / o3 / o4):
+ *   `{ openaiCompatible: { reasoningEffort: effort } }`
+ * - Relays / Anthropic / MiniMax / Ollama / Kilo / legacy non-reasoning models: `undefined` (model runs at native default).
+ */
+export function buildReasoningProviderOptions(
+  cfg: { baseURL?: string | undefined; modelId?: string | undefined },
+  effort: "high" | "medium" = "high",
+): ReasoningProviderOptions | undefined {
+  const norm = normalizeLlmBaseUrl(cfg.baseURL ?? "");
+  if (!norm) return undefined;
+  let host = "";
+  try {
+    host = new URL(norm).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+  const modelId = (cfg.modelId ?? "").trim().toLowerCase();
+  if (isGoogleGeminiBaseUrl(norm)) {
+    const supportsReasoningEffort =
+      !modelId || /gemini-(?:2\.5|3|4|5)/.test(modelId);
+    if (!supportsReasoningEffort) return undefined;
+    return {
+      openaiCompatible: {
+        reasoningEffort: effort,
+      },
+    };
+  }
+  if (host === "api.openai.com") {
+    const isExcludedLegacyOrChat = /(?:o1-(?:mini|preview)|-chat(?:$|-))/.test(modelId);
+    const supportsReasoningEffort =
+      !isExcludedLegacyOrChat && /(?:^|\/)(?:o[134](?:[-.]|$)|gpt-[5-9])/.test(modelId);
+    if (!supportsReasoningEffort) return undefined;
+    return {
+      openaiCompatible: {
+        reasoningEffort: effort,
+      },
+    };
+  }
+  return undefined;
+}
 
 /**
  * Strip ALL whitespace + invisible characters from a pasted API key (keys are

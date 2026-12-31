@@ -6,6 +6,8 @@ import { CandidateRegistry } from "../src/acquisition-v2/candidate-registry.js";
 import type { ResourceProvider } from "../src/ports.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "../src/acquisition-v2/fake-provider.js";
 import { JEV_UNCERTAIN_LEGEND } from "../src/jev-judge.js";
+import { classifySearchSourceFault } from "../src/acquisition-v2/search-source-fault.js";
+import { mergeSourceHealth, NO_SEARCH_SOURCE_MESSAGE } from "../src/resource-source-health.js";
 
 describe("TaskSandbox — searchResources (system-budgeted, dedup, snapshot-bound)", () => {
   it("returns the full candidate snapshot for a fresh keyword", async () => {
@@ -407,7 +409,7 @@ describe("sandbox 搜索源健康态 → agent 可见警告（Task 9）", () => 
     expect(warning).toContain("reportNoCoverage");
   });
 
-  it("protocol_error：警告与单纯挂掉相区分（地址可能不是 PanSou）", async () => {
+  it("protocol_error：警告与单纯挂掉相区分（地址可能指向了错误的服务）", async () => {
     const sandbox = new TaskSandbox({
       provider: healthProvider({ status: "protocol_error", unhealthySources: ["pansou"] }),
       titleTerms: ["攻壳机动队"],
@@ -417,7 +419,7 @@ describe("sandbox 搜索源健康态 → agent 可见警告（Task 9）", () => 
 
     const warning = (result.warnings ?? []).find((w) => w.includes("搜索源"));
     expect(warning).toBeDefined();
-    expect(warning).toContain("PanSou");
+    expect(warning).toContain("地址可能指向了错误的服务");
     // 两种故障的处置动作不同，文案必须可分辨。
     const unreachableSandbox = new TaskSandbox({
       provider: healthProvider({ status: "unreachable", unhealthySources: ["pansou"] }),
@@ -514,6 +516,21 @@ describe("真适配器 → 沙箱 端到端：健康态不能在接缝处掉（T
 });
 
 describe("预搜(prime)路径也必须带上健康态警告（Task 9 生产主路径）", () => {
+  it("does not retry missing configuration and reports it before the agent starts", async () => {
+    vi.useFakeTimers();
+    try {
+      const search = vi.fn(async (keyword: string) => ({ id: "unconfigured", keyword, candidates: [], sourceHealth: mergeSourceHealth([]) }));
+      const sandbox = new TaskSandbox({ provider: { search } });
+      const primed = sandbox.primeRawSnapshot("Title");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+      await primed;
+      expect(search).toHaveBeenCalledOnce();
+      expect(sandbox.viewResourceSnapshot().document).toContain(NO_SEARCH_SOURCE_MESSAGE);
+      expect(classifySearchSourceFault(sandbox.auditTrail())).toEqual({ status: "unhealthy", sources: [], reason: NO_SEARCH_SOURCE_MESSAGE });
+    } finally { vi.useRealTimers(); }
+  });
+
   it("prime 时源就挂了：agent 复搜该词不再吃缓存，重搜真源且警告随返回给它", async () => {
     // 生产里系统会先 primeRawSnapshot，agent 被提示词引导去 viewResourceSnapshot。
     // 当 prime 拿到 0 候选时，agent 通常会再 searchResources 同一个词。事故里那条
@@ -632,9 +649,7 @@ describe("证据全不健康时禁止上报「没有资源」（Task 10：从劝
     await expect(sandbox.reportNoCoverage("raw 快照无覆盖")).rejects.toThrow(/SANDBOX_SOURCE_UNHEALTHY/);
   });
 
-  it("degraded 算可用证据 → 放行", async () => {
-    // 有意的选择:degraded = 至少一个源答了。若连 degraded 都拦,那么任何一个
-    // 次要索引挂掉就再也报不出「没有资源」——过于激进,会把这道闸变成噪音。
+  it("部分查询不支持断言没有资源，即使有源答复", async () => {
     const sandbox = new TaskSandbox({
       provider: perKeywordProvider({
         攻壳机动队: { health: { status: "degraded", unhealthySources: ["prowlarr"] } },
@@ -643,7 +658,7 @@ describe("证据全不健康时禁止上报「没有资源」（Task 10：从劝
     });
     await sandbox.searchResources("攻壳机动队");
 
-    await expect(sandbox.reportNoCoverage("主源答了,确无")).resolves.toMatchObject({ searchesPerformed: 1 });
+    await expect(sandbox.reportNoCoverage("主源答了,确无")).rejects.toThrow(/查询不完整/);
   });
 
   it("拒绝会记审计事件（对齐 no_coverage_reported / search_taboo_warning 形制）,且不记成功上报", async () => {

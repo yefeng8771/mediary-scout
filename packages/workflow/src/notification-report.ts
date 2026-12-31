@@ -1,4 +1,5 @@
-import { episodeNumberFromCode } from "./domain.js";
+import { isEpisodeAired, todayInShanghai } from "./episode-airing.js";
+import { episodePartsFromCode } from "./domain.js";
 import type {
   EpisodeState,
   MediaType,
@@ -18,12 +19,9 @@ function seasonLabel(seasonNumber: number): string {
   return `第 ${seasonNumber} 季`;
 }
 
-/** [1,2,3,5] -> "1–3、5". Consecutive runs collapse to a dashed range. */
-function formatSeasonRange(seasons: number[]): string {
-  const sorted = [...seasons].sort((a, b) => a - b);
-  if (sorted.length === 0) {
-    return "";
-  }
+/** [1,2,3,5] -> ["1–3", "5"]. */
+function numberRanges(numbers: number[]): string[] {
+  const sorted = [...numbers].sort((a, b) => a - b);
   const groups: string[] = [];
   let start = sorted[0]!;
   let prev = sorted[0]!;
@@ -39,12 +37,38 @@ function formatSeasonRange(seasons: number[]): string {
       prev = current;
     }
   }
-  return groups.join("、");
+  return groups;
+}
+
+const NO_COVERAGE = "暂未找到可用资源 · 将持续尝试";
+const ON_DEMAND_MISS = "本次联网未找到可用资源，可以稍后再试";
+
+function episodePrefix(codes: readonly string[]) {
+  const numbers = [...new Set(codes.map(code => {
+    const match = /^(?:s\d+e|e|\d+x)(\d+)$/i.exec(code.trim());
+    return match ? Number(match[1]) : Number(shortCode(code).slice(1));
+  }))];
+  if (!numbers.length || !numbers.every(n => Number.isSafeInteger(n) && n > 0)) return "";
+  const groups = numberRanges(numbers);
+  return `第 ${groups.slice(0, 3).join("、")} 集${groups.length > 3 ? `等 ${numbers.length} 集` : ""}`;
+}
+
+/** Reconcile our two stock lines (including older, unnumbered receipts) without rewriting custom explanations. */
+export function seasonGapLine(report: NotificationReport, missing: readonly string[]) {
+  if (report.status !== "no_coverage" || !report.seasonLabel || !report.realMissing?.length) return;
+  const line = report.lines[0];
+  const original = episodePrefix(report.realMissing);
+  const text = [NO_COVERAGE, ON_DEMAND_MISS].find(t => line === t || (Boolean(original) && line === original + t));
+  if (!text) return;
+  if (!missing.length) return text;
+  const prefix = episodePrefix(missing);
+  return prefix ? prefix + text : undefined;
 }
 
 interface SeasonFacts {
   realMissing: string[]; // aired-but-not-obtained, short codes
   seasonFinished: boolean;
+  latestAired: number;
   fullyObtained: boolean;
   /** Highest obtained episode number (may exceed the aired cursor → provider-ahead). */
   maxObtainedEpisode: number;
@@ -52,22 +76,29 @@ interface SeasonFacts {
   providerAhead: boolean;
 }
 
-function seasonFacts(season: TrackedSeason, episodes: EpisodeState[]): SeasonFacts {
-  const aired = episodes.filter((episode) => episode.airStatus === "aired");
+function seasonFacts(season: TrackedSeason, episodes: EpisodeState[], today = todayInShanghai()): SeasonFacts {
+  const aired = episodes.filter(episode => isEpisodeAired(episode.airDate, today,
+    episode.airStatus === "aired"));
+  const latestAired = aired.reduce((n, ep) => Math.max(n, episodePartsFromCode(ep.episodeCode).episodeNumber), 0);
   const realMissing = aired.filter((episode) => !episode.obtained).map((episode) => shortCode(episode.episodeCode));
   const obtained = episodes.filter((episode) => episode.obtained);
-  const seasonFinished = season.latestAiredEpisode >= season.totalEpisodes;
-  const fullyObtained = seasonFinished && realMissing.length === 0 && obtained.length >= season.totalEpisodes;
+  const airedInSeason = new Set(aired.map(ep => episodePartsFromCode(ep.episodeCode).episodeNumber)
+    .filter(n => n >= 1 && n <= season.totalEpisodes));
+  const seasonFinished = season.totalEpisodes > 0 && airedInSeason.size === season.totalEpisodes;
+  const fullyObtained = seasonFinished && realMissing.length === 0;
   const maxObtainedEpisode = obtained.reduce(
-    (max, episode) => Math.max(max, episodeNumberFromCode(episode.episodeCode)),
+    (max, episode) => Math.max(max, episodePartsFromCode(episode.episodeCode).episodeNumber),
     0,
   );
-  const providerAhead = maxObtainedEpisode > season.latestAiredEpisode;
-  return { realMissing, seasonFinished, fullyObtained, maxObtainedEpisode, providerAhead };
+  const airedSet = new Set(aired);
+  const providerAhead = obtained.some(ep => !airedSet.has(ep));
+  return { realMissing, seasonFinished, latestAired, fullyObtained, maxObtainedEpisode, providerAhead };
 }
 
 export interface SeasonReportInput {
+  today?: string;
   titleName: string;
+  onDemandOnly?: boolean;
   season: TrackedSeason;
   episodes: EpisodeState[];
   /** Episodes obtained THIS run worth chipping (daily delta). Empty for first-time hauls. */
@@ -109,6 +140,7 @@ function sizeFields(input: { fileCount?: number; totalBytes?: number }): {
 export function emptyRunOutcome(
   transferBlockReason?: string | null,
   searchSourceFaultReason?: string | null,
+  onDemandOnly = false,
 ): { status: NotificationReportStatus; lines: string[] } {
   if (transferBlockReason && transferBlockReason.trim()) {
     // 转存受阻优先于搜索源故障:能走到转存说明资源已经找到了,用户手上的问题是
@@ -122,7 +154,7 @@ export function emptyRunOutcome(
     // 看一眼就该知道去修配置/等源恢复,而不是以为片源不存在。
     return { status: "failed", lines: [searchSourceFaultReason.trim()] };
   }
-  return { status: "no_coverage", lines: ["暂未找到可用资源 · 将持续尝试"] };
+  return { status: "no_coverage", lines: [onDemandOnly ? ON_DEMAND_MISS : NO_COVERAGE] };
 }
 
 /**
@@ -131,18 +163,21 @@ export function emptyRunOutcome(
  * episodes reads as a clean "airing", not as a perpetual gap.
  */
 export function buildSeasonReport(input: SeasonReportInput): NotificationReport {
-  const { realMissing, fullyObtained, maxObtainedEpisode, providerAhead } = seasonFacts(
+  const { realMissing, latestAired, fullyObtained, maxObtainedEpisode, providerAhead } = seasonFacts(
     input.season,
     input.episodes,
+    input.today,
   );
   const newlyObtained = (input.newlyObtained ?? []).map(shortCode);
   const label = seasonLabel(input.season.seasonNumber);
 
   if (input.noCoverage) {
+    const outcome = emptyRunOutcome(input.transferBlockReason, input.searchSourceFaultReason, input.onDemandOnly);
+    if (outcome.status === "no_coverage" && realMissing.length) outcome.lines[0] = episodePrefix(realMissing) + outcome.lines[0];
     return {
       titleName: input.titleName,
       seasonLabel: label,
-      ...emptyRunOutcome(input.transferBlockReason, input.searchSourceFaultReason),
+      ...outcome,
       newlyObtained: [],
       realMissing,
       ...(input.meta ?? {}),
@@ -151,6 +186,7 @@ export function buildSeasonReport(input: SeasonReportInput): NotificationReport 
 
   let status: NotificationReportStatus;
   let lines: string[];
+  const followUp = input.onDemandOnly ? "接入片源后可自动追更" : "后续更新自动追踪";
   if (fullyObtained) {
     status = "complete";
     lines = [`全 ${input.season.totalEpisodes} 集已完整获取，不再追踪`];
@@ -161,13 +197,16 @@ export function buildSeasonReport(input: SeasonReportInput): NotificationReport 
     // 资源超前: a full/ahead-of-schedule resource landed episodes past TMDB's
     // latest-aired cursor. Report what we actually hold, not the aired count.
     status = "airing";
-    lines = [`已获取至第 ${maxObtainedEpisode} 集 · 资源超前于已播，后续更新自动追踪`];
+    lines = [`已获取至第 ${maxObtainedEpisode} 集 · 资源超前于已播，${followUp}`];
+  } else if (latestAired === 0) {
+    status = "airing";
+    lines = [`尚未开播 · ${followUp}`];
   } else {
     status = "airing";
     lines =
       newlyObtained.length > 0
-        ? ["已获取至最新 · 后续更新自动追踪"]
-        : [`已获取至最新第 ${input.season.latestAiredEpisode} 集 · 后续更新自动追踪`];
+        ? [`已获取至最新 · ${followUp}`]
+        : [`已获取至最新第 ${latestAired} 集 · ${followUp}`];
   }
 
   return {
@@ -194,6 +233,7 @@ export interface SeriesReportSeasonInput {
  */
 export function buildSeriesReport(input: {
   titleName: string;
+  onDemandOnly?: boolean;
   seasons: SeriesReportSeasonInput[];
   noCoverage?: boolean;
   /** See SeasonReportInput.transferBlockReason — honest 转存失败 when blocked. */
@@ -208,7 +248,7 @@ export function buildSeriesReport(input: {
     return {
       titleName: input.titleName,
       seasonLabel: null,
-      ...emptyRunOutcome(input.transferBlockReason, input.searchSourceFaultReason),
+      ...emptyRunOutcome(input.transferBlockReason, input.searchSourceFaultReason, input.onDemandOnly),
       newlyObtained: [],
       realMissing: [],
       ...(input.meta ?? {}),
@@ -216,7 +256,7 @@ export function buildSeriesReport(input: {
   }
 
   const complete: number[] = [];
-  const airing: { seasonNumber: number; latestAired: number }[] = [];
+  const airing: { seasonNumber: number; progress: string }[] = [];
   const partial: { seasonNumber: number; missing: string[] }[] = [];
   for (const entry of input.seasons) {
     const facts = seasonFacts(entry.season, entry.episodes);
@@ -225,7 +265,9 @@ export function buildSeriesReport(input: {
     } else if (facts.realMissing.length > 0) {
       partial.push({ seasonNumber: entry.season.seasonNumber, missing: facts.realMissing });
     } else {
-      airing.push({ seasonNumber: entry.season.seasonNumber, latestAired: entry.season.latestAiredEpisode });
+      let progress = facts.latestAired ? `已获取至最新第 ${facts.latestAired} 集` : "尚未开播";
+      if (facts.providerAhead) progress = `已获取至第 ${facts.maxObtainedEpisode} 集 · 资源超前于已播`;
+      airing.push({ seasonNumber: entry.season.seasonNumber, progress });
     }
   }
 
@@ -239,15 +281,16 @@ export function buildSeriesReport(input: {
     lines.push(
       isContiguousFromOne
         ? `全 ${complete.length} 季已完整获取`
-        : `第 ${formatSeasonRange(complete)} 季已完整获取`,
+        : `第 ${numberRanges(complete).join("、")} 季已完整获取`,
     );
   }
   for (const entry of airing) {
-    lines.push(`第 ${entry.seasonNumber} 季 · 已获取至最新第 ${entry.latestAired} 集 · 后续自动追踪`);
+    lines.push(`第 ${entry.seasonNumber} 季 · ${entry.progress}` + (input.onDemandOnly ? "" : " · 后续自动追踪"));
   }
   for (const entry of partial) {
-    lines.push(`第 ${entry.seasonNumber} 季 · 仍缺 ${entry.missing.join("、")} 待后续获取`);
+    lines.push(`第 ${entry.seasonNumber} 季 · 仍缺 ${entry.missing.join("、")}` + (input.onDemandOnly ? "" : " 待后续获取"));
   }
+  if (input.onDemandOnly && (airing.length || partial.length)) lines.push("接入片源后可自动追更");
 
   const status: NotificationReportStatus =
     airing.length === 0 && partial.length === 0 ? "complete" : partial.length > 0 ? "partial" : "airing";
@@ -272,6 +315,7 @@ export function buildSeriesReport(input: {
  */
 export function buildReplacementReport(input: {
   titleName: string;
+  onDemandOnly?: boolean;
   movie: boolean;
   results: Array<{ episode: string; outcome: "replaced" | "not_found" }>;
   /** Episodes that were plain gaps and landed in the same run (TV only). */
@@ -299,7 +343,8 @@ export function buildReplacementReport(input: {
     return {
       ...base,
       status: "no_coverage",
-      lines: [input.results.length === 0 ? "这次没有换任何文件" : "还没找到可以换的版本 · 巡检时接着找"],
+      lines: [input.results.length === 0 ? "这次没有换任何文件" : input.onDemandOnly
+        ? "这次没有找到可以换的版本，可以稍后再试" : "还没找到可以换的版本 · 巡检时接着找"],
     };
   }
   if (input.movie) {
@@ -308,7 +353,7 @@ export function buildReplacementReport(input: {
   // "E13" when every episode is in one season (the card names the show); full codes otherwise.
   const seasons = new Set([...replaced, ...pending, ...newlyObtained].map((code) => code.replace(/E\d+$/, "")));
   const label = (codes: string[]) => codes.map((code) => (seasons.size === 1 ? shortCode(code) : code)).join("、");
-  const stillLooking = pending.length > 0 ? `${pending.length} 集还在找（${label(pending)}）` : null;
+  const stillLooking = pending.length > 0 ? `${pending.length} 集${input.onDemandOnly ? "未换" : "还在找"}（${label(pending)}）` : null;
   const added = newlyObtained.length > 0 ? `新增 ${label(newlyObtained)}` : null;
   if (replaced.length === 0) {
     // A work with 待换 episodes is patrolled only through this run, so a newly aired
@@ -317,7 +362,13 @@ export function buildReplacementReport(input: {
     return { ...base, status: "airing", lines: [added!, ...(stillLooking ? [stillLooking] : [])] };
   }
   const line = `换好 ${replaced.length} 集（${label(replaced)}）` + (stillLooking ? `，${stillLooking}` : "");
-  return { ...base, status: "replaced", lines: [line, ...(added ? [added] : [])] };
+  const status: NotificationReportStatus = pending.length > 0 ? "partial" : "replaced";
+  return {
+    ...base,
+    status,
+    realMissing: pending,
+    lines: [line, ...(added ? [added] : [])],
+  };
 }
 
 /**
@@ -331,12 +382,30 @@ export function buildReplacementReport(input: {
  */
 export function stampReplaceNotification(
   notification: NotificationEvent,
-  notice: { trigger: NotificationTrigger; routineIfNothingReplaced: boolean },
+  notice: {
+    trigger: NotificationTrigger;
+    routineIfNothingReplaced: boolean;
+    replaceContext?: NotificationReport["replaceContext"];
+  },
 ): NotificationEvent {
   const report = notification.report;
   const routine =
     notice.routineIfNothingReplaced && report?.status === "no_coverage" && report.newlyObtained.length === 0;
-  return { ...notification, trigger: notice.trigger, ...(routine ? { kind: "already_current" } : {}) };
+  const nextReport = report && notice.replaceContext
+    ? {
+        ...report,
+        replaceContext: {
+          ...notice.replaceContext,
+          ...report.replaceContext,
+        },
+      }
+    : report;
+  return {
+    ...notification,
+    trigger: notice.trigger,
+    ...(routine ? { kind: "already_current" } : {}),
+    ...(nextReport ? { report: nextReport } : {}),
+  };
 }
 
 /**
@@ -379,7 +448,7 @@ export function buildMovieReport(
     titleName,
     seasonLabel: null,
     status: "acquired",
-    lines: subtitleFallback ? ["已获取入库", "⚠️ 可能无中文字幕(兜底)"] : ["已获取入库"],
+    lines: subtitleFallback ? ["已获取入库", "⚠️ 可能无中文字幕"] : ["已获取入库"],
     newlyObtained: [],
     realMissing: [],
     ...sizeFields(size ?? {}),
@@ -412,7 +481,7 @@ export function formatReportPushText(report: NotificationReport): string {
   if (report.newlyObtained.length > 0) {
     parts.push(`✅ 本次新增：${report.newlyObtained.join("、")}`);
   }
-  if (report.realMissing.length > 0) {
+  if (report.realMissing.length > 0 && report.status !== "no_coverage") {
     parts.push(`🔴 缺集：${report.realMissing.join("、")}`);
   }
   const size = landedSize(report);
@@ -488,7 +557,7 @@ export function formatDailyDigestPushText(
       // so a single push carries real information, not just "追完".
       const gained = report.newlyObtained.length > 0 ? `（补齐 ${report.newlyObtained.join("、")}）` : "";
       detail = `🎉 追完，全部获取${gained}${sizeSuffix}`;
-    } else if (report.status === "acquired") {
+    } else if (report.status === "acquired" || report.status === "no_coverage") {
       // A film the patrol landed has no episodes: its own lines (入库, a 字幕兜底
       // warning) and its size, as its single push would have said.
       detail = `${report.lines.join(" · ")}${sizeSuffix}`;

@@ -12,22 +12,46 @@
  */
 import { parsePan115Uid } from "./account-credentials.js";
 import type { ResourceType } from "./domain.js";
+import type { ConnectorChannel } from "./connector-protocol.js";
 import { isGuangYaAuthError, parseGuangYaUid } from "./guangya-client.js";
 import { isPan115AuthError } from "./pan115-cookie-client.js";
 import { isPan123AuthError, parsePan123Uid } from "./pan123-client.js";
 import { isQuarkAuthError, parseCloudDriveUid, parseQuarkUid } from "./quark-cookie-client.js";
+import { STORAGE_BRAND_LABELS } from "./storage-brand-labels.js";
 import { isTianyiAuthError, parseTianyiUid } from "./tianyi-client.js";
 
-export type StorageProvider = "pan115" | "quark" | "uc" | "guangya" | "tianyi" | "pan123";
+export { shortDriveLabel } from "./storage-brand-labels.js";
+export type StorageProvider = keyof typeof STORAGE_BRAND_LABELS;
 export type ResourceProviderKind =
-  | "pansou-115"
-  | "pansou-quark"
-  | "pansou-uc"
-  | "pansou-magnet"
-  | "pansou-tianyi"
-  | "pansou-123"
-  | "pansou-guangya"
+  | "connector-115"
+  | "connector-quark"
+  | "connector-uc"
+  | "connector-magnet"
+  | "connector-tianyi"
+  | "connector-123"
+  | "connector-guangya"
   | "prowlarr";
+
+export type DiscoveryMediaChannel = ConnectorChannel;
+
+const discoveryChannels: Record<StorageProvider, readonly DiscoveryMediaChannel[]> = {
+  pan115: ["115", "magnet"],
+  guangya: ["guangya", "magnet"],
+  pan123: ["123", "magnet"],
+  quark: ["quark"],
+  uc: ["uc"],
+  tianyi: ["tianyi"],
+};
+
+export function brandDiscoveryChannels(provider: string): readonly DiscoveryMediaChannel[] {
+  return isRegisteredStorageProvider(provider) ? discoveryChannels[provider] : [];
+}
+
+/** Channels supported by at least one selected drive, with no implicit default. */
+export function discoveryChannelsForStorageBrand(providers: string | readonly string[]): DiscoveryMediaChannel[] {
+  const brands = typeof providers === "string" ? [providers] : providers;
+  return [...new Set(brands.flatMap(brandDiscoveryChannels))];
+}
 
 export interface StorageBrand {
   provider: StorageProvider;
@@ -79,10 +103,10 @@ export interface StorageBrand {
 export const STORAGE_BRANDS: StorageBrand[] = [
   {
     provider: "pan115",
-    label: "115 网盘",
+    label: STORAGE_BRAND_LABELS.pan115,
     parseUid: parsePan115Uid,
     isAuthError: isPan115AuthError,
-    resourceProviderKinds: ["pansou-115", "prowlarr"],
+    resourceProviderKinds: ["connector-115", "prowlarr"],
     assumeChineseSubsFromChineseTitle: true,
     authKind: "cookie",
     provisionRootId: "0", // 115 account root
@@ -90,10 +114,10 @@ export const STORAGE_BRANDS: StorageBrand[] = [
   },
   {
     provider: "quark",
-    label: "夸克网盘",
+    label: STORAGE_BRAND_LABELS.quark,
     parseUid: parseQuarkUid,
     isAuthError: isQuarkAuthError,
-    resourceProviderKinds: ["pansou-quark"],
+    resourceProviderKinds: ["connector-quark"],
     assumeChineseSubsFromChineseTitle: true,
     authKind: "cookie",
     provisionRootId: "0", // 夸克 account root
@@ -106,10 +130,10 @@ export const STORAGE_BRANDS: StorageBrand[] = [
     // only, like 夸克: UC's magnet/offline API is gated behind a runtime-injected
     // window.encryption, so magnets fail loud rather than being attempted.
     provider: "uc",
-    label: "UC网盘",
+    label: STORAGE_BRAND_LABELS.uc,
     parseUid: parseCloudDriveUid,
     isAuthError: isQuarkAuthError, // same error class — one family, one signal
-    resourceProviderKinds: ["pansou-uc"],
+    resourceProviderKinds: ["connector-uc"],
     assumeChineseSubsFromChineseTitle: true,
     authKind: "cookie",
     provisionRootId: "0", // UC account root
@@ -117,11 +141,11 @@ export const STORAGE_BRANDS: StorageBrand[] = [
   },
   {
     provider: "guangya",
-    label: "光鸭云盘",
+    label: STORAGE_BRAND_LABELS.guangya,
     parseUid: parseGuangYaUid,
     isAuthError: isGuangYaAuthError,
     // Own share links (restore_share, 2026-09) + magnet/offline — dual path like 123.
-    resourceProviderKinds: ["pansou-guangya", "pansou-magnet", "prowlarr"],
+    resourceProviderKinds: ["connector-guangya", "connector-magnet", "prowlarr"],
     assumeChineseSubsFromChineseTitle: false,
     authKind: "token",
     provisionRootId: "", // 光鸭 account root
@@ -130,10 +154,10 @@ export const STORAGE_BRANDS: StorageBrand[] = [
   },
   {
     provider: "tianyi",
-    label: "天翼云盘",
+    label: STORAGE_BRAND_LABELS.tianyi,
     parseUid: parseTianyiUid,
     isAuthError: isTianyiAuthError,
-    resourceProviderKinds: ["pansou-tianyi"],
+    resourceProviderKinds: ["connector-tianyi"],
     assumeChineseSubsFromChineseTitle: true,
     authKind: "token",
     provisionRootId: "-11", // 天翼个人云 root folder id
@@ -142,11 +166,11 @@ export const STORAGE_BRANDS: StorageBrand[] = [
   },
   {
     provider: "pan123",
-    label: "123网盘",
+    label: STORAGE_BRAND_LABELS.pan123,
     parseUid: parsePan123Uid,
     isAuthError: isPan123AuthError,
     // Share links + native offline (magnet/ed2k) — OpenList drivers/123 OfflineDownload.
-    resourceProviderKinds: ["pansou-123", "prowlarr"],
+    resourceProviderKinds: ["connector-123", "prowlarr"],
     assumeChineseSubsFromChineseTitle: true,
     authKind: "token",
     provisionRootId: "0", // 123 个人云根
@@ -156,8 +180,8 @@ export const STORAGE_BRANDS: StorageBrand[] = [
 ];
 
 /**
- * Map a brand's (or multiple brands') resource-provider kinds to the PanSou /
- * Haisou link types its acquisitions may transfer. A 夸克 drive can only save
+ * Map a brand's (or multiple brands') resource-provider kinds to the connector
+ * channels its acquisitions may transfer. A 夸克 drive can only save
  * 夸克 share links; 光鸭 / 123 / 115 take their OWN share links plus magnets.
  *
  * In unified multi-drive mode, callers pass the UNION of `resourceProviderKinds`
@@ -169,26 +193,26 @@ export function allowedResourceTypesForKinds(kinds: readonly string[]): Resource
     return ["115", "magnet"];
   }
   const out = new Set<ResourceType>();
-  if (kinds.includes("pansou-115")) {
+  if (kinds.includes("connector-115")) {
     out.add("115");
     out.add("magnet");
   }
-  if (kinds.includes("pansou-quark")) {
+  if (kinds.includes("connector-quark")) {
     out.add("quark");
   }
-  if (kinds.includes("pansou-uc")) {
+  if (kinds.includes("connector-uc")) {
     out.add("uc");
   }
-  if (kinds.includes("pansou-tianyi")) {
+  if (kinds.includes("connector-tianyi")) {
     out.add("tianyi");
   }
-  if (kinds.includes("pansou-123")) {
+  if (kinds.includes("connector-123")) {
     out.add("123");
   }
-  if (kinds.includes("pansou-guangya")) {
+  if (kinds.includes("connector-guangya")) {
     out.add("guangya");
   }
-  if (kinds.includes("pansou-magnet") || kinds.includes("prowlarr")) {
+  if (kinds.includes("connector-magnet") || kinds.includes("prowlarr")) {
     out.add("magnet");
   }
   if (out.size === 0) {
@@ -263,10 +287,5 @@ export function brandsSupportingProwlarr(): string[] {
   return STORAGE_BRANDS.filter((brand) => brand.resourceProviderKinds.includes("prowlarr")).map(
     (brand) => brand.label,
   );
-}
-
-/** Strip trailing "网盘" / "云盘" from a drive display label ("夸克网盘" → "夸克"). */
-export function shortDriveLabel(label: string): string {
-  return label.replace(/\s*(?:网盘|云盘)$/, "");
 }
 

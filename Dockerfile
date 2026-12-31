@@ -22,6 +22,19 @@
 #
 # **必须在第一个 FROM 之前声明**——FROM 只能引用此前定义的 ARG。
 # 且它在每个构建阶段都要重新声明一次(ARG 的作用域到阶段结束)。
+ARG NODE_IMAGE=node:22-slim
+# Embedded tailnet node. Userspace networking, no host daemon, TUN, privileged
+# container or extra public listener. Keep the Go toolchain out of the runner.
+ARG DOCKER_MIRROR
+FROM ${DOCKER_MIRROR:+${DOCKER_MIRROR}/library/}golang:1.27.5-alpine AS tailnet
+WORKDIR /src
+ARG GOPROXY="https://goproxy.cn|https://proxy.golang.org,direct"
+ENV CGO_ENABLED=0 GOMAXPROCS=2 GOPROXY="${GOPROXY}"
+COPY services/tailnet/go.mod services/tailnet/go.sum ./
+RUN go mod download
+COPY services/tailnet/*.go ./
+RUN go build -mod=readonly -trimpath -tags ts_omit_logtail -ldflags="-s -w" -o /mediary-tailnet .
+
 ARG DOCKER_MIRROR
 ARG NODE_IMAGE=node:22-slim
 
@@ -86,16 +99,20 @@ COPY --from=builder /app/apps/web/.next/static ./apps/web/.next/static
 # public asset (e.g. /brands/<provider>.svg for the workspace switcher icons) 404s
 # and BrandMark falls back to a bare dot (demo on Vercel serves public/ natively).
 COPY --from=builder /app/apps/web/public ./apps/web/public
-# Admin CLI escape hatch (forgot-password). standalone ships no scripts/ — copy it
-# in so `docker compose exec web node scripts/reset-password.mjs <user>` works. The
+# Password reset CLI. standalone ships no scripts/ — copy it in so the single-user
+# default can be reset with `node scripts/reset-password.mjs`; an alternate account is
+# explicitly selected with `--username <username>`. The
 # script is self-contained (raw pg + scrypt), so it needs no workflow dist (which
 # standalone bundles into .next and doesn't expose as a module).
 COPY --from=builder /app/scripts/reset-password.mjs ./scripts/reset-password.mjs
+COPY --from=builder /app/scripts/restore-v2-snapshot.mjs ./scripts/restore-v2-snapshot.mjs
 # Records the git commit this image was built from. `docker compose exec web cat
 # BUILD_COMMIT` tells you exactly which code the running container serves — the host's
 # `git rev-parse HEAD` does NOT (a stale image can outlive a pulled HEAD). scripts/deploy.sh
 # compares the two and fails loudly on mismatch, so a silent rollback can't slip through.
 COPY --from=builder /app/BUILD_COMMIT ./BUILD_COMMIT
+COPY --from=tailnet /mediary-tailnet /app/bin/mediary-tailnet
+ENV MEDIA_TRACK_TAILNET_BIN=/app/bin/mediary-tailnet
 RUN mkdir -p /app/data
 EXPOSE 3000
 CMD ["node", "apps/web/server.js"]

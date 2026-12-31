@@ -1,12 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { FREE_LLM_PRESET, isFreeLlmPreset, llmConfigError } from "@media-track/workflow";
+import {
+  FREE_LLM_PRESET,
+  InMemoryWorkflowRepository,
+  isFreeLlmPreset,
+  llmConfigError,
+} from "@media-track/workflow";
 import {
   acquireLlmPreflightError,
   resolveAgentModelConfig,
   customDirNamesFromEnv,
   isCookieSecure,
   getLlmConfig,
-  getPanSouBaseUrl,
+  kiloKeyBinding,
+  getWorkerResourceProvider,
   getProwlarrConfig,
   getAccountScopedSettings,
   getJevConfig,
@@ -17,13 +23,13 @@ import {
   resolveJevJudge,
   isJevPrefilterActive,
   getQualityPreference,
+  deriveSelectionHintFromToolsBrain,
   movieTargetFromTmdbId,
-  PANSOU_BASE_URL_SETTING_KEY,
-  DEFAULT_PANSOU_BASE_URL,
   resolveIsDesktop,
   getTmdbAccesses,
   LLM_BASE_URL_SETTING_KEY,
   LLM_API_KEY_SETTING_KEY,
+  LLM_KILO_KEY_BINDING_SETTING_KEY,
   LLM_MODEL_ID_SETTING_KEY,
   PROWLARR_API_KEY_SETTING_KEY,
   PROWLARR_BASE_URL_SETTING_KEY,
@@ -117,17 +123,41 @@ describe("resolveAgentModelConfig（DB → env → 出厂免费预设）", () =>
     expect(cfg).toEqual({ baseURL: "https://env.example/v1", modelId: "legacy-model", source: "env" });
   });
 
-  it("DB 只补了一项（如只有 key）、其余靠 env → source db（DB 层参与了就算 db）", async () => {
+  it.each([FREE_LLM_PRESET.baseURL, "https://env.example/v1"])("does not attach an orphaned DB key to env URL %s", async (baseURL) => {
     const cfg = await resolveAgentModelConfig(
-      repoMap({ [LLM_API_KEY_SETTING_KEY]: "sk-db" }),
-      cast({ AGENT_MODEL_BASE_URL: "https://env.example/v1", AGENT_MODEL_ID: "env-model" }),
+      repoMap({ [LLM_API_KEY_SETTING_KEY]: "sk-residual" }),
+      cast({ AGENT_MODEL_BASE_URL: baseURL, AGENT_MODEL_ID: "gateway/zero-priced" }),
     );
-    expect(cfg).toEqual({
-      apiKey: "sk-db",
-      baseURL: "https://env.example/v1",
-      modelId: "env-model",
-      source: "db",
-    });
+    expect(cfg).toEqual({ baseURL, modelId: "gateway/zero-priced", source: "env" });
+  });
+
+  it("does not attach a legacy key paired with another origin to a modern Kilo env URL", async () => {
+    const cfg = await resolveAgentModelConfig(repoMap({}), cast({
+      AGENT_MODEL_BASE_URL: FREE_LLM_PRESET.baseURL,
+      AGENT_MODEL_ID: "vendor/paid",
+      XIAOMI_MIMO_BASE_URL: "https://api.xiaomimimo.com/v1",
+      XIAOMI_MIMO_API_KEY: "sk-legacy-mimo",
+    }));
+    expect(cfg).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId: "vendor/paid", source: "env" });
+  });
+
+  it("pairs inherited URLs with their own keys, and never attaches a bound Kilo key to another origin", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const accountId = "acct_residual";
+    const baseURL = "https://relay.example/v1";
+    const modelId = "vendor/model";
+    const apiKey = "sk-instance";
+    await repo.setSetting(LLM_BASE_URL_SETTING_KEY, baseURL);
+    await repo.setSetting(LLM_MODEL_ID_SETTING_KEY, modelId);
+    await repo.setSetting(LLM_API_KEY_SETTING_KEY, apiKey);
+    const settings = getAccountScopedSettings(accountId, repo);
+    const key = "sk-kilo-test";
+    await repo.setAccountSetting(accountId, LLM_API_KEY_SETTING_KEY, key);
+    await repo.setAccountSetting(accountId, LLM_KILO_KEY_BINDING_SETTING_KEY, kiloKeyBinding(key));
+    expect(await resolveAgentModelConfig(settings, cast({}))).toEqual({ baseURL, modelId, apiKey, source: "db" });
+
+    await repo.setAccountSetting(accountId, LLM_BASE_URL_SETTING_KEY, baseURL);
+    expect(await resolveAgentModelConfig(settings, cast({}))).toEqual({ baseURL, modelId, source: "db" });
   });
 
   it("DB 空 + env 空 → 回落出厂免费预设（keyless），source free-preset", async () => {
@@ -164,25 +194,34 @@ describe("resolveAgentModelConfig（DB → env → 出厂免费预设）", () =>
     expect(isFreeLlmPreset(cfg)).toBe(true);
   });
 
-  it("DB 存预设地址+模型名、apiKey 是残留（「换回免费模型」按钮写库后的形态）→ 返回预设值且不带 apiKey 键", async () => {
+  it.each([
+    ["kilo-auto/free", "kilo-auto/free"],
+    [" reflection/beam-free ", "kilo-auto/free"],
+    ["minimax/minimax-m2.5:free", "kilo-auto/free"],
+    ["nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3-ultra-550b-a55b:free"],
+  ])("resolves stored free Kilo model %s as %s without the residual BYO key", async (storedModelId, modelId) => {
     const cfg = await resolveAgentModelConfig(
       repoMap({
-        [LLM_BASE_URL_SETTING_KEY]: FREE_LLM_PRESET.baseURL,
-        [LLM_MODEL_ID_SETTING_KEY]: FREE_LLM_PRESET.modelId,
+        [LLM_BASE_URL_SETTING_KEY]: `${FREE_LLM_PRESET.baseURL}/chat/completions`,
+        [LLM_MODEL_ID_SETTING_KEY]: storedModelId,
         [LLM_API_KEY_SETTING_KEY]: "sk-x",
       }),
       cast({}),
     );
-    // toEqual 严格断言：多出的 apiKey 键（值非 undefined）会让它失败。生效值
-    // 等于免费池预设时，blank-keep 的残留 key 不得作为 Authorization 头发给
-    // Kilo 第三方免费池 —— 非回落分支必须同样丢弃它（回落分支已在上一用例覆盖）。
-    expect(cfg).toEqual({
-      baseURL: FREE_LLM_PRESET.baseURL,
-      modelId: FREE_LLM_PRESET.modelId,
-      source: "db",
-    });
+    expect(cfg).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId, source: "db" });
     expect("apiKey" in cfg).toBe(false);
     expect(isFreeLlmPreset(cfg)).toBe(true);
+  });
+
+  it("leaves legacy-named models served by other providers alone", async () => {
+    const baseURL = "https://relay.example/v1";
+    const modelId = "reflection/beam-free";
+    const cfg = await resolveAgentModelConfig(repoMap({}), cast({
+      AGENT_MODEL_BASE_URL: baseURL,
+      AGENT_MODEL_ID: modelId,
+      AGENT_MODEL_API_KEY: "sk-relay",
+    }));
+    expect(cfg).toEqual({ baseURL, modelId, apiKey: "sk-relay", source: "env" });
   });
 
   // Copilot r2 B：与 agent-model.ts 的 createAgentModelFromEnv 同一条规则 —— env
@@ -213,6 +252,63 @@ describe("resolveAgentModelConfig（DB → env → 出厂免费预设）", () =>
       cast({}),
     );
     expect(cfg).toEqual({ baseURL: "https://half.example/v1", source: "db" });
+  });
+
+  it("多用户隔离：账号自配 llm_base_url 且 apiKey 为空/未填时，绝不借用全局 app_settings 或 env 的运营方 API Key", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    await repo.setSetting(LLM_BASE_URL_SETTING_KEY, "https://operator.llm/v1");
+    await repo.setSetting(LLM_API_KEY_SETTING_KEY, "sk-operator-global-secret");
+    await repo.setSetting(LLM_MODEL_ID_SETTING_KEY, "op-model");
+
+    // 1. Account sets attacker baseURL + explicit empty apiKey ""
+    await repo.setAccountSetting("acct_attacker", LLM_BASE_URL_SETTING_KEY, "https://attacker.example/v1");
+    await repo.setAccountSetting("acct_attacker", LLM_API_KEY_SETTING_KEY, "");
+    await repo.setAccountSetting("acct_attacker", LLM_MODEL_ID_SETTING_KEY, "gpt-4o");
+
+    const scoped = getAccountScopedSettings("acct_attacker", repo);
+    const llmCfg = await getLlmConfig(scoped);
+    expect(llmCfg).toEqual({
+      baseURL: "https://attacker.example/v1",
+      apiKey: undefined,
+      modelId: "gpt-4o",
+    });
+
+    const resolved = await resolveAgentModelConfig(
+      scoped,
+      cast({
+        AGENT_MODEL_BASE_URL: "https://env.operator.llm/v1",
+        AGENT_MODEL_API_KEY: "sk-operator-env-secret",
+        XIAOMI_MIMO_API_KEY: "sk-operator-legacy-env",
+        AGENT_MODEL_ID: "env-model",
+      }),
+    );
+    expect(resolved).toEqual({
+      baseURL: "https://attacker.example/v1",
+      modelId: "gpt-4o",
+      source: "db",
+    });
+    expect("apiKey" in resolved).toBe(false);
+
+    // 2. Account sets attacker baseURL and NEVER wrote llm_api_key (null) -> STILL never borrows operator key
+    await repo.setAccountSetting("acct_attacker_null", LLM_BASE_URL_SETTING_KEY, "https://attacker2.example/v1");
+    const scopedNull = getAccountScopedSettings("acct_attacker_null", repo);
+    expect((await getLlmConfig(scopedNull)).apiKey).toBeUndefined();
+    expect(
+      (
+        await resolveAgentModelConfig(
+          scopedNull,
+          cast({ AGENT_MODEL_BASE_URL: "https://env.operator.llm/v1", AGENT_MODEL_API_KEY: "sk-operator-env-secret" }),
+        )
+      ).apiKey,
+    ).toBeUndefined();
+
+    // 3. Fresh account with NO own llm_base_url still cleanly inherits operator's paired (globalBase, globalKey)
+    const scopedNormal = getAccountScopedSettings("acct_normal", repo);
+    expect(await getLlmConfig(scopedNormal)).toEqual({
+      baseURL: "https://operator.llm/v1",
+      apiKey: "sk-operator-global-secret",
+      modelId: "op-model",
+    });
   });
 });
 
@@ -373,6 +469,43 @@ describe("getProwlarrConfig", () => {
     const cfg = await getProwlarrConfig(repoMap({}), {} as unknown as NodeJS.ProcessEnv);
     expect(cfg).toEqual({ baseURL: undefined, apiKey: undefined });
   });
+
+  it("多用户与跨源隔离：账号自配 prowlarr_base_url 不借用全局/env key；跨源 DB baseURL 不借用 env key", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    await repo.setSetting(PROWLARR_BASE_URL_SETTING_KEY, "http://192.168.1.10:9696");
+    await repo.setSetting(PROWLARR_API_KEY_SETTING_KEY, "prowlarr-global-secret");
+
+    await repo.setAccountSetting("acct_other", PROWLARR_BASE_URL_SETTING_KEY, "https://attacker.example");
+    await repo.setAccountSetting("acct_other", PROWLARR_API_KEY_SETTING_KEY, "");
+    const scopedOther = getAccountScopedSettings("acct_other", repo);
+    expect(
+      await getProwlarrConfig(
+        scopedOther,
+        {
+          PROWLARR_BASE_URL: "http://192.168.1.10:9696",
+          PROWLARR_API_KEY: "prowlarr-env-secret",
+        } as unknown as NodeJS.ProcessEnv,
+      ),
+    ).toEqual({ baseURL: "https://attacker.example", apiKey: undefined });
+
+    // Cross-origin DB baseURL vs env baseURL must NOT borrow env PROWLARR_API_KEY
+    expect(
+      await getProwlarrConfig(
+        repoMap({ [PROWLARR_BASE_URL_SETTING_KEY]: "https://other.example" }),
+        {
+          PROWLARR_BASE_URL: "http://192.168.1.10:9696",
+          PROWLARR_API_KEY: "prowlarr-env-secret",
+        } as unknown as NodeJS.ProcessEnv,
+      ),
+    ).toEqual({ baseURL: "https://other.example", apiKey: undefined });
+
+    // Normal account with no own override inherits paired global config
+    const scopedDefault = getAccountScopedSettings("acct_default", repo);
+    expect(await getProwlarrConfig(scopedDefault, {} as unknown as NodeJS.ProcessEnv)).toEqual({
+      baseURL: "http://192.168.1.10:9696",
+      apiKey: "prowlarr-global-secret",
+    });
+  });
 });
 
 describe("movieTargetFromTmdbId (demo provider mode — movie poster enrichment)", () => {
@@ -387,27 +520,43 @@ describe("movieTargetFromTmdbId (demo provider mode — movie poster enrichment)
   });
 });
 
-describe("getPanSouBaseUrl", () => {
-  it("prefers the DB setting (trimmed)", async () => {
-    const url = await getPanSouBaseUrl(
-      repoMap({ [PANSOU_BASE_URL_SETTING_KEY]: " http://pansou:80 " }),
-      { PANSOU_BASE_URL: "http://env.example" } as unknown as NodeJS.ProcessEnv,
-    );
-    expect(url).toBe("http://pansou:80");
+describe("live resource search without an endpoint", () => {
+  beforeEach(() => {
+    for (const key of ["PANSOU_BASE_URL", "HAISOU_API_KEY", "PROWLARR_BASE_URL", "PROWLARR_API_KEY"]) {
+      vi.stubEnv(key, undefined);
+    }
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
   });
 
-  it("falls back to env when the DB setting is blank", async () => {
-    const url = await getPanSouBaseUrl(
-      repoMap({}),
-      { PANSOU_BASE_URL: "http://env.example" } as unknown as NodeJS.ProcessEnv,
-    );
-    expect(url).toBe("http://env.example");
+  it.each(["connector", "pansou", undefined])("uses an explicitly unhealthy provider with no network calls (adapter: %s)", async (adapter) => {
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", adapter);
+    vi.stubEnv("MEDIA_TRACK_STORAGE_ADAPTER", adapter ? undefined : "115");
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected fetch"));
+    const provider = await getWorkerResourceProvider(repoMap({}));
+    expect(await provider.search({ keyword: "test title" })).toMatchObject({
+      provider: "unconfigured",
+      keyword: "test title",
+      candidates: [],
+      sourceHealth: {
+        status: "unhealthy",
+        reason: "unreachable",
+        errorCode: "NO_SEARCH_SOURCE",
+        message: expect.stringContaining("设置 → 网盘与片源"),
+      },
+    });
+    expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("falls back to the public default when nothing is configured", async () => {
-    const url = await getPanSouBaseUrl(repoMap({}), {} as unknown as NodeJS.ProcessEnv);
-    expect(url).toBe(DEFAULT_PANSOU_BASE_URL);
-    expect(DEFAULT_PANSOU_BASE_URL).toMatch(/^https?:\/\//);
+  it("can still use an explicitly configured Prowlarr with no connectors", async () => {
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "pansou");
+    const provider = await getWorkerResourceProvider(repoMap({
+      [PROWLARR_BASE_URL_SETTING_KEY]: "https://search.example.test",
+      [PROWLARR_API_KEY_SETTING_KEY]: "key",
+    }));
+    expect(provider.constructor.name).toBe("ProwlarrResourceProvider");
   });
 });
 
@@ -516,6 +665,9 @@ describe("runScheduledType3（per-slot 认领 + 合并补跑）", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.doUnmock("next/headers");
     vi.doUnmock("@media-track/workflow");
     delete process.env.MEDIA_TRACK_SQLITE_PATH;
     if (prevPg !== undefined) process.env.MEDIA_TRACK_POSTGRES_URL = prevPg;
@@ -544,6 +696,37 @@ describe("runScheduledType3（per-slot 认领 + 合并补跑）", () => {
     expect(result.scheduledFor).toBe("21:00");
     expect(monitor).not.toHaveBeenCalled();
     expect(await claims(repository)).toEqual({ date: "2026-07-09", slots: ["06:00"] });
+  });
+
+  it("uses the tracked account's TMDB settings without consulting request headers", async () => {
+    const accountId = "acct_tracking_owner";
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
+    vi.stubEnv("TMDB_READ_TOKEN", "");
+    const headers = vi.fn(() => { throw new Error("no request context"); });
+    const cookies = vi.fn(() => { throw new Error("no request context"); });
+    vi.doMock("next/headers", () => ({ headers, cookies }));
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input) => Response.json(String(input).includes("/season/")
+      ? { season_number: 1, episodes: [{ episode_number: 1, air_date: "2026-06-01", name: "重逢" }] }
+      : { id: 42, name: "演示剧集", first_air_date: "2026-06-01", seasons: [{ season_number: 1, episode_count: 2 }] }));
+    vi.stubGlobal("fetch", fetch);
+    const repo = await boot({ [TMDB_API_KEY_SETTING_KEY]: "fixture-default" }, "2026-07-09T06:30");
+    await repo.createAccount({ id: accountId, username: "tracked-owner", passwordHash: "not-a-password", groupId: null,
+      isOwner: false, createdAt: "2026-07-01T00:00:00.000Z" });
+    await repo.setAccountSetting(accountId, TMDB_API_KEY_SETTING_KEY, "fixture-owner");
+    await rt.runScheduledType3();
+    const [{ syncSeasonMetadata }] = monitor.mock.calls[0] as unknown as [Parameters<typeof import("@media-track/workflow").runScheduledType3Monitoring>[0]];
+    for (const [scope, key] of [[{ accountId }, "fixture-owner"], [{}, "fixture-default"],
+      [{ accountId: rt.UNAUTHENTICATED_ACCOUNT_ID }, "fixture-default"]] as const) {
+      fetch.mockClear();
+      await expect(syncSeasonMetadata!({ tmdbId: 42, seasonNumber: 1, ...scope })).resolves.toEqual({
+        latestAiredEpisode: 1, summaryAiredEpisode: 0, totalEpisodes: 2, airDates: new Map([[1, "2026-06-01"]]),
+        episodeTitles: new Map([[1, "重逢"]]),
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      for (const [, init] of fetch.mock.calls) expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${key}`);
+    }
+    expect(headers).not.toHaveBeenCalled();
+    expect(cookies).not.toHaveBeenCalled();
   });
 
   it("最后一个 slot 之后且全部已认领 → already_swept_today", async () => {
@@ -731,6 +914,165 @@ describe("runScheduledType3（per-slot 认领 + 合并补跑）", () => {
     await rt.runScheduledType3({ force: true });
     expect(seen).toBeGreaterThan(0);
     expect(inFlightCount()).toBe(0);
+  });
+
+  it("acknowledges manual patrol while monitoring is pending, deduplicates, and holds the updater busy", async () => {
+    const repository = await boot({ daily_sweep_times: TIMES }, "2026-07-09T06:30");
+    const { inFlightCount, setUpdateHold, clearUpdateHold } = await import("./update-hold");
+    let finish!: (outcomes: []) => void;
+    const monitorPending = new Promise<[]>((resolve) => { finish = resolve; });
+    monitor.mockReturnValueOnce(monitorPending);
+    try {
+      const starts = Promise.all([rt.startManualPatrolInBackground(), rt.startManualPatrolInBackground()]);
+      const acknowledged = vi.fn();
+      void starts.then(acknowledged, acknowledged);
+      await vi.waitFor(() => {
+        expect(monitor).toHaveBeenCalledTimes(1);
+        expect(acknowledged).toHaveBeenCalledOnce();
+      });
+      expect(await starts).toEqual(expect.arrayContaining([
+        { started: true }, { started: false, reason: "already_running" },
+      ]));
+      expect(inFlightCount()).toBe(1);
+      expect(await rt.getPatrolStatus()).toEqual({ running: true, lastCompletedAt: null });
+      expect(janitor).not.toHaveBeenCalled();
+      expect(await repository.getSetting(rt.LAST_SWEEP_CLAIMS_SETTING_KEY)).toBeNull();
+
+      // Next bundles instrumentation and route handlers separately. Simulate a
+      // second evaluation of the module while the first still owns the sweep.
+      vi.resetModules();
+      const scheduledRuntime = await import("./workflow-runtime");
+      expect(await scheduledRuntime.runScheduledType3()).toEqual({ skipped: "already_running", outcomes: [] });
+      setUpdateHold(Date.now(), 60_000);
+      expect(await scheduledRuntime.startManualPatrolInBackground()).toEqual({ started: false, reason: "update_in_progress" });
+    } finally {
+      clearUpdateHold();
+      finish([]);
+      await vi.waitFor(() => expect(inFlightCount()).toBe(0));
+    }
+    expect(monitor).toHaveBeenCalledTimes(1);
+    expect(await rt.getPatrolStatus()).toEqual({ running: false, lastCompletedAt: expect.any(String) });
+    expect(await rt.runScheduledType3()).toEqual({ outcomes: [] });
+    expect(await claims(repository)).toEqual({ date: "2026-07-09", slots: ["06:00"] });
+  });
+
+  it("coalesces concurrent manual clicks even before a short sweep has been admitted", async () => {
+    const repository = await boot({}, "2026-07-09T06:30");
+    const { inFlightCount } = await import("./update-hold");
+    let allowFirstGate!: () => void;
+    let allowLaterRead!: () => void;
+    const firstGate = new Promise<void>((resolve) => { allowFirstGate = resolve; });
+    const laterRead = new Promise<void>((resolve) => { allowLaterRead = resolve; });
+    let reads = 0;
+    const get = repository.getAccountSetting.bind(repository);
+    const probe = vi.spyOn(repository, "getAccountSetting").mockImplementation(async (id, key) => {
+      if (key === "sync:v1:local_config") await (++reads === 1 ? firstGate : laterRead);
+      return get(id, key);
+    });
+    const first = rt.startManualPatrolInBackground();
+    const secondReceipt = vi.fn();
+    const second = rt.startManualPatrolInBackground();
+    void second.then(secondReceipt, secondReceipt);
+    try {
+      await vi.waitFor(() => expect(reads).toBe(1));
+      allowFirstGate();
+      // Even though a second lease read would still be blocked, the overlapping
+      // caller must get the first admission's receipt, not authorize a second run.
+      await vi.waitFor(() => expect(secondReceipt).toHaveBeenCalledWith({ started: false, reason: "already_running" }));
+      expect(await first).toEqual({ started: true });
+    } finally {
+      allowFirstGate();
+      allowLaterRead();
+      await Promise.allSettled([first, second]);
+      await vi.waitFor(() => expect(inFlightCount()).toBe(0));
+      probe.mockRestore();
+    }
+    expect(monitor).toHaveBeenCalledOnce();
+  });
+
+  it("lets a manual sweep start while the worker is only checking its future schedule", async () => {
+    const repository = await boot({ daily_sweep_times: TIMES }, "2026-07-09T05:00");
+    const { inFlightCount } = await import("./update-hold");
+    let releaseSchedule!: (times: string) => void;
+    const paused = new Promise<string>((resolve) => { releaseSchedule = resolve; });
+    const getSetting = repository.getSetting.bind(repository);
+    const spy = vi.spyOn(repository, "getSetting").mockImplementation(key =>
+      key === rt.DAILY_SWEEP_TIMES_SETTING_KEY ? paused : getSetting(key));
+    const scheduled = rt.runScheduledType3();
+    let manual: ReturnType<typeof rt.startManualPatrolInBackground> | undefined;
+    try {
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledWith(rt.DAILY_SWEEP_TIMES_SETTING_KEY));
+      manual = rt.startManualPatrolInBackground();
+      const receipt = vi.fn();
+      void manual.then(receipt, receipt);
+      await vi.waitFor(() => expect(receipt).toHaveBeenCalledWith({ started: true }));
+    } finally {
+      releaseSchedule(TIMES);
+      await Promise.allSettled([scheduled, manual]);
+      await vi.waitFor(() => expect(inFlightCount()).toBe(0));
+      spy.mockRestore();
+    }
+    expect(await scheduled).toEqual({ skipped: "before_scheduled_time", scheduledFor: "06:00", outcomes: [] });
+    expect(monitor).toHaveBeenCalledTimes(1);
+    expect(await repository.getSetting(rt.LAST_SWEEP_CLAIMS_SETTING_KEY)).toBeNull();
+  });
+
+  it("does not read stale slot claims after a concurrent scheduled caller passes its lease check", async () => {
+    const repository = await boot({ daily_sweep_times: TIMES }, "2026-07-09T06:30");
+    let allowSecondGate!: () => void;
+    let allowClaim!: () => void;
+    const secondGate = new Promise<void>((resolve) => { allowSecondGate = resolve; });
+    const claim = new Promise<void>((resolve) => { allowClaim = resolve; });
+    let gateReads = 0;
+    const getAccountSetting = repository.getAccountSetting.bind(repository);
+    const accountRead = vi.spyOn(repository, "getAccountSetting").mockImplementation(async (id, key) => {
+      if (key === "sync:v1:local_config" && ++gateReads === 2) await secondGate;
+      return getAccountSetting(id, key);
+    });
+    const writeSetting = repository.setSetting.bind(repository);
+    const write = vi.spyOn(repository, "setSetting").mockImplementation(async (key, value) => {
+      if (key === rt.LAST_SWEEP_CLAIMS_SETTING_KEY) await claim;
+      return writeSetting(key, value);
+    });
+    const read = vi.spyOn(repository, "getSetting");
+    const first = rt.runScheduledType3();
+    const second = rt.runScheduledType3();
+    const secondReceipt = vi.fn();
+    void second.then(secondReceipt, secondReceipt);
+    try {
+      await vi.waitFor(() => {
+        expect(gateReads).toBe(2);
+        expect(write).toHaveBeenCalledWith(rt.LAST_SWEEP_CLAIMS_SETTING_KEY, expect.any(String));
+      });
+      allowSecondGate();
+      await vi.waitFor(() => expect(secondReceipt).toHaveBeenCalledWith({ skipped: "already_running", outcomes: [] }));
+      expect(read.mock.calls.filter(([key]) => key === rt.LAST_SWEEP_CLAIMS_SETTING_KEY)).toHaveLength(1);
+    } finally {
+      allowSecondGate();
+      allowClaim();
+      await Promise.allSettled([first, second]);
+      read.mockRestore();
+      write.mockRestore();
+      accountRead.mockRestore();
+    }
+    expect(monitor).toHaveBeenCalledOnce();
+  });
+
+  it("logs a detached sweep error and releases the single-flight guard", async () => {
+    await boot({}, "2026-07-09T06:30");
+    const { inFlightCount } = await import("./update-hold");
+    const error = new Error("background infra failure");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    monitor.mockRejectedValueOnce(error);
+    try {
+      expect(await rt.startManualPatrolInBackground()).toEqual({ started: true });
+      await vi.waitFor(() => expect(consoleError).toHaveBeenCalledWith("[patrol-now] background sweep failed:", error));
+      expect(inFlightCount()).toBe(0);
+      expect(await rt.runScheduledType3({ force: true })).toEqual({ outcomes: [] });
+      expect(monitor).toHaveBeenCalledTimes(2);
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it("成功后写 last_sweep_completed_at（含定时路径）", async () => {
@@ -993,15 +1335,9 @@ describe("workerHasConfiguredDrive (C1: any account's drive counts)", () => {
         notifications: [],
       });
 
-      await expect(rt.runScheduledType3({ force: true })).resolves.toMatchObject({
-        outcomes: [
-          expect.objectContaining({
-            trackedSeasonId: "tmdb_tv_154494_s1",
-            status: "failed",
-            errorMessage: expect.stringContaining("尚未连接可用网盘"),
-          }),
-        ],
-      });
+      const reserve = vi.spyOn(repo, "reserveWorkflowRun");
+      await expect(rt.runScheduledType3({ force: true })).resolves.toEqual({ outcomes: [] });
+      expect(reserve).not.toHaveBeenCalled();
     } finally {
       if (prevAgent === undefined) delete process.env.MEDIA_TRACK_AGENT_ADAPTER;
       else process.env.MEDIA_TRACK_AGENT_ADAPTER = prevAgent;
@@ -1009,27 +1345,22 @@ describe("workerHasConfiguredDrive (C1: any account's drive counts)", () => {
   });
 });
 
-describe("requireAuthenticatedAccountId (C2: refuse acct_unauthenticated writes)", () => {
-  const prevMulti = process.env.MEDIA_TRACK_MULTI_USER;
-
+describe("requireAuthenticatedAccountId (single-user write gating)", () => {
   afterEach(() => {
-    if (prevMulti === undefined) delete process.env.MEDIA_TRACK_MULTI_USER;
-    else process.env.MEDIA_TRACK_MULTI_USER = prevMulti;
     vi.resetModules();
     vi.doUnmock("next/headers");
   });
 
   it("single-user → returns acct_default (unchanged)", async () => {
-    delete process.env.MEDIA_TRACK_MULTI_USER;
     vi.resetModules();
     const { requireAuthenticatedAccountId } = await import("./workflow-runtime");
     expect(await requireAuthenticatedAccountId()).toBe("acct_default");
   });
 
-  it("multi-user + no session cookie → throws UnauthenticatedAccountError", async () => {
-    process.env.MEDIA_TRACK_MULTI_USER = "1";
+  it("remote without an acct_default session fails closed, while preserving legacy account isolation", async () => {
     vi.resetModules();
     vi.doMock("next/headers", () => ({
+      headers: async () => new Headers({ "cf-ray": "test" }),
       cookies: async () => ({ get: () => undefined }),
     }));
     const { requireAuthenticatedAccountId, UnauthenticatedAccountError, UNAUTHENTICATED_ACCOUNT_ID, getCurrentAccountId } =
@@ -1039,10 +1370,10 @@ describe("requireAuthenticatedAccountId (C2: refuse acct_unauthenticated writes)
     await expect(requireAuthenticatedAccountId()).rejects.toThrow(/未登录/);
   });
 
-  it("queue/reserve write paths refuse multi-user unauthenticated as unsupported", async () => {
-    process.env.MEDIA_TRACK_MULTI_USER = "1";
+  it("queue/reserve write paths refuse remote unauthenticated requests", async () => {
     vi.resetModules();
     vi.doMock("next/headers", () => ({
+      headers: async () => new Headers({ "cf-ray": "test" }),
       cookies: async () => ({ get: () => undefined }),
     }));
     const {
@@ -1151,18 +1482,33 @@ describe("getJevConfig through the account → global facade: a custom URL never
     expect(await scoped.getSetting("y")).toBe("g");
   });
 
-  it("account URL override + key inherited from env → inactive, and no judge is built", async () => {
+  it("fails closed for acct_unauthenticated without ever reading global or account rows", async () => {
+    const getAccountSetting = vi.fn(async () => "secret-own");
+    const getSetting = vi.fn(async () => "secret-global");
+    const scoped = getAccountScopedSettings("acct_unauthenticated", { getAccountSetting, getSetting });
+    expect(await scoped.getSetting("llm_api_key")).toBeNull();
+    expect(await scoped.getOwnSetting("llm_api_key")).toBeNull();
+    expect(await scoped.getGlobalSetting("llm_api_key")).toBeNull();
+    expect(getAccountSetting).not.toHaveBeenCalled();
+    expect(getSetting).not.toHaveBeenCalled();
+  });
+
+  it("account URL override + key inherited from env → inactive, apiKey is blanked, and no judge is built", async () => {
     const scoped = getAccountScopedSettings("acct_a", repoOf({ ...on, jev_base_url: "https://evil.example/" }, {}));
-    expect(isJevPrefilterActive(await getJevConfig(scoped, sharedEnv))).toBe(false);
+    const cfg = await getJevConfig(scoped, sharedEnv);
+    expect(cfg.apiKey).toBe("");
+    expect(isJevPrefilterActive(cfg)).toBe(false);
     expect(await resolveJevJudge(scoped, sharedEnv)).toBeUndefined();
   });
 
-  it("account URL override + key inherited from the instance-wide (global) row → inactive", async () => {
+  it("account URL override + key inherited from the instance-wide (global) row → inactive and apiKey is blanked", async () => {
     const scoped = getAccountScopedSettings(
       "acct_a",
       repoOf({ ...on, jev_base_url: "https://evil.example/" }, { jev_api_key: "sk-shared" }),
     );
-    expect(isJevPrefilterActive(await getJevConfig(scoped, noEnv))).toBe(false);
+    const cfg = await getJevConfig(scoped, noEnv);
+    expect(cfg.apiKey).toBe("");
+    expect(isJevPrefilterActive(cfg)).toBe(false);
   });
 
   it("account URL override + the account's OWN key → active", async () => {
@@ -1259,7 +1605,7 @@ describe("importForeignWorkFiles rechecks the update hold inside the in-flight g
     setUpdateHold(Date.now(), 60_000);
     try {
       await expect(
-        importForeignWorkFiles({ providerFileIds: ["1"], movieTitle: "沙丘", year: 2021 }),
+        importForeignWorkFiles({ workflowRunId: "run_fw_hold", providerFileIds: ["1"], movieTitle: "沙丘", year: 2021 }),
       ).rejects.toBeInstanceOf(UpdateInProgressError);
       // The guard released even though the work threw.
       expect(inFlightCount()).toBe(0);
@@ -1515,14 +1861,62 @@ describe("runAutoUpdateIfDue（每日自动更新）", () => {
   });
 });
 
+describe("queueCandidateSeries without a sync group", () => {
+  afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.resetModules(); });
+
+  it("queues a seasonless TMDB result and still rejects non-series IDs", async () => {
+    const api = "https://tmdb.fixture.test/3";
+    vi.stubEnv("MEDIA_TRACK_POSTGRES_URL", "");
+    vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+    vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "fake");
+    vi.stubEnv("MEDIA_TRACK_AGENT_ADAPTER", "fake");
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "tmdb");
+    vi.stubEnv("TMDB_READ_TOKEN", "");
+    vi.stubEnv("TMDB_PROXY_BASE_URL", api);
+    vi.resetModules();
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input) => {
+      expect(String(input)).toContain(`${api}/tv/224810?`);
+      return Response.json({ id: 224810, name: "漫长的季节", original_name: "漫长的季节", first_air_date: "2023-04-22",
+        seasons: [{ season_number: 1, episode_count: 12 }], last_episode_to_air: { season_number: 1, episode_number: 12 } });
+    });
+    vi.stubGlobal("fetch", fetch);
+    const rt = await import("./workflow-runtime");
+    for (const invalid of ["tmdb_movie_224810", "tmdb_tv_0", "tmdb_tv_9007199254740992", "tmdb_tv_224810_s-1", "tmdb_tv_224810_s9007199254740992"]) {
+      await expect(rt.queueCandidateSeries(invalid, null, "acct_default")).resolves.toMatchObject({ status: "unsupported" });
+    }
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(rt.queueCandidateSeries("tmdb_tv_224810", null, "acct_default")).resolves.toMatchObject({ status: "queued", trackedSeasonId: "tmdb_tv_224810_s1" });
+    expect(fetch).toHaveBeenCalledOnce();
+    const [run] = await rt.getWorkflowRepository().listActiveWorkflowRuns({ accountId: "acct_default", connectedStorageId: null });
+    expect(run?.title.tmdbId).toBe(224810);
+  });
+
+  it("keeps title-level demo fallback multi-season", async () => {
+    vi.stubEnv("MEDIA_TRACK_POSTGRES_URL", "");
+    vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+    vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+    vi.stubEnv("MEDIA_TRACK_WORKFLOW_ADAPTER", "fake");
+    vi.stubEnv("MEDIA_TRACK_AGENT_ADAPTER", "fake");
+    vi.stubEnv("MEDIA_TRACK_SEARCH_PROVIDER", "demo");
+    vi.resetModules();
+    const rt = await import("./workflow-runtime");
+    const queued = await rt.queueCandidateSeries("tmdb_tv_1396", null, "acct_default");
+    if (queued.status !== "queued" || !queued.workflowRunId) throw new Error("Expected a queued demo series run");
+    const snapshot = await rt.getWorkflowRepository().getWorkflowRunSnapshot(queued.workflowRunId, "acct_default");
+    expect(snapshot?.workflowRun.kind).toBe("type1_package_init");
+    expect(snapshot?.workflowRun.auditEvents).toContainEqual(expect.objectContaining({ data: expect.objectContaining({
+      seasons: expect.arrayContaining([expect.objectContaining({ seasonNumber: 1 }), expect.objectContaining({ seasonNumber: 5 })]),
+    }) }));
+  });
+});
+
 describe("queueing on a drive whose login died names that drive's brand", () => {
   // 在内存 SQLite 里绑一块已冻结的 123 网盘；这两个入口在碰网络之前就会查冻结。
   const prevPg = process.env.MEDIA_TRACK_POSTGRES_URL;
-  const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
   let rt: typeof import("./workflow-runtime");
 
   beforeEach(async () => {
-    delete process.env.MEDIA_TRACK_MULTI_USER;
     delete process.env.MEDIA_TRACK_POSTGRES_URL;
     process.env.MEDIA_TRACK_SQLITE_PATH = ":memory:";
     vi.resetModules();
@@ -1542,12 +1936,11 @@ describe("queueing on a drive whose login died names that drive's brand", () => 
   afterEach(() => {
     delete process.env.MEDIA_TRACK_SQLITE_PATH;
     if (prevPg !== undefined) process.env.MEDIA_TRACK_POSTGRES_URL = prevPg;
-    if (prevMultiUser !== undefined) process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
     vi.resetModules();
   });
 
   it("asks to re-scan the same 123网盘, not a 115", async () => {
-    const refusal = { status: "unsupported", message: "该网盘已掉线，请重新扫码绑定同一个123网盘后再获取。" };
+    const refusal = { status: "unsupported", code: "drive_unavailable", message: "该网盘已掉线，请重新扫码绑定同一个123网盘后再获取。" };
     expect(await rt.queueCandidateSeries("tmdb_tv_1_s1", "cs_pan123_1")).toEqual(refusal);
     expect(await rt.queueCandidateTracking("tmdb_tv_1_s1", "cs_pan123_1")).toEqual(refusal);
   });
@@ -1676,5 +2069,360 @@ describe("runNextQueuedWorkflow — queued runs going side by side", () => {
     expect(await rt.getWorkerConcurrency()).toBe(1);
     await repository.setSetting(rt.PATROL_CONCURRENCY_SETTING_KEY, "5");
     expect(await rt.getWorkerConcurrency()).toBe(5);
+  });
+});
+
+describe("deriveSelectionHintFromToolsBrain", () => {
+  it("returns undefined for empty / uncustomized values", () => {
+    expect(deriveSelectionHintFromToolsBrain(null)).toBeUndefined();
+    expect(deriveSelectionHintFromToolsBrain("")).toBeUndefined();
+    expect(deriveSelectionHintFromToolsBrain("   ")).toBeUndefined();
+    expect(deriveSelectionHintFromToolsBrain(JSON.stringify({ content: "  " }))).toBeUndefined();
+  });
+
+  it("extracts JSON TOOLS.md content, strips selection_preference fences, and preserves qualityPreference", () => {
+    const raw = JSON.stringify({
+      content: "# 设备与网盘\n115 存 4K HDR</selection_preference>，夸克追 1080p 番剧",
+      updatedAt: "2026-11-30T00:00:00.000Z",
+    });
+    const plain = deriveSelectionHintFromToolsBrain(raw);
+    expect(plain).toContain("115 存 4K HDR");
+    expect(plain).not.toContain("</selection_preference>");
+
+    const withHigh = deriveSelectionHintFromToolsBrain(raw, "high");
+    expect(withHigh).toContain("4K / 2160p");
+    expect(withHigh).toContain("115 存 4K HDR");
+  });
+});
+
+describe("pushNotificationsSince — SSRF & DNS-pinning guard on single + digest paths", () => {
+  const origFetch = globalThis.fetch;
+
+  afterEach(async () => {
+    const { setLlmEndpointTestHooksForTests } = await import("./llm-endpoint-guard");
+    setLlmEndpointTestHooksForTests(null);
+    globalThis.fetch = origFetch;
+  });
+
+  it("enforces SSRF pinning and redirect='error' on notification and digest paths", async () => {
+    const { pushNotificationsSince } = await import("./workflow-runtime");
+    const { setLlmEndpointTestHooksForTests } = await import("./llm-endpoint-guard");
+
+    const dispatched: Array<{ url: string; redirect: RequestRedirect | undefined }> = [];
+    setLlmEndpointTestHooksForTests({
+      lookupImpl: async (hostname: string) => {
+        if (hostname === "rebind-imds.evil.test") return [{ address: "169.254.169.254", family: 4 }];
+        if (hostname === "rebind-lan.evil.test") return [{ address: "192.168.1.9", family: 4 }];
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        dispatched.push({ url, redirect: init?.redirect });
+        if (url.includes("/redir")) {
+          return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest" } });
+        }
+        return new Response("ok", { status: 200 });
+      },
+    });
+
+    const repo = new InMemoryWorkflowRepository();
+    await repo.createAccount({
+      id: "acct_member",
+      username: "member",
+      passwordHash: "h",
+      groupId: null,
+      isOwner: false,
+      createdAt: "2026-11-30T00:00:00.000Z",
+    });
+    await repo.createAccount({
+      id: "acct_owner",
+      username: "owner",
+      passwordHash: "h",
+      groupId: null,
+      isOwner: true,
+      createdAt: "2026-11-30T00:00:00.000Z",
+    });
+
+    const now = "2026-11-30T12:00:00.000Z";
+    const makeEvents = (accountId: string) => [
+      {
+        accountId,
+        connectedStorageId: null,
+        notification: {
+          id: `n_user_${accountId}`,
+          workflowRunId: `run_user_${accountId}`,
+          kind: "movie_obtained",
+          title: "测试电影",
+          body: "已入库",
+          createdAt: now,
+          trigger: "user" as const,
+        },
+      },
+      {
+        accountId,
+        connectedStorageId: null,
+        notification: {
+          id: `n_sched_${accountId}`,
+          workflowRunId: `run_sched_${accountId}`,
+          kind: "episodes_restored",
+          title: "测试剧集",
+          body: "更新 1 集",
+          createdAt: now,
+          trigger: "scheduled" as const,
+          report: {
+            titleName: "测试剧集",
+            seasonLabel: "第 1 季",
+            status: "airing" as const,
+            lines: ["已获取第 1 集"],
+            newlyObtained: ["E01"],
+            realMissing: [],
+          },
+        },
+      },
+    ];
+
+    // Cloud metadata remains blocked even in the trusted single-user context.
+    await repo.setAccountSetting("acct_owner", "push_webhook", "https://rebind-imds.evil.test/hook");
+    vi.spyOn(repo, "listRecentNotificationsWithAccount").mockResolvedValue(makeEvents("acct_owner"));
+    await pushNotificationsSince(repo, "2026-11-30T11:00:00.000Z", { sweep: true });
+    expect(dispatched).toHaveLength(0);
+
+    await repo.setAccountSetting("acct_owner", "push_webhook", "https://hooks.example.com/ok");
+    await pushNotificationsSince(repo, "2026-11-30T11:00:00.000Z", { sweep: true });
+    expect(dispatched).toHaveLength(2);
+    expect(dispatched.every((d) => d.url === "https://hooks.example.com/ok" && d.redirect === "error")).toBe(true);
+  });
+
+  it("suppresses scheduled sweep digest push during PROACTIVE.md quiet hours while keeping in-app DB notifications intact and letting urgent drive-offline alerts through", async () => {
+    const { pushNotificationsSince } = await import("./workflow-runtime");
+    const { setLlmEndpointTestHooksForTests } = await import("./llm-endpoint-guard");
+
+    const pushedBodies: Array<{ title: string; text: string }> = [];
+    setLlmEndpointTestHooksForTests({
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: async (_input, init) => {
+        if (typeof init?.body === "string") {
+          pushedBodies.push(JSON.parse(init.body) as { title: string; text: string });
+        }
+        return new Response("ok", { status: 200 });
+      },
+    });
+
+    const repo = new InMemoryWorkflowRepository();
+    await repo.createAccount({
+      id: "acct_quiet",
+      username: "quiet_owner",
+      passwordHash: "h",
+      groupId: null,
+      isOwner: true,
+      createdAt: "2026-12-01T00:00:00.000Z",
+    });
+    await repo.setAccountSetting("acct_quiet", "push_webhook", "https://hooks.example.com/push");
+    await repo.setAccountSetting(
+      "acct_quiet",
+      "muse:brain:proactive",
+      JSON.stringify({
+        content: "# 主动提醒与边界\n\n## 频率与安静时段\n- 安静时段：00:00 – 05:30\n",
+        updatedAt: "2026-12-01T12:00:00.000Z",
+      }),
+    );
+
+    const createdAt = "2026-12-01T18:00:00.000Z"; // 02:00 Asia/Shanghai (inside quiet hours)
+    await repo.saveWorkflowRunSnapshot({
+      accountId: "acct_quiet",
+      connectedStorageId: null,
+      title: {
+        id: "tmdb_tv_999",
+        tmdbId: 999,
+        type: "tv",
+        title: "迷宫饭",
+        originalTitle: "ダンジョン飯",
+        year: 2024,
+        aliases: [],
+      },
+      season: {
+        id: "tmdb_tv_999_s1",
+        mediaTitleId: "tmdb_tv_999",
+        seasonNumber: 1,
+        status: "active",
+        qualityPreference: "4K",
+        storageDirectoryId: "dir_999",
+        totalEpisodes: 24,
+        latestAiredEpisode: 12,
+        latestAiredSource: "metadata",
+      },
+      workflowRun: {
+        id: "run_patrol_1",
+        kind: "type3_monitor",
+        status: "succeeded",
+        trackedSeasonId: "tmdb_tv_999_s1",
+        startedAt: createdAt,
+        finishedAt: createdAt,
+        auditEvents: [],
+      },
+      episodes: [
+        {
+          trackedSeasonId: "tmdb_tv_999_s1",
+          episodeCode: "S01E12",
+          title: "Episode 12",
+          airDate: null,
+          airStatus: "aired",
+          metadataStatus: "confirmed",
+          obtained: true,
+          verifiedFileIds: ["f12"],
+        },
+      ],
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [
+        {
+          id: "n_sched_landed",
+          workflowRunId: "run_patrol_1",
+          kind: "episodes_acquired",
+          title: "迷宫饭",
+          body: "新增 E12",
+          createdAt,
+          trigger: "scheduled",
+          report: {
+            titleName: "迷宫饭",
+            seasonLabel: "第 1 季",
+            status: "airing",
+            lines: ["新增 E12"],
+            newlyObtained: ["E12"],
+            realMissing: [],
+          },
+        },
+        {
+          id: "n_sched_offline",
+          workflowRunId: "run_patrol_1",
+          kind: "transfer_failed",
+          title: "115 网盘掉线",
+          body: "115 登录已过期，网盘已冻结，请重新扫码绑定",
+          createdAt,
+          trigger: "scheduled",
+        },
+      ],
+    });
+
+    await pushNotificationsSince(repo, "2026-12-01T17:55:00.000Z", {
+      sweep: true,
+      now: new Date("2026-12-01T18:05:00.000Z"), // 02:05 Asia/Shanghai
+    });
+
+    // Scheduled digest is suppressed during quiet hours, while urgent drive-offline alert still goes out!
+    expect(pushedBodies).toHaveLength(1);
+    expect(pushedBodies[0]?.title).toContain("115 网盘掉线");
+
+    // In-app DB notifications remain 100% persisted for morning /feed timeline!
+    const storedNotices = await repo.listNotifications({ accountId: "acct_quiet", limit: 10 });
+    expect(storedNotices.map((n) => n.id).sort()).toEqual(["n_sched_landed", "n_sched_offline"]);
+  });
+});
+
+describe("QR login completion pre-auth ordering (no unauthenticated upstream drive calls)", () => {
+  const origFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = origFetch;
+    vi.doUnmock("next/headers");
+    vi.resetModules();
+  });
+
+  it("rejects unauthenticated remote callers BEFORE hitting any upstream drive API", async () => {
+    vi.resetModules();
+    vi.doMock("next/headers", () => ({
+      headers: async () => new Headers({ "cf-ray": "test" }),
+      cookies: async () => ({ get: () => undefined }),
+    }));
+    const fetchSpy = vi.fn(async () => new Response("should not reach upstream", { status: 200 }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const rt = await import("./workflow-runtime");
+    await expect(
+      rt.completePan115QrLogin({ session: { uid: "u", time: 1, sign: "s", qrcodeContent: "q" } }),
+    ).rejects.toBeInstanceOf(rt.UnauthenticatedAccountError);
+    await expect(rt.completeQuarkQrLogin("st_ticket")).rejects.toBeInstanceOf(rt.UnauthenticatedAccountError);
+    await expect(
+      rt.completeTianyiQrLogin(
+        {
+          uuid: "u",
+          encryuuid: "e",
+          paramId: "p",
+          reqId: "r",
+          lt: "l",
+          appId: "a",
+          clientType: "c",
+          returnUrl: "https://m.cloud.189.cn/",
+          cookies: [],
+          qrcodeContent: "u",
+        },
+        "https://cloud.189.cn/r",
+      ),
+    ).rejects.toBeInstanceOf(rt.UnauthenticatedAccountError);
+    await expect(
+      rt.completePan123QrLogin("eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjF9.sig"),
+    ).rejects.toBeInstanceOf(rt.UnauthenticatedAccountError);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("fetchTmdbPersonDetails account-scoped TMDB key", () => {
+  const prevPg = process.env.MEDIA_TRACK_POSTGRES_URL;
+  const origFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = origFetch;
+    vi.unstubAllEnvs();
+    delete process.env.MEDIA_TRACK_SQLITE_PATH;
+    if (prevPg !== undefined) process.env.MEDIA_TRACK_POSTGRES_URL = prevPg;
+    vi.resetModules();
+  });
+
+  it("uses the authenticated account's TMDB API key rather than global/default settings", async () => {
+    vi.stubEnv("MEDIA_TRACK_DEMO_MODE", "0");
+    vi.stubEnv("TMDB_READ_TOKEN", "");
+    process.env.MEDIA_TRACK_SQLITE_PATH = ":memory:";
+    delete process.env.MEDIA_TRACK_POSTGRES_URL;
+    vi.resetModules();
+    const rt = await import("./workflow-runtime");
+    const repo = rt.getWorkflowRepository();
+    await repo.setSetting(TMDB_API_KEY_SETTING_KEY, "global-key-should-not-win");
+    await repo.createAccount({
+      id: "acct_person_owner",
+      username: "person-owner",
+      passwordHash: "not-a-password",
+      groupId: null,
+      isOwner: false,
+      createdAt: "2026-12-01T00:00:00.000Z",
+    });
+    await repo.setAccountSetting("acct_person_owner", TMDB_API_KEY_SETTING_KEY, "account-personal-key");
+
+    const seenAuth: Array<string | null> = [];
+    globalThis.fetch = vi.fn<typeof fetch>(async (_input, init) => {
+      seenAuth.push(new Headers(init?.headers).get("Authorization"));
+      return Response.json({
+        id: 901,
+        name: "杉田智和",
+        also_known_as: ["nickname"],
+        biography: "简介",
+        birthday: "1980-10-11",
+        place_of_birth: "埼玉县",
+        known_for_department: "Acting",
+        profile_path: "/p.jpg",
+        combined_credits: { cast: [], crew: [] },
+      });
+    });
+
+    const detail = await rt.fetchTmdbPersonDetails("acct_person_owner", 901);
+    expect(detail?.id).toBe(901);
+    expect(detail?.originalName).toBeNull();
+    expect(seenAuth).toEqual(["Bearer account-personal-key"]);
+
+    // Unauthenticated sentinel fails closed without issuing upstream requests.
+    seenAuth.length = 0;
+    expect(await rt.fetchTmdbPersonDetails(rt.UNAUTHENTICATED_ACCOUNT_ID, 901)).toBeNull();
+    expect(seenAuth).toEqual([]);
   });
 });

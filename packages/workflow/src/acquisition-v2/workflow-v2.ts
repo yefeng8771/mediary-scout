@@ -1,6 +1,7 @@
 import type { AgentMemoryStore } from "../agent-memory.js";
 import type { LanguageModel } from "ai";
-import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "../ports.js";
+import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "../ports.js";
+import type { VerifiedMediaContext } from "../connector-protocol.js";
 import type { AuditEvent } from "../domain.js";
 import {
   bindRecoveryDirectories,
@@ -21,7 +22,8 @@ import type { AgentToolEvent } from "./activity.js";
 import { runAcquisitionV2, type AcquisitionV2Outcome, type RunAcquisitionV2Request, type RunAcquisitionV2Result } from "./orchestrator.js";
 import type { JevJudge } from "../jev-judge.js";
 import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
-import { syncSeasonNeed } from "./sync-need.js";
+import type { SubtitleProviderConfig } from "../multi-subtitle-provider.js";
+import { syncSeasonNeed, type SeasonSyncInput } from "./sync-need.js";
 import type { SearchProfile } from "./search-profile.js";
 
 /**
@@ -32,11 +34,7 @@ import type { SearchProfile } from "./search-profile.js";
  * reconcile by re-reading storage. Returns facts; persistence/notification is the
  * caller's (runner's) job. No live side effects beyond the injected executor.
  */
-export interface V2WorkflowSeason {
-  seasonNumber: number;
-  /** Aired up to this episode (should-exist = E01..latestAiredEpisode). */
-  latestAiredEpisode: number;
-}
+export type V2WorkflowSeason = SeasonSyncInput;
 
 export interface RunAcquisitionV2WorkflowRequest {
   provider: ResourceProvider;
@@ -44,6 +42,9 @@ export interface RunAcquisitionV2WorkflowRequest {
   model: LanguageModel;
   workflowRunId: string;
   title: { name: string; year: number; aliases: string[]; tmdbId: number };
+  mediaContext?: VerifiedMediaContext;
+  mediaType?: "tv" | "anime";
+  metadataProvider?: MetadataProvider;
   /** Library category parent (Movies/TV/Anime), chosen by title.type upstream. */
   categoryParentId: string;
   seasons: V2WorkflowSeason[];
@@ -68,11 +69,14 @@ export interface RunAcquisitionV2WorkflowRequest {
   storageProvider?: string;
   /** assrt token (Settings → 字幕来源). Undefined = 字幕流程不触发。 */
   assrtToken?: string;
+  /** Multi-source subtitle config (assrt.net + SubDL). */
+  subtitleConfig?: SubtitleProviderConfig;
   /** Local persistent-volume subtitle landing port (shared across all 6 drives). */
   localSubtitlePort?: LocalSubtitleLandingPort;
   /** Optional Jev candidate prefilter (see orchestrator.jevJudge). */
   jevJudge?: JevJudge;
   deadLinkStore?: DeadLinkStore;
+  repairBlocked?: ReadonlySet<string>;
   /** Agent memory (see orchestrator.memory). */
   memory?: { store: AgentMemoryStore; accountId: string; drive?: string };
   /** A replace_request run (see orchestrator.userRequest). Its episodes join the
@@ -99,6 +103,7 @@ export interface RunAcquisitionV2WorkflowResult {
   /** The missing set computed before the agent ran. */
   missingBefore: string[];
   outcome: AcquisitionV2Outcome;
+  episodeBindings?: import("../episode-binding.js").VerifiedEpisodeBinding[];
   agentText: string;
   /** Re-synced from real storage after the agent: what is still missing / obtained. */
   stillMissing: string[];
@@ -167,10 +172,7 @@ export async function runAcquisitionV2Workflow(
   const unmovedStaging: { read: (() => string[]) | null } = { read: null };
   const terminalCleanup: { read: (() => boolean) | null } = { read: null };
   const runBody = async (): Promise<RunAcquisitionV2WorkflowResult> => {
-  const seasonsForSync = request.seasons.map((season) => ({
-    seasonNumber: season.seasonNumber,
-    latestAiredEpisode: season.latestAiredEpisode,
-  }));
+  const seasonsForSync = request.seasons;
   const priorObtained = request.priorObtained ?? [];
 
   // 7b — sync the need from the DB marks (应有 − 实有). No 115 scan, no parser.
@@ -195,6 +197,9 @@ export async function runAcquisitionV2Workflow(
   // Run the strong TV/anime agent over the sandbox.
   const v2 = await runAcquisitionV2({
     provider: request.provider,
+    ...(request.mediaContext ? { mediaContext: request.mediaContext } : {}),
+    ...(request.mediaType ? { mediaType: request.mediaType } : {}),
+    ...(request.metadataProvider ? { metadataProvider: request.metadataProvider } : {}),
     executor: request.executor,
     model: request.model,
     workflowRunId: request.workflowRunId,
@@ -222,9 +227,11 @@ export async function runAcquisitionV2Workflow(
     ...(request.searchProfile === undefined ? {} : { searchProfile: request.searchProfile }),
     ...(request.storageProvider === undefined ? {} : { storageProvider: request.storageProvider }),
     ...(request.assrtToken === undefined ? {} : { assrtToken: request.assrtToken }),
+    ...(request.subtitleConfig === undefined ? {} : { subtitleConfig: request.subtitleConfig }),
     ...(request.localSubtitlePort === undefined ? {} : { localSubtitlePort: request.localSubtitlePort }),
     ...(request.jevJudge === undefined ? {} : { jevJudge: request.jevJudge }),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
+    ...(request.repairBlocked && { repairBlocked: request.repairBlocked }),
     ...(request.memory ? { memory: request.memory } : {}),
     ...(request.userRequest ? { userRequest: request.userRequest } : {}),
     ...(request.stagingRecovery
@@ -275,7 +282,22 @@ export async function runAcquisitionV2Workflow(
 
   let landed: { fileCount: number; totalBytes: number } | undefined;
   if (!request.userRequest) {
-    if (!multiDrive) {
+    const boundCodeSet = new Set(v2.coverage.bindings.map((b) => b.code));
+    const allObtainedBound =
+      v2.coverage.obtained.length > 0 && v2.coverage.obtained.every((code) => boundCodeSet.has(code));
+    if (allObtainedBound) {
+      const uniqueVideos = new Map<string, number>();
+      for (const b of v2.coverage.bindings) {
+        for (const f of b.files) {
+          if (f.role === "video") uniqueVideos.set(f.fileId, f.sizeBytes);
+        }
+      }
+      if (uniqueVideos.size > 0) {
+        let totalBytes = 0;
+        for (const sz of uniqueVideos.values()) totalBytes += sz;
+        landed = { fileCount: uniqueVideos.size, totalBytes };
+      }
+    } else if (!multiDrive) {
       landed = await readLandedSize(request.executor, Object.values(directories.seasonDirectoryIds));
     } else if (v2.touchedTargetDrives && v2.touchedTargetDrives.length > 0) {
       const parts = await Promise.all(
@@ -299,6 +321,7 @@ export async function runAcquisitionV2Workflow(
     directories,
     missingBefore: before.missing,
     outcome: v2.outcome,
+    episodeBindings: v2.coverage.bindings,
     agentText: v2.text,
     stillMissing: after.missing,
     obtained: after.obtained,

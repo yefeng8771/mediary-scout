@@ -1,18 +1,22 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { workflowPersistenceFixture } from "./workflow-fixtures.js";
 import {
   DEFAULT_ACCOUNT_ID,
   InMemoryWorkflowRepository,
   TmdbEnrichmentCoordinator,
+  TmdbHttpError,
   TmdbMetadataProvider,
   TmdbNotFoundError,
+  backfillTrackedTitleGenres,
   createSqliteWorkflowRepository,
   decodeTmdbEnrichmentRow,
   isTmdbEnrichmentFresh,
   mapTmdbSeriesStatusToEmby,
   warmLibraryTmdbEnrichment,
+  type TmdbEpisodeEnrichment,
   type TmdbEnrichmentProviderLike,
 } from "../src/index.js";
 
@@ -77,6 +81,9 @@ describe("TmdbMetadataProvider cinema enrichment parsers", () => {
             genres: [{ id: 18, name: "剧情" }, { id: 80, name: "犯罪" }],
             networks: [{ id: 174, name: "AMC" }],
             production_companies: [{ id: 2, name: "Sony Pictures" }],
+            last_episode_to_air: { season_number: 5, episode_number: 16, air_date: "2013-09-29" },
+            seasons: [{ season_number: 0, episode_count: 4 }, { season_number: 1, episode_count: 7 },
+              { season_number: 5, episode_count: 16 }],
             created_by: [{ id: 66633, name: "文斯·吉里根", profile_path: "/vince.jpg" }],
             credits: {
               cast: [{ id: 17419, name: "布莱恩·科兰斯顿", character: "Walter White", order: 0, profile_path: "/ww.jpg" }],
@@ -131,6 +138,11 @@ describe("TmdbMetadataProvider cinema enrichment parsers", () => {
     ]);
 
     const tv = await provider.getTvEnrichment(1396);
+    expect(tv.seasonSummaries).toEqual([
+      { seasonNumber: 1, totalEpisodes: 7, latestAiredEpisode: 7 },
+      { seasonNumber: 5, totalEpisodes: 16, latestAiredEpisode: 16 },
+    ]);
+    expect(tv.lastEpisodeToAir).toEqual({seasonNumber: 5, episodeNumber: 16, airDate: "2013-09-29"});
     expect(tv.studios).toEqual(["AMC"]); // networks preferred over production_companies for TV
     expect(tv.status).toBe("Ended");
     expect(mapTmdbSeriesStatusToEmby(tv.status)).toBe("Ended");
@@ -147,6 +159,25 @@ describe("TmdbMetadataProvider cinema enrichment parsers", () => {
 });
 
 describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progressive library warming", () => {
+  it("does not publish a late fetch after the owning partition has been removed", async () => {
+    const owner = new AbortController();
+    const coordinator = new TmdbEnrichmentCoordinator(owner.signal);
+    const repository = new InMemoryWorkflowRepository();
+    const target = { tmdbKind: "tv" as const, tmdbId: 7, seasonNumber: 0 };
+    let release!: () => void;
+    const fetch = vi.fn(async (_id: number, _options?: { signal?: AbortSignal }) => {
+      await new Promise<void>(resolve => { release = resolve; });
+      return { studios: [], people: [], genres: ["history"] };
+    });
+    const getProvider = async () => ({ getTvEnrichment: fetch, getMovieEnrichment: vi.fn(), getTvSeasonEnrichment: vi.fn() });
+    const job = coordinator.ensureOne({ target, repository, getProvider });
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    owner.abort();
+    release();
+    expect(await job).toBeNull();
+    expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(await repository.getTmdbEnrichment(target)).toBeNull();
+  });
   it("persists and batch-queries enrichment records cleanly in both InMemory and SQLite repositories", async () => {
     const tmpDir = await makeTempDir();
     const sqliteRepo = createSqliteWorkflowRepository({ path: path.join(tmpDir, "enrich.db") });
@@ -741,4 +772,227 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
     expect(seasonRefreshCalls).toBe(1);
     expect(res2.fetched).toBe(1);
   });
+});
+
+it("P4.5 refreshes missing stills and default episode names after two hours, retaining the cache on timeout", async () => {
+  const repository = new InMemoryWorkflowRepository();
+  const target = { tmdbKind: "tv" as const, tmdbId: 42, seasonNumber: 1 };
+  const fetchedAt = "2026-12-30T00:00:00Z", due = Date.parse(fetchedAt) + 7_200_000;
+  const episode: TmdbEpisodeEnrichment = { episodeNumber: 32, name: "重逢", overview: "", airDate: "2026-12-30",
+    stillPath: "/new.jpg", runtimeMinutes: 45, voteAverage: null };
+  const season = { name: "", overview: "", airDate: null, posterPath: null, seasonNumber: 1 };
+  const record = (change: Partial<typeof episode>) => ({ ...target, fetchedAt, seasonData: { ...season, episodes: [{ ...episode, ...change }] } });
+  for (const change of [{ name: "第 32 集" }, { name: "Episode 32" }, { stillPath: null }, { name: "", airDate: "2027-01-02" }]) {
+    expect(isTmdbEnrichmentFresh(record(change), due - 1)).toBe(true);
+    expect(isTmdbEnrichmentFresh(record(change), due, { seasonSettled: true })).toBe(false);
+  }
+  expect(isTmdbEnrichmentFresh(record({}), due)).toBe(true);
+  expect(isTmdbEnrichmentFresh(record({}), due, { activeSchedule: true })).toBe(false);
+  expect(isTmdbEnrichmentFresh(record({ airDate: "2020-01-01", stillPath: null }), due)).toBe(true);
+  await repository.upsertTmdbEnrichment(record({ stillPath: null }));
+  const getTvSeasonEnrichment = vi.fn().mockRejectedValueOnce(new Error("timeout")).mockResolvedValue(record({}).seasonData);
+  const getProvider = async () => ({ getTvSeasonEnrichment, getTvEnrichment: vi.fn(), getMovieEnrichment: vi.fn() });
+  const coordinator = new TmdbEnrichmentCoordinator();
+  const read = (nowMs: number) => coordinator.ensureOne({ repository, target, getProvider, nowMs });
+  expect((await read(due))?.fetchedAt).toBe(fetchedAt);
+  expect((await read(due + 300_001))?.seasonData?.episodes[0]?.stillPath).toBe("/new.jpg");
+  expect(getTvSeasonEnrichment).toHaveBeenCalledTimes(2);
+
+  // A recently completed season still needs its missing stills. Exercise
+  // the lightweight warm-pass scan as well as the direct cache read above.
+  const base = workflowPersistenceFixture();
+  await repository.saveWorkflowRunSnapshot({ ...base, title: { ...base.title, tmdbId: target.tmdbId },
+    season: { ...base.season, status: "completed" } });
+  await repository.upsertTmdbEnrichment({ ...target, seasonNumber: 0, fetchedAt,
+    titleData: { status: "Ended", people: [], genres: [], studios: [] } });
+  await repository.upsertTmdbEnrichment(record({ name: "第 32 集" }));
+  expect((await warmLibraryTmdbEnrichment({ repository, getProvider, nowMs: due })).fetched).toBe(1);
+  expect((await repository.getTmdbEnrichment(target))?.seasonData?.episodes[0]?.name).toBe("重逢");
+});
+
+it("retains a changed or withdrawn release date across warm passes without adding phantom episodes",async()=>{
+  const repo=new InMemoryWorkflowRepository();
+  const target={tmdbKind:"tv" as const,tmdbId:55,seasonNumber:1,activeSchedule:true};
+  const coordinator=new TmdbEnrichmentCoordinator();
+  const start=Date.parse("2026-12-12T00:00:00Z"), day=86_400_000;
+  const airDate="2026-12-13";
+  const initial=[1,2].map(episodeNumber=>({episodeNumber,name:"",overview:"",airDate,runtimeMinutes:24,stillPath:null,voteAverage:null}));
+  const getTvSeasonEnrichment=vi.fn(async()=>({seasonNumber:1,name:"",overview:"",airDate,posterPath:null,episodes:initial}));
+  const read=(nowMs:number)=>coordinator.ensureOne({repository:repo,target,nowMs,getProvider:async()=>({
+    getTvSeasonEnrichment,getTvEnrichment:vi.fn(),getMovieEnrichment:vi.fn(),
+  })});
+  await read(start);
+  getTvSeasonEnrichment.mockResolvedValue({seasonNumber:1,name:"",overview:"",airDate,posterPath:null,
+    episodes:[{...initial[0]!,airDate:"2026-12-16"}]});
+  await read(start+7_200_000-1);
+  expect(getTvSeasonEnrichment).toHaveBeenCalledTimes(1);
+  for(const offset of [1,2]) {
+    const result=await read(start+day*offset);
+    expect(result?.seasonData?.episodes).toHaveLength(1);
+    expect(result?.seasonData?.priorAirDates).toEqual([{episodeNumber:1,airDate},{episodeNumber:2,airDate}]);
+  }
+  expect((await read(start+day*10))?.seasonData?.priorAirDates).toBeUndefined();
+});
+
+it("refreshes a legacy active title once even when its 72-hour snapshot is fresh, retaining an explicit no-broadcast result", async () => {
+  const now = Date.parse("2026-12-14T11:00:00Z");
+  const folder = await mkdtemp(path.join(os.tmpdir(), "airing-proof-"));
+  const fileRepo = createSqliteWorkflowRepository({ path: path.join(folder, "airing.db") });
+  try {
+    for (const repo of [new InMemoryWorkflowRepository(), fileRepo]) {
+      const key = { tmdbKind: "tv" as const, tmdbId: 283938, seasonNumber: 0 as const };
+      const target = { ...key, activeSchedule: true };
+      const legacy = { genres: [], studios: [], people: [], status: "Returning Series" };
+      const fetchedAt = new Date(now - 60_000).toISOString();
+      await repo.upsertTmdbEnrichment!({ ...key, titleData: legacy, fetchedAt });
+      const original = (await repo.listTmdbEnrichmentMeta!([key]))[0]!;
+      expect(isTmdbEnrichmentFresh(original, now)).toBe(true);
+      expect(isTmdbEnrichmentFresh(original, now, target)).toBe(false);
+      const fetchTitle = vi.fn(async () => legacy);
+      const coordinator = new TmdbEnrichmentCoordinator();
+      for (const nowMs of [now, now + 2000]) {
+        const row = await coordinator.ensureOne({ repository: repo, target, nowMs, getProvider: async () => ({
+          getMovieEnrichment: vi.fn(), getTvEnrichment: fetchTitle, getTvSeasonEnrichment: vi.fn(),
+        }) });
+        expect(row?.titleData?.lastEpisodeToAir).toBeNull();
+        expect(isTmdbEnrichmentFresh((await repo.listTmdbEnrichmentMeta!([key]))[0]!,nowMs,target)).toBe(true);
+      }
+      expect(fetchTitle).toHaveBeenCalledTimes(1);
+    }
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+it("decouples backfill abort signals from shared in-flight interactive requests without cooling down the target", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const coordinator = new TmdbEnrichmentCoordinator();
+  const target = { tmdbKind: "movie" as const, tmdbId: 777, seasonNumber: 0 as const };
+  let resolveFetch!: (value: { genres: string[]; genreIds: number[]; studios: string[]; people: [] }) => void;
+  const getMovieEnrichment = vi.fn(() => new Promise<{ genres: string[]; genreIds: number[]; studios: string[]; people: [] }>((resolve) => {
+    resolveFetch = resolve;
+  }));
+  const getProvider = async (): Promise<TmdbEnrichmentProviderLike> => ({
+    getMovieEnrichment,
+    getTvEnrichment: vi.fn(),
+    getTvSeasonEnrichment: vi.fn(),
+  });
+  const ac = new AbortController();
+  const backfillPromise = coordinator.ensureOne({
+    repository: repo, getProvider, target, requireGenreIds: true, signal: ac.signal, nowMs: 1000,
+  });
+  // Let backfill start the shared in-flight fetch before the interactive caller joins.
+  await Promise.resolve();
+  await Promise.resolve();
+  const interactivePromise = coordinator.ensureOne({
+    repository: repo, getProvider, target, nowMs: 1000,
+  });
+  ac.abort();
+  expect(await backfillPromise).toBeNull();
+  expect(coordinator.isInCooldown(target, 1000)).toBe(false);
+
+  resolveFetch({ genres: ["动画"], genreIds: [16], studios: [], people: [] });
+  const interactive = await interactivePromise;
+  expect(interactive?.titleData?.genreIds).toEqual([16]);
+  expect((await repo.getTmdbEnrichment(target))?.titleData?.genreIds).toEqual([16]);
+  expect(getMovieEnrichment).toHaveBeenCalledTimes(1);
+  expect(coordinator.isInCooldown(target, 1000)).toBe(false);
+});
+
+it("reports hasMore=false in backfillTrackedTitleGenres when remaining targets are in cooldown or no provider exists", async () => {
+  const folder = await makeTempDir();
+  const repo = createSqliteWorkflowRepository({ path: path.join(folder, "backfill-hasmore.db") });
+  const accountId = DEFAULT_ACCOUNT_ID;
+  await repo.saveWorkflowRunSnapshot({
+    accountId,
+    title: { id: "tmdb_movie_10", tmdbId: 10, type: "movie", title: "A", originalTitle: "A", year: 2025, aliases: [] },
+    season: { id: "tmdb_movie_10_s1", mediaTitleId: "tmdb_movie_10", seasonNumber: 1, status: "completed", qualityPreference: "4K", storageDirectoryId: "d", totalEpisodes: 1, latestAiredEpisode: 1, latestAiredSource: "metadata" },
+    workflowRun: { id: "run_10", trackedSeasonId: "tmdb_movie_10_s1", kind: "movie_init", status: "succeeded", startedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", auditEvents: [] },
+    episodes: [], resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+  });
+  const coordinator = new TmdbEnrichmentCoordinator();
+  const nowMs = Date.parse("2026-12-20T00:00:00Z");
+
+  // No provider configured -> hasMore must be false so the worker does not spin every 2 minutes.
+  expect(await backfillTrackedTitleGenres({
+    repository: repo, accountId, coordinator, nowMs, getProvider: async () => null,
+  })).toEqual({ filled: 0, attempted: 0, hasMore: false });
+
+  // Single target in cooldown -> hasMore must be false.
+  coordinator.deferTarget({ tmdbKind: "movie", tmdbId: 10, seasonNumber: 0 }, nowMs + 60_000);
+  expect(await backfillTrackedTitleGenres({
+    repository: repo, accountId, coordinator, nowMs, getProvider: async () => ({
+      getMovieEnrichment: vi.fn(), getTvEnrichment: vi.fn(), getTvSeasonEnrichment: vi.fn(),
+    }),
+  })).toEqual({ filled: 0, attempted: 0, hasMore: false });
+
+  // One cached hit + one uncached miss with no provider -> fills the cached item and returns hasMore=false.
+  await repo.saveWorkflowRunSnapshot({
+    accountId,
+    title: { id: "tmdb_movie_11", tmdbId: 11, type: "movie", title: "B", originalTitle: "B", year: 2025, aliases: [] },
+    season: { id: "tmdb_movie_11_s1", mediaTitleId: "tmdb_movie_11", seasonNumber: 1, status: "completed", qualityPreference: "4K", storageDirectoryId: "d", totalEpisodes: 1, latestAiredEpisode: 1, latestAiredSource: "metadata" },
+    workflowRun: { id: "run_11", trackedSeasonId: "tmdb_movie_11_s1", kind: "movie_init", status: "succeeded", startedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", auditEvents: [] },
+    episodes: [], resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+  });
+  await repo.upsertTmdbEnrichment({
+    tmdbKind: "movie", tmdbId: 11, seasonNumber: 0, fetchedAt: "2026-01-01T00:00:00.000Z",
+    titleData: { genres: ["动画"], genreIds: [16], studios: [], people: [] },
+  });
+  const freshCoordinator = new TmdbEnrichmentCoordinator();
+  expect(await backfillTrackedTitleGenres({
+    repository: repo, accountId, coordinator: freshCoordinator, nowMs, getProvider: async () => null,
+  })).toEqual({ filled: 1, attempted: 1, hasMore: false });
+});
+
+it("passes stopOnRateLimit during warmLibraryTmdbEnrichment so HTTP 429 preserves Retry-After without hopping accesses", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  await repo.saveWorkflowRunSnapshot({
+    accountId: DEFAULT_ACCOUNT_ID,
+    title: { id: "tmdb_movie_90", tmdbId: 90, type: "movie", title: "Limit", originalTitle: "Limit", year: 2025, aliases: [] },
+    season: { id: "tmdb_movie_90_s1", mediaTitleId: "tmdb_movie_90", seasonNumber: 1, status: "completed", qualityPreference: "4K", storageDirectoryId: "d", totalEpisodes: 1, latestAiredEpisode: 1, latestAiredSource: "metadata" },
+    workflowRun: { id: "run_90", trackedSeasonId: "tmdb_movie_90_s1", kind: "movie_init", status: "succeeded", startedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", auditEvents: [] },
+    episodes: [], resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+  });
+  const calls: string[] = [];
+  const coordinator = new TmdbEnrichmentCoordinator();
+  const nowMs = Date.parse("2026-12-20T00:00:00Z");
+  const provider = new TmdbMetadataProvider({
+    accesses: [{ baseURL: "https://one.example" }, { baseURL: "https://two.example" }],
+    fetchJson: async (url) => {
+      calls.push(url);
+      throw new TmdbHttpError("limited", 429, "90");
+    },
+  });
+  const res = await warmLibraryTmdbEnrichment({
+    repository: repo, coordinator, nowMs, getProvider: async () => provider,
+  });
+  expect(res.failed).toBe(1);
+  expect(calls).toHaveLength(1);
+  expect(coordinator.rateLimited(nowMs + 89_999)).toBe(true);
+  expect(coordinator.rateLimited(nowMs + 90_000)).toBe(false);
+});
+
+it("ensureTargetsWithinBudget returns false when no provider is configured and true while a fetch remains in flight", async () => {
+  const repo = new InMemoryWorkflowRepository();
+  const coordinator = new TmdbEnrichmentCoordinator();
+  const target = { tmdbKind: "movie" as const, tmdbId: 88, seasonNumber: 0 as const };
+
+  expect(await coordinator.ensureTargetsWithinBudget({
+    repository: repo, targets: [target], timeoutMs: 100, getProvider: async () => null,
+  })).toBe(false);
+
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pending = coordinator.ensureTargetsWithinBudget({
+    repository: repo, targets: [target], timeoutMs: 20,
+    getProvider: async () => ({
+      getMovieEnrichment: async () => { await gate; return { genres: [], studios: [], people: [] }; },
+      getTvEnrichment: vi.fn(),
+      getTvSeasonEnrichment: vi.fn(),
+    }),
+  });
+  expect(await pending).toBe(true);
+  expect(coordinator.hasInFlight(target)).toBe(true);
+  release();
+  await vi.waitFor(() => expect(coordinator.hasInFlight(target)).toBe(false));
 });

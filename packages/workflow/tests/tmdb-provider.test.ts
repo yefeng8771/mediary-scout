@@ -3,6 +3,7 @@ import {
   createTmdbMetadataProvider,
   createTmdbSearchProvider,
   prepareMovieTarget,
+  prepareSeriesTarget,
   prepareTrackingTarget,
   TmdbMetadataProvider,
   TmdbHttpError,
@@ -245,7 +246,8 @@ describe("TmdbMetadataProvider", () => {
     });
 
     for (const [now, latestAiredEpisode] of [
-      ["2026-09-30T22:00:00Z", 0],
+      ["2026-09-30T15:59:59Z", 0],
+      ["2026-09-30T22:00:00Z", 1],
       ["2026-10-01T22:00:00Z", 1],
       ["2026-10-08T22:00:00Z", 2],
       ["2027-01-01T00:00:00Z", 14],
@@ -526,7 +528,7 @@ describe("TmdbMetadataProvider", () => {
     expect(target.season.totalEpisodes).toBe(12);
   });
 
-  it("uses the UTC calendar date at the day boundary", async () => {
+  it("uses the Shanghai calendar date at the day boundary", async () => {
     const provider = new TmdbMetadataProvider({
       readToken: "token",
       fetchJson: async (url) => {
@@ -557,7 +559,7 @@ describe("TmdbMetadataProvider", () => {
       seasonNumber: 1,
       qualityPreference: "4K",
       metadataProvider: provider,
-      now: new Date("2026-10-01T23:59:59Z"),
+      now: new Date("2026-10-01T15:59:59Z"),
     });
     const atMidnight = await prepareTrackingTarget({
       tmdbId: 99,
@@ -565,14 +567,14 @@ describe("TmdbMetadataProvider", () => {
       seasonNumber: 1,
       qualityPreference: "4K",
       metadataProvider: provider,
-      now: new Date("2026-10-02T00:00:00Z"),
+      now: new Date("2026-10-01T16:00:00Z"),
     });
 
     expect(beforeMidnight.season.latestAiredEpisode).toBe(0);
     expect(atMidnight.season.latestAiredEpisode).toBe(1);
   });
 
-  it("keeps TMDB's season-local last_episode_to_air as the main path", async () => {
+  it("uses dated episodes newer than a lagging last_episode_to_air", async () => {
     const provider = new TmdbMetadataProvider({
       readToken: "token",
       fetchJson: async (url) => {
@@ -615,7 +617,12 @@ describe("TmdbMetadataProvider", () => {
       now: new Date("2026-02-01T00:00:00Z"),
     });
 
-    expect(target.season.latestAiredEpisode).toBe(3);
+    const postponed = await prepareTrackingTarget({
+      tmdbId: 100, mediaType: "tv", seasonNumber: 1, qualityPreference: "4K", metadataProvider: provider,
+      now: new Date("2026-01-10T00:00:00Z"),
+    });
+    expect(postponed.season.latestAiredEpisode).toBe(2);
+    expect(target.season.latestAiredEpisode).toBe(5);
     expect(target.season.totalEpisodes).toBe(5);
   });
 });
@@ -811,6 +818,10 @@ describe("TmdbSearchProvider", () => {
 
     expect(target.title.type).toBe("anime");
     expect(target.title.id).toBe("tmdb_tv_240411");
+    expect(target.title.genres).toEqual([16, 10765]);
+    expect((await provider.getTvEnrichment(240411)).genreIds).toEqual([16, 10765]);
+    const series = await prepareSeriesTarget({ tmdbId: 240411, qualityPreference: "4K", metadataProvider: provider });
+    expect(series.title).toMatchObject({ type: "anime", genres: [16, 10765] });
   });
 
   it("prepares a movie target and keeps a Japanese animated film as a movie (a film is a film)", async () => {
@@ -836,6 +847,8 @@ describe("TmdbSearchProvider", () => {
 
     const target = await prepareMovieTarget({ tmdbId: 129, qualityPreference: "4K", metadataProvider: provider });
     expect(target.title.id).toBe("tmdb_movie_129");
+    expect(target.title.genres).toEqual([16]);
+    expect(await provider.getMovieEnrichment(129)).toMatchObject({ genres: ["动画"], genreIds: [16] });
     expect(target.title.type).toBe("movie"); // an animated film stays a movie — 电影 shelf + movie agent
 
     expect(target.title.year).toBe(2001);
@@ -857,6 +870,21 @@ const movieJson = (id: number) => ({
   backdrop_path: null,
   genres: [],
   origin_country: [],
+});
+
+it.each([
+  { genres: [{ id: 18 }, { id: 35 }, { id: 18 }], expected: [18, 35] },
+  { genres: [], expected: [] }, { genres: undefined, expected: undefined },
+  { genres: [{ id: 18 }, { id: "16" }], expected: undefined },
+])("keeps TV genre evidence intact: $genres", async ({ genres, expected }) => {
+  const provider = new TmdbMetadataProvider({ readToken: "test", fetchJson: async () => ({
+    id: 42, name: "Show", original_name: "Show", genres, first_air_date: "2020-01-01",
+    seasons: [{ season_number: 1, episode_count: 2 }], last_episode_to_air: { season_number: 1, episode_number: 1 },
+  }) });
+  const series = await prepareSeriesTarget({ tmdbId: 42, qualityPreference: "4K", metadataProvider: provider });
+  expect(series.title.type).toBe("tv");
+  expect(series.title.genres).toEqual(expected);
+  expect((await provider.getTvEnrichment(42)).genreIds).toEqual(expected);
 });
 
 describe("TmdbMetadataProvider multi-access fallback", () => {
@@ -894,6 +922,29 @@ describe("TmdbMetadataProvider multi-access fallback", () => {
     expect(details.id).toBe(278);
     expect(calls).toHaveLength(2);
     expect(calls[1]).toContain("https://proxy.example/movie/278");
+  });
+
+  it("stops immediately on HTTP 429 with stopOnRateLimit across all three enrichment methods without needing a signal", async () => {
+    for (const kind of ["movie", "tv", "season"] as const) {
+      const calls: string[] = [];
+      const provider = new TmdbMetadataProvider({
+        accesses: [
+          { baseURL: "https://one.example" },
+          { baseURL: "https://two.example" },
+        ],
+        fetchJson: async (url) => {
+          calls.push(url);
+          throw new TmdbHttpError("Too Many Requests", 429, "120");
+        },
+      });
+      const call = kind === "movie"
+        ? provider.getMovieEnrichment(550, { stopOnRateLimit: true })
+        : kind === "tv"
+          ? provider.getTvEnrichment(1396, { stopOnRateLimit: true })
+          : provider.getTvSeasonEnrichment(1396, 1, { stopOnRateLimit: true });
+      await expect(call).rejects.toMatchObject({ name: "TmdbHttpError", status: 429, retryAfter: "120" });
+      expect(calls).toHaveLength(1);
+    }
   });
 
   it("throws when every access fails", async () => {

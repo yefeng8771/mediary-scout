@@ -1,25 +1,11 @@
-/**
- * User-facing error mapping for the acquisition agent's LLM layer.
- *
- * The live acquisition agent is truly BYO (issue #49): it drives an
- * OpenAI-compatible model the self-hoster configures (Settings → AI 模型 / env).
- * There is no built-in author endpoint, so a real auth failure at runtime is a
- * problem with the user's OWN key/permissions — which previously surfaced verbatim
- * as a raw HTTP 401 ("Unauthorized") in the failure notification with zero
- * guidance.
- *
- * `describeAgentRunError` maps an LLM auth/401 failure onto an actionable,
- * provider-agnostic Chinese message; every other error passes through unchanged so
- * "no coverage" / transfer failures read exactly as before. It does NOT touch
- * the original error — logs keep the raw detail.
- */
-
-// 状态码提取与退避闸门（isTransientAcquisitionError）共用：AI SDK 的
-// statusCode 与 fetch 封装的 responseStatus 都认 —— 免费档 headline 判定与
-// transient 重试判定对同一个错误形状看到同一个状态码（Copilot r3 C）。
-// r6 M 起 nodeCarriesHttpStatusShape 也从这里来：门控（isLlmHttpStatusError）
-// 与被门控的 transient 状态类判定共用同一形态实现，不再各写一份。
-import { extractHttpStatus, nodeCarriesHttpStatusShape } from "./acquisition-v2/transient-error.js";
+import {
+  extractHttpStatus,
+  nodeCarriesHttpStatusShape,
+  normalizedErrorText,
+  RATE_LIMIT_TEXT_PATTERNS as LLM_RATE_LIMIT_PATTERNS,
+  reportedHttpStatus,
+  SERVER_ERROR_TEXT_PATTERNS,
+} from "./acquisition-v2/transient-error.js";
 
 /**
  * The model's own content moderation cut the reply before anything was transferred.
@@ -37,7 +23,7 @@ import { extractHttpStatus, nodeCarriesHttpStatusShape } from "./acquisition-v2/
 export class AgentContentFilterError extends Error {
   constructor() {
     super(
-      "AI 模型的内容审查中断了回答(content-filter),本次还没有转存任何资源 —— 这不是没有资源。可以稍后重试,或到 设置 → AI 模型 换一个审查较宽松的模型渠道。",
+      "AI 模型的内容审查中断了回答(content-filter),本次还没有转存任何资源 —— 这不是没有资源。可以稍后重试；主机用户可到 设置 → 影伴与模型 → 模型中心 换一个审查较宽松的模型渠道，成员请联系影院主机。",
     );
     this.name = "AgentContentFilterError";
   }
@@ -45,7 +31,7 @@ export class AgentContentFilterError extends Error {
 
 /** The actionable, model-agnostic message shown when the agent's LLM call fails auth. */
 export const LLM_AUTH_GUIDANCE =
-  "AI 模型鉴权失败(401):请到 设置 → AI 模型 检查 API Key 是否有效、模型是否有权限(任意 OpenAI 兼容服务,自带 key)。";
+  "AI 模型鉴权失败（401）：主机用户请到「设置 → 影伴与模型 → 模型中心」检查密钥是否有效、模型是否有权限；成员请联系影院主机。";
 
 /**
  * Shown when the agent's LLM calls exhaust the AI SDK's retries on 429.
@@ -59,7 +45,7 @@ export const LLM_AUTH_GUIDANCE =
  * 换一个额度充足的模型渠道或稍后重试。所以这条指引必须明确「与网盘和本程序无关」。
  */
 export const LLM_RATE_LIMIT_GUIDANCE =
-  "AI 模型被限流(429):你配置的模型渠道正在限流或额度已用尽 —— 与网盘和本程序无关。请稍后重试,或到 设置 → AI 模型 换一个额度充足的渠道(免费额度的模型很容易触发)。";
+  "AI 模型请求被限流（429），不是网盘故障。请稍后重试或降低同时处理数；若反复出现，主机用户请到 设置 → 影伴与模型 → 模型中心 检查模型渠道的额度，成员请联系影院主机。";
 
 // LLM-SPECIFIC auth markers (case-insensitive). Deliberately NOT the bare numeric
 // "401"/"403" substrings — those over-match netdisk (brand) auth errors whose
@@ -73,20 +59,6 @@ const LLM_AUTH_PATTERNS = [
   "invalid_api_key",
   "incorrect api key",
   "authentication",
-];
-
-// LLM rate-limit markers (case-insensitive). Same discipline as LLM_AUTH_PATTERNS:
-// no bare "429" substring — a netdisk message can carry that number and would be
-// misreported as an AI-模型 problem. These are what OpenAI-compatible endpoints
-// (and the AI SDK's RetryError wrapper) actually say when throttled.
-const LLM_RATE_LIMIT_PATTERNS = [
-  "too many requests",
-  "rate limit",
-  "rate_limit",
-  "quota exceeded",
-  "resource_exhausted",
-  "requests per minute",
-  "insufficient_quota",
 ];
 
 // Netdisk (storage brand) auth errors are a TOKEN problem with the user's drive,
@@ -103,9 +75,12 @@ const LLM_RATE_LIMIT_PATTERNS = [
 //     (例如 "转存失败: Too Many Requests"),只匹配英文 429 文案会把它误判成
 //     「换 LLM 渠道」,把用户引向完全错误的方向(与 BRAND_AUTH_MARKERS 同款教训)。
 const BRAND_RATE_LIMIT_MARKERS = [
-  "频繁",
+  // Do not use bare「频繁」: LLMs also report「访问过于频繁」without a drive marker.
+  "请求过于频繁",
+  "访问频繁",
   "访问过快",
   "操作过于频繁",
+  "网盘",
   "转存",
   "transfer_failed",
   "transfer failed",
@@ -135,21 +110,13 @@ const BRAND_AUTH_MARKERS = [
   "pan123autherror",
 ];
 
-function messageOf(error: unknown): string {
-  if (error instanceof Error) {
-    return `${error.name} ${error.message}`.toLowerCase();
+function hasNonLlmUpstreamCause(error: unknown): boolean {
+  let node = error;
+  for (let depth = 0; node != null && depth <= 5; depth++) {
+    if (isNonLlmUpstreamError(node)) return true;
+    node = (node as { cause?: unknown }).cause;
   }
-  if (typeof error === "string") {
-    return error.toLowerCase();
-  }
-  return "";
-}
-
-/** True if this error (one node, name+message) is a netdisk brand auth error —
- *  which must NEVER be reported as an AI-模型 auth failure. */
-function isBrandAuthError(error: unknown): boolean {
-  const msg = messageOf(error);
-  return BRAND_AUTH_MARKERS.some((marker) => msg.includes(marker));
+  return false;
 }
 
 /**
@@ -164,14 +131,14 @@ export function isLlmAuthError(error: unknown, depth = 0): boolean {
     return false;
   }
   // A brand auth error anywhere short-circuits: NOT an LLM-auth error.
-  if (isBrandAuthError(error)) {
+  if (hasNonLlmUpstreamCause(error)) {
     return false;
   }
   const status = extractHttpStatus(error);
   if (status === 401 || status === 403) {
     return true;
   }
-  const msg = messageOf(error);
+  const msg = normalizedErrorText(error);
   if (LLM_AUTH_PATTERNS.some((pattern) => msg.includes(pattern))) {
     return true;
   }
@@ -179,20 +146,10 @@ export function isLlmAuthError(error: unknown, depth = 0): boolean {
   return cause === undefined ? false : isLlmAuthError(cause, depth + 1);
 }
 
-/** True if this error is a netdisk brand error (auth OR rate limit) — those must
- *  never be reported as an AI-模型 problem. */
-function isBrandError(error: unknown): boolean {
-  const msg = messageOf(error);
-  return (
-    BRAND_AUTH_MARKERS.some((marker) => msg.includes(marker)) ||
-    BRAND_RATE_LIMIT_MARKERS.some((marker) => msg.includes(marker))
-  );
-}
-
 /**
  * True if `error` (or anything in its `cause` chain — the AI SDK wraps the real
- * error) is an LLM rate-limit failure: a 429 statusCode, or a message matching a
- * throttling marker (including the AI SDK's own "Failed after N attempts. Last
+ * error) is an LLM rate-limit failure: a structured or explicitly reported 429,
+ * or a throttling phrase (including the AI SDK's own "Failed after N attempts. Last
  * error: Too Many Requests"). A netdisk (brand) error short-circuits to false —
  * even with a 429 statusCode — so a drive throttle is never mislabeled an
  * AI-模型 problem. Recursion-bounded.
@@ -201,14 +158,14 @@ export function isLlmRateLimitError(error: unknown, depth = 0): boolean {
   if (error === null || error === undefined || depth > 5) {
     return false;
   }
-  // A netdisk error anywhere short-circuits: NOT an LLM rate-limit error.
-  if (isBrandError(error)) {
+  // Check upstream markers even when the wrapper carries its own status code.
+  if (hasNonLlmUpstreamCause(error)) {
     return false;
   }
-  if (extractHttpStatus(error) === 429) {
+  if (reportedHttpStatus(error) === 429) {
     return true;
   }
-  const msg = messageOf(error);
+  const msg = normalizedErrorText(error);
   if (LLM_RATE_LIMIT_PATTERNS.some((pattern) => msg.includes(pattern))) {
     return true;
   }
@@ -216,19 +173,21 @@ export function isLlmRateLimitError(error: unknown, depth = 0): boolean {
   return cause === undefined ? false : isLlmRateLimitError(cause, depth + 1);
 }
 
-// 搜索源（非 LLM 的 HTTP 上游）：PanSou/Prowlarr 的报错前缀。免费档失败文案要
+// 搜索源（非 LLM 的 HTTP 上游）：connector/Prowlarr 的报错前缀。免费档失败文案要
 // 点名 Kilo，把搜索源的 4xx/5xx 说成「Kilo 池不可用」会把用户引向完全错误的
 // 方向 —— 与 BRAND_*_MARKERS 同款短路教训。
-const NON_LLM_UPSTREAM_MARKERS = ["pansou", "prowlarr"];
+const NON_LLM_UPSTREAM_MARKERS = [
+  ...BRAND_AUTH_MARKERS, ...BRAND_RATE_LIMIT_MARKERS,
+  "prowlarr", "resource_source_fault:", "connector_", "discoveryendpointerror",
+  "source_bad_response", "source_request_error", "sourceprotocolerror", "sourcerequesterror", "tmdbhttperror",
+];
 
-/** True if this error (one node, name+message) is a NON-LLM upstream error — a
- *  netdisk brand error OR a search-source (PanSou/Prowlarr) error. Such errors
- *  must never be reported as an AI-模型 problem. */
+/** Brand and source markers short-circuit LLM classification on any cause-chain node. */
 function isNonLlmUpstreamError(error: unknown): boolean {
-  if (isBrandError(error)) {
-    return true;
-  }
-  const msg = messageOf(error);
+  // A worker boundary can serialize a drive/source error into an ordinary object.
+  const details = error as { code?: unknown; errorCode?: unknown } | null;
+  const msg = [normalizedErrorText(error), details?.code, details?.errorCode]
+    .filter((value): value is string => typeof value === "string").join(" ").toLowerCase();
   return NON_LLM_UPSTREAM_MARKERS.some((marker) => msg.includes(marker));
 }
 
@@ -255,10 +214,10 @@ export function isLlmModelGoneError(error: unknown, depth = 0): boolean {
   if (error === null || error === undefined || depth > 5) {
     return false;
   }
-  if (isNonLlmUpstreamError(error)) {
+  if (hasNonLlmUpstreamCause(error)) {
     return false;
   }
-  const msg = messageOf(error);
+  const msg = normalizedErrorText(error);
   if (MODEL_GONE_PATTERNS.some((pattern) => msg.includes(pattern))) {
     return true;
   }
@@ -266,33 +225,25 @@ export function isLlmModelGoneError(error: unknown, depth = 0): boolean {
   return cause === undefined ? false : isLlmModelGoneError(cause, depth + 1);
 }
 
-// LLM gateway 5xx phrases (case-insensitive, via messageOf). Paired with the
-// statusCode 500-599 range on APICallError-shaped nodes.
-const LLM_SERVER_ERROR_PATTERNS = [
-  "internal server error",
-  "bad gateway",
-  "service unavailable",
-];
-
 /**
  * True if `error` (or anything in its `cause` chain) is an LLM gateway server
  * fluctuation: a 5xx statusCode, or a standard 5xx phrase in the message. Used
  * ONLY to pick the free-tier「Kilo 公共免费池暂时不可用」failure copy; a non-LLM
- * upstream (netdisk / PanSou / Prowlarr) short-circuits to false. Recursion-bounded.
+ * upstream (netdisk / connector / Prowlarr) short-circuits to false. Recursion-bounded.
  */
 export function isLlmServerError(error: unknown, depth = 0): boolean {
   if (error === null || error === undefined || depth > 5) {
     return false;
   }
-  if (isNonLlmUpstreamError(error)) {
+  if (hasNonLlmUpstreamCause(error)) {
     return false;
   }
-  const status = extractHttpStatus(error);
+  const status = reportedHttpStatus(error);
   if (status !== null && status >= 500 && status <= 599) {
     return true;
   }
-  const msg = messageOf(error);
-  if (LLM_SERVER_ERROR_PATTERNS.some((pattern) => msg.includes(pattern))) {
+  const msg = normalizedErrorText(error);
+  if (SERVER_ERROR_TEXT_PATTERNS.some((pattern) => msg.includes(pattern))) {
     return true;
   }
   const cause = (error as { cause?: unknown }).cause;
@@ -302,23 +253,21 @@ export function isLlmServerError(error: unknown, depth = 0): boolean {
 /**
  * True if `error` (or anything in its `cause` chain) carries the HTTP-status
  * SHAPE the gated transient layer actually matches — including the message-only
- * forms the isLlm* phrase classifiers deliberately miss ("Request failed with
- * status code 429", "HTTP 520 from gateway"): a bare 429 substring, a standalone
- * 5xx token, or a numeric statusCode/responseStatus in the transient range.
+ * forms SDK/gateway wrappers may return without a numeric field.
  * The shape check delegates to transient-error's nodeCarriesHttpStatusShape
  * (single source of truth), so the gate can never be narrower than the gated
  * capability again (Copilot r6 M).
  *
- * A non-LLM upstream (netdisk brand / PanSou / Prowlarr) short-circuits to
- * false on any chain node — a drive's or search source's 5xx does not enter
- * the free pool's 1/5/15 backoff just because it carries a status token.
+ * A non-LLM upstream (netdisk brand / connector / Prowlarr) short-circuits to
+ * false on any chain node — a drive's or search source's 5xx never enables
+ * LLM backoff just because it carries a status token.
  * Recursion-bounded.
  */
 export function isLlmHttpStatusError(error: unknown, depth = 0): boolean {
   if (error === null || error === undefined || depth > 5) {
     return false;
   }
-  if (isNonLlmUpstreamError(error)) {
+  if (hasNonLlmUpstreamCause(error)) {
     return false;
   }
   if (nodeCarriesHttpStatusShape(error)) {

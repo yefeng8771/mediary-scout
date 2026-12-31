@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { InMemoryWorkflowRepository, FREE_LLM_PRESET, isFreeLlmPreset } from "@media-track/workflow";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { InMemoryWorkflowRepository, FREE_LLM_PRESET, clearModelCatalogCache, isFreeLlmPreset } from "@media-track/workflow";
 
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
@@ -13,6 +13,8 @@ describe("restoreFreeLlmAction", () => {
 
   beforeEach(async () => {
     delete process.env.MEDIA_TRACK_DEMO_MODE;
+    clearModelCatalogCache();
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline test"));
     repo = new InMemoryWorkflowRepository();
     vi.resetModules();
     vi.doMock("../lib/workflow-runtime", async () => {
@@ -27,6 +29,11 @@ describe("restoreFreeLlmAction", () => {
     runtime = await import("../lib/workflow-runtime");
   });
 
+  afterEach(() => {
+    vi.restoreAllMocks();
+    clearModelCatalogCache();
+  });
+
   it("把出厂预设写进本账号 settings（baseURL 已 normalize），已存 API Key 原样保留", async () => {
     await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
     await repo.setAccountSetting(accountId, "llm_model_id", "deepseek-chat");
@@ -35,7 +42,7 @@ describe("restoreFreeLlmAction", () => {
     expect(await actions.restoreFreeLlmAction()).toEqual({ success: true });
 
     expect(await repo.getAccountSetting(accountId, "llm_base_url")).toBe(FREE_LLM_PRESET.baseURL);
-    expect(await repo.getAccountSetting(accountId, "llm_model_id")).toBe(FREE_LLM_PRESET.modelId);
+    expect(await repo.getAccountSetting(accountId, "llm_model_id")).toBe("kilo-auto/free");
     // blank-keep 语义：免费池无 key 直连用不到它；用户再换回自己的服务时 key 还在。
     expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("sk-keep-me");
   });
@@ -82,6 +89,26 @@ describe("restoreFreeLlmAction", () => {
     consoleError.mockRestore();
   });
 
+  it("does not forward the previous provider's key during the two-write Kilo restore", async () => {
+    const previousModel = "vendor/old-model";
+    await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
+    await repo.setAccountSetting(accountId, "llm_model_id", previousModel);
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-old-provider");
+
+    const scoped = runtime.getAccountScopedSettings(accountId, repo);
+    const write = repo.setAccountSetting.bind(repo);
+    let duringRestore: Awaited<ReturnType<typeof runtime.resolveAgentModelConfig>> | undefined;
+    vi.spyOn(repo, "setAccountSetting").mockImplementation(async (id, key, value) => {
+      await write(id, key, value);
+      if (key === "llm_base_url") {
+        duringRestore = await runtime.resolveAgentModelConfig(scoped, {} as NodeJS.ProcessEnv);
+      }
+    });
+
+    expect(await actions.restoreFreeLlmAction()).toEqual({ success: true });
+    expect(duringRestore).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId: previousModel, source: "db" });
+  });
+
   it("只写当前账号的行，别的账号配置不受影响", async () => {
     await repo.setAccountSetting("acct_other", "llm_base_url", "https://api.deepseek.com");
     await repo.setAccountSetting("acct_other", "llm_model_id", "deepseek-chat");
@@ -91,6 +118,28 @@ describe("restoreFreeLlmAction", () => {
     expect(await repo.getAccountSetting(accountId, "llm_base_url")).toBe(FREE_LLM_PRESET.baseURL);
     expect(await repo.getAccountSetting("acct_other", "llm_base_url")).toBe("https://api.deepseek.com");
     expect(await repo.getAccountSetting("acct_other", "llm_model_id")).toBe("deepseek-chat");
+  });
+
+  it("未登录调用（requireAuthenticatedAccountId 抛错）时拒绝写库", async () => {
+    vi.resetModules();
+    vi.doMock("../lib/workflow-runtime", async () => {
+      const actual = await vi.importActual<typeof import("../lib/workflow-runtime")>("../lib/workflow-runtime");
+      return {
+        ...actual,
+        getWorkflowRepository: () => repo,
+        requireAuthenticatedAccountId: async () => {
+          throw new actual.UnauthenticatedAccountError();
+        },
+      };
+    });
+    const unauthActions = await import("./actions");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await unauthActions.restoreFreeLlmAction()).toEqual({
+      success: false,
+      message: "换回失败，请稍后重试",
+    });
+    expect(await repo.getAccountSetting("acct_unauthenticated", "llm_base_url")).toBeNull();
+    consoleError.mockRestore();
   });
 });
 
@@ -104,10 +153,13 @@ describe("saveLlmConfigAction 清空地址保存即恢复默认", () => {
   let repo: InMemoryWorkflowRepository;
   let actions: typeof import("./actions");
   let runtime: typeof import("../lib/workflow-runtime");
+  let endpointGuard: typeof import("../lib/llm-endpoint-guard");
   const accountId = "acct_default";
 
   beforeEach(async () => {
     delete process.env.MEDIA_TRACK_DEMO_MODE;
+    clearModelCatalogCache();
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline test"));
     repo = new InMemoryWorkflowRepository();
     vi.resetModules();
     vi.doMock("../lib/workflow-runtime", async () => {
@@ -118,8 +170,18 @@ describe("saveLlmConfigAction 清空地址保存即恢复默认", () => {
         getCurrentAccountId: async () => accountId,
       };
     });
+    endpointGuard = await import("../lib/llm-endpoint-guard");
+    endpointGuard.setLlmEndpointTestHooksForTests({
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
     actions = await import("./actions");
     runtime = await import("../lib/workflow-runtime");
+  });
+
+  afterEach(() => {
+    endpointGuard?.setLlmEndpointTestHooksForTests(null);
+    vi.restoreAllMocks();
+    clearModelCatalogCache();
   });
 
   // 与设置页同一读法：account-scoped facade + 显式空 env（不掺本进程环境变量）。
@@ -165,5 +227,188 @@ describe("saveLlmConfigAction 清空地址保存即恢复默认", () => {
 
     expect(await repo.getAccountSetting(accountId, "llm_base_url")).toBe("https://api.deepseek.com/v1");
     expect(await repo.getAccountSetting(accountId, "llm_model_id")).toBe("deepseek-chat");
+  });
+
+  it("跨厂商切换不同 host 且留空 Key 保存时，必须清空旧厂商 LLM_API_KEY 并拦截 SSRF 地址", async () => {
+    await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
+    await repo.setAccountSetting(accountId, "llm_model_id", "deepseek-flash");
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-deepseek-private-key");
+
+    // SSRF metadata endpoint rejected cleanly
+    const ssrfRes = await actions.saveLlmConfigAction({
+      baseURL: "http://169.254.169.254/latest/meta-data",
+      modelId: "deepseek-flash",
+      apiKey: "",
+    });
+    expect(ssrfRes.success).toBe(false);
+    expect(await repo.getAccountSetting(accountId, "llm_base_url")).toBe("https://api.deepseek.com/v1");
+
+    // Switching to another host with blank apiKey MUST clear the old DeepSeek key!
+    const switchRes = await actions.saveLlmConfigAction({
+      baseURL: "http://127.0.0.1:11434/v1",
+      modelId: "qwen3.8-flash",
+      apiKey: "",
+    });
+    expect(switchRes.success).toBe(true);
+    expect(await repo.getAccountSetting(accountId, "llm_base_url")).toBe("http://127.0.0.1:11434/v1");
+    expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
+
+    // Also covers: DeepSeek key preserved after clearing baseURL back to free fallback -> switching to a new host with blank key MUST clear the leftover key!
+    await repo.setAccountSetting(accountId, "llm_base_url", "");
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-leftover-from-earlier-byo");
+    const afterEmptySwitch = await actions.saveLlmConfigAction({
+      baseURL: "https://relay.example.com/v1",
+      modelId: "deepseek-flash",
+      apiKey: "",
+    });
+    expect(afterEmptySwitch.success).toBe(true);
+    expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
+
+    // Clearing BYO baseURL to "" also wipes the BYO key so it cannot attach to an env baseURL host
+    await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-byo-clear-me");
+    expect(
+      await actions.saveLlmConfigAction({ baseURL: "", modelId: "deepseek-flash", apiKey: "" }),
+    ).toEqual({ success: true });
+    expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
+
+    // Even after restoreFreeLlmAction() (previousBaseURL === FREE_LLM_PRESET.baseURL with leftover BYO key),
+    // clearing baseURL to "" MUST wipe the leftover BYO key so it cannot leak to env AGENT_MODEL_BASE_URL!
+    await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-byo-after-restore-clear");
+    expect(await actions.restoreFreeLlmAction()).toEqual({ success: true });
+    expect(
+      await actions.saveLlmConfigAction({ baseURL: "", modelId: FREE_LLM_PRESET.modelId, apiKey: "" }),
+    ).toEqual({ success: true });
+    expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
+  });
+
+  it("requires a freshly submitted Kilo key before saving a paid model and keeps the existing config on rejection", async () => {
+    await repo.setAccountSetting(accountId, "llm_base_url", FREE_LLM_PRESET.baseURL);
+    await repo.setAccountSetting(accountId, "llm_model_id", "reflection/beam-free");
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-leftover-byo");
+    const paidModel = { baseURL: `${FREE_LLM_PRESET.baseURL}/`, modelId: " amazon/ergo-1.0 " };
+
+    for (const keyInput of [{ apiKey: "   " }, { apiKey: "sk-new-kilo", clearApiKey: true }]) {
+      expect(await actions.saveLlmConfigAction({ ...paidModel, ...keyInput })).toEqual({
+        success: false,
+        message: expect.stringContaining("Kilo 免费池免 Key 仅支持免费模型"),
+      });
+      expect(await repo.getAccountSetting(accountId, "llm_model_id")).toBe("reflection/beam-free");
+      expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("sk-leftover-byo");
+    }
+
+    expect(await actions.saveLlmConfigAction({ ...paidModel, apiKey: "sk-new-kilo" })).toEqual({ success: true });
+    expect(await resolve()).toMatchObject({ modelId: "amazon/ergo-1.0", apiKey: "sk-new-kilo" });
+  });
+
+  it("keeps a Custom Kilo key for a free ID until the keyless tab is saved", async () => {
+    const kilo = { baseURL: FREE_LLM_PRESET.baseURL, modelId: "nvidia/nemotron-3.5-lightning:free" };
+    const apiKey = "sk-kilo-test";
+    expect(await actions.saveLlmConfigAction({ ...kilo, apiKey })).toEqual({ success: true });
+    expect(await resolve()).toEqual({ ...kilo, apiKey, source: "db" });
+
+    const paid = { ...kilo, modelId: "vendor/paid" };
+    expect(await actions.saveLlmConfigAction({ ...paid, apiKey: "" })).toEqual({ success: true });
+    expect(await resolve()).toEqual({ ...paid, apiKey, source: "db" });
+
+    expect(await actions.saveLlmConfigAction({ ...kilo, apiKey, keylessKilo: true })).toEqual({ success: true });
+    expect(await resolve()).toEqual({ ...kilo, source: "db" });
+    expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
+  });
+
+  it("saves the selected keyless Kilo model without carrying over the previous provider's key", async () => {
+    await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
+    await repo.setAccountSetting(accountId, "llm_model_id", "deepseek-flash");
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-byo-never-leak-to-kilo");
+    const modelId = "nvidia/nemotron-3-ultra-550b-a55b:free";
+    expect(await actions.saveLlmConfigAction({ baseURL: FREE_LLM_PRESET.baseURL, modelId, apiKey: "" }))
+      .toEqual({ success: true });
+    expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("");
+    expect(await resolve()).toEqual({ baseURL: FREE_LLM_PRESET.baseURL, modelId, source: "db" });
+  });
+
+  it("评估前置拦截：拒绝将不支持工具调用或上下文 <128K 的 block 模型写库，同时放行警告模型与免费兜底预设", async () => {
+    await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
+    await repo.setAccountSetting(accountId, "llm_model_id", "deepseek-flash");
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-existing-good-key");
+
+    // Block small-context model (gpt-3.5-turbo: 16K < 128K) BEFORE touching DB
+    const blockedSmallCtx = await actions.saveLlmConfigAction({
+      baseURL: "https://api.openai.com/v1",
+      modelId: "gpt-3.5-turbo",
+      apiKey: "sk-openai-bad",
+    });
+    expect(blockedSmallCtx.success).toBe(false);
+    expect(blockedSmallCtx.message).toContain("未通过能力门禁");
+    // Existing DB config must remain completely untouched
+    expect(await repo.getAccountSetting(accountId, "llm_base_url")).toBe("https://api.deepseek.com/v1");
+    expect(await repo.getAccountSetting(accountId, "llm_model_id")).toBe("deepseek-flash");
+    expect(await repo.getAccountSetting(accountId, "llm_api_key")).toBe("sk-existing-good-key");
+
+    // Block no-tools model (deepseek-r1: toolCall=false) BEFORE touching DB
+    const blockedNoTools = await actions.saveLlmConfigAction({
+      baseURL: "https://api.deepseek.com/v1",
+      modelId: "deepseek-r1",
+      apiKey: "sk-r1",
+    });
+    expect(blockedNoTools.success).toBe(false);
+    expect(blockedNoTools.message).toContain("不支持工具调用");
+    expect(await repo.getAccountSetting(accountId, "llm_model_id")).toBe("deepseek-flash");
+
+    // Outdated warning model (gpt-4o) is still saveable with explicit warning message
+    const warnOutdated = await actions.saveLlmConfigAction({
+      baseURL: "https://api.openai.com/v1",
+      modelId: "gpt-4o",
+      apiKey: "sk-openai-legacy",
+    });
+    expect(warnOutdated.success).toBe(true);
+    expect(warnOutdated.message).toContain("能力提示");
+    expect(await repo.getAccountSetting(accountId, "llm_model_id")).toBe("gpt-4o");
+
+    // Built-in FREE_LLM_PRESET is always allowed cleanly
+    const freeRes = await actions.saveLlmConfigAction({
+      baseURL: FREE_LLM_PRESET.baseURL,
+      modelId: FREE_LLM_PRESET.modelId,
+      apiKey: "",
+    });
+    expect(freeRes).toEqual({ success: true });
+    expect(await repo.getAccountSetting(accountId, "llm_model_id")).toBe(FREE_LLM_PRESET.modelId);
+  });
+
+  it("非原子顺序回落路径：切换域名并写入新 Key 时，先清旧 Key 再写新 baseURL 与新 Key", async () => {
+    await repo.setAccountSetting(accountId, "llm_base_url", "https://api.deepseek.com/v1");
+    await repo.setAccountSetting(accountId, "llm_model_id", "deepseek-flash");
+    await repo.setAccountSetting(accountId, "llm_api_key", "sk-old-deepseek");
+
+    const repoWithOptionalBatch = repo as {
+      setAccountSettingsBatch?: typeof repo.setAccountSettingsBatch | undefined;
+    };
+    const origBatch = repoWithOptionalBatch.setAccountSettingsBatch;
+    repoWithOptionalBatch.setAccountSettingsBatch = undefined;
+    const writes: Array<[string, string]> = [];
+    const origSet = repo.setAccountSetting.bind(repo);
+    repo.setAccountSetting = async (acct: string, key: string, value: string) => {
+      writes.push([key, value]);
+      return origSet(acct, key, value);
+    };
+    try {
+      const res = await actions.saveLlmConfigAction({
+        baseURL: "https://api.openai.com/v1",
+        modelId: "gpt-4o",
+        apiKey: "sk-new-openai",
+      });
+      expect(res.success).toBe(true);
+      expect(writes).toEqual([
+        ["llm_api_key", ""],
+        ["llm_base_url", "https://api.openai.com/v1"],
+        ["llm_model_id", "gpt-4o"],
+        ["llm_api_key", "sk-new-openai"],
+        ["llm_kilo_key_binding", ""],
+      ]);
+    } finally {
+      repo.setAccountSetting = origSet;
+      repoWithOptionalBatch.setAccountSettingsBatch = origBatch;
+    }
   });
 });

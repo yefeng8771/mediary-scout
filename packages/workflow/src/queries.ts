@@ -1,18 +1,60 @@
+import { airDateParts, todayInShanghai } from "./episode-airing.js";
 import { normalizeScope, type WorkflowScope } from "./workflow-scope.js";
 import {
   DEFAULT_ACCOUNT_ID,
-  episodeNumberFromCode,
+  compareEpisodeCodes,
+  episodePartsFromCode,
+  ownershipFileIds,
+  reconcileEpisodeAiring,
   type AirStatus,
   type CrossDriveEpisodeOwnership,
   type EpisodeState,
+  type EpisodeCopy,
   type MetadataStatus,
 } from "./domain.js";
-import type { WorkflowRepository } from "./repository.js";
+import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
+
+export async function loadEpisodeCopies(repository: WorkflowRepository, seasonIds: readonly string[]) {
+  const ids = [...new Set(seasonIds)];
+  if (ids.length === 0) return [];
+  if (repository.listEpisodeCopiesForSeasons) return repository.listEpisodeCopiesForSeasons(ids);
+  const list = repository.listEpisodeCopies?.bind(repository);
+  return list ? (await Promise.all(ids.map(list))).flat() : [];
+}
+
+/** Inventory for one title within the supplied drive scope. Historical
+ * acquisition still protects an unindexed episode from duplicate downloads,
+ * but cannot override a confirmed loss of its last physical copy. */
+export function currentEpisodeCodes(states: readonly TrackedSeasonState[], copies: readonly EpisodeCopy[]) {
+  const buckets = new Set(states.map(s => JSON.stringify([s.season.id, s.connectedStorageId])));
+  const unavailable = new Set<string>();
+  const present = new Set<string>();
+  const missing = new Set<string>();
+  const key = (id: string | null, code: string) => JSON.stringify([id, code]);
+  for (const copy of copies) {
+    if (!buckets.has(JSON.stringify([copy.trackedSeasonId, copy.storageId]))) continue;
+    if (copy.fileStatus === "missing_on_drive") {
+      unavailable.add(key(copy.storageId, copy.episodeCode));
+      missing.add(copy.episodeCode);
+    } else if (copy.fileIds.some(Boolean)) {
+      present.add(copy.episodeCode);
+    }
+  }
+  for (const state of states) {
+    for (const ep of state.episodes) {
+      if (!ep.obtained || unavailable.has(key(state.connectedStorageId, ep.episodeCode))) continue;
+      if (!missing.has(ep.episodeCode) || ep.verifiedFileIds.some(Boolean)) present.add(ep.episodeCode);
+    }
+  }
+  return present;
+}
 
 export type EpisodeDisplayState = "obtained" | "provider_ahead" | "missing_aired" | "unaired" | "unknown";
 
 export interface EpisodeStatusCell {
   episodeCode: string;
+  title?: string;
+  airDate?: string | null;
   airStatus: AirStatus;
   obtained: boolean;
   metadataStatus: MetadataStatus;
@@ -45,10 +87,8 @@ export async function getTrackedSeasonStatusView(input: {
   /** Full (account, drive) scope — deliberately NOT `ScopeArg`, so a bare
    *  accountId string cannot be passed here and silently drop the drive filter.
    *  The same season can be tracked on several drives with different episode
-   *  states; an unscoped lookup returns an arbitrary drive's copy (Postgres:
-   *  first row; in-memory: latest run across drives) — the 123 醒来 detail page
-   *  showed the 115 copy's 0/22 while the card correctly said 21/22. Callers
-   *  rendering a specific workspace MUST pass its connectedStorageId. */
+   *  states. Unpinned reads use the highest latestAiredEpisode as the base
+   *  and union ownership. Workspace reads must pass connectedStorageId. */
   scope?: WorkflowScope;
 }): Promise<TrackedSeasonStatusView | null> {
   const state = await input.repository.getTrackedSeasonState(
@@ -60,7 +100,11 @@ export async function getTrackedSeasonStatusView(input: {
   }
 
   const normalized = normalizeScope(input.scope ?? input.accountId);
-  let episodes = [...state.episodes];
+  const season = state.maxTotalEpisodes ? { ...state.season, totalEpisodes: state.maxTotalEpisodes } : state.season;
+  const movie = state.title.type === "movie";
+  const inSeason = (code: string) => movie ? code === "MOVIE" || code === "S01E01"
+    : Number(/^S(\d{2,})E\d{2,}$/.exec(code)?.[1]) === season.seasonNumber;
+  let episodes = state.episodes.filter(ep => inSeason(ep.episodeCode));
   const driveMap = new Map<string, CrossDriveEpisodeOwnership["drives"]>();
 
   // When no specific drive is pinned (`connectedStorageId === null`), compute the
@@ -71,28 +115,30 @@ export async function getTrackedSeasonStatusView(input: {
       input.trackedSeasonId,
       normalized.accountId ?? DEFAULT_ACCOUNT_ID,
     );
-    const byCode = new Map(episodes.map((e) => [e.episodeCode, { ...e }]));
+    const byCode = new Map(episodes.map(ep => [ep.episodeCode, { ...ep }]));
     for (const row of union) {
-      driveMap.set(row.episodeCode, row.drives);
-      const existing = byCode.get(row.episodeCode);
+      const code = row.episodeCode;
+      if (!inSeason(code)) continue;
+      driveMap.set(code, row.drives);
+      const existing = byCode.get(code);
+      const schedule = row.schedule;
       if (existing) {
-        if (row.obtained) {
-          existing.obtained = true;
-          if (existing.verifiedFileIds.length === 0) {
-            existing.verifiedFileIds = row.drives.flatMap((d) => d.fileIds);
-          }
-          if (row.metadataStatus === "provider_ahead") {
-            existing.metadataStatus = "provider_ahead";
+        if (!movie && schedule?.airDate && !airDateParts(existing.airDate)) {
+          existing.airDate = schedule.airDate;
+          const { episodeNumber } = episodePartsFromCode(code);
+          if (schedule.title && (!existing.title?.trim() || existing.title === code || existing.title === `Episode ${episodeNumber}`)) {
+            existing.title = schedule.title;
           }
         }
-      } else if (row.obtained) {
-        byCode.set(row.episodeCode, {
+        if (row.obtained) existing.obtained = true;
+      } else if (row.obtained || (schedule && !movie)) {
+        byCode.set(code, {
           trackedSeasonId: input.trackedSeasonId,
-          episodeCode: row.episodeCode,
-          airDate: null,
-          title: row.episodeCode,
-          airStatus: row.metadataStatus === "provider_ahead" ? "unknown" : "aired",
-          obtained: true,
+          episodeCode: code,
+          airDate: schedule?.airDate ?? null,
+          title: schedule?.title || row.episodeCode,
+          airStatus: "unknown",
+          obtained: row.obtained,
           metadataStatus: row.metadataStatus,
           verifiedFileIds: row.drives.flatMap((d) => d.fileIds),
         });
@@ -114,7 +160,7 @@ export async function getTrackedSeasonStatusView(input: {
         driveMap.set(ep.episodeCode, [
           {
             storageId: normalized.connectedStorageId,
-            fileIds: copy && copy.fileIds.length > 0 ? [...copy.fileIds] : [...ep.verifiedFileIds],
+            fileIds: ownershipFileIds(copy, ep),
             sizeBytes: copy?.sizeBytes ?? null,
             quality: copy?.quality ?? null,
             ...(copy?.fileStatus ? { fileStatus: copy.fileStatus } : {}),
@@ -125,11 +171,35 @@ export async function getTrackedSeasonStatusView(input: {
     }
   }
 
-  episodes.sort((a, b) => episodeNumberFromCode(a.episodeCode) - episodeNumberFromCode(b.episodeCode));
+  // Resolve physical copies by their original codes before folding the two
+  // movie anchors. A file ID is unique only within a single drive.
+  if (movie && episodes.length) {
+    const anchor = episodes.find(ep => ep.obtained) ?? episodes[0]!;
+    const byDrive = new Map<string, CrossDriveEpisodeOwnership["drives"][number]>();
+    for (const drives of driveMap.values()) {
+      for (const drive of drives) {
+        const prior = byDrive.get(drive.storageId);
+        if (prior && prior.fileStatus !== "missing_on_drive" && drive.fileStatus === "missing_on_drive") continue;
+        const files = prior?.fileStatus === "missing_on_drive" && drive.fileStatus !== "missing_on_drive"
+          ? drive.fileIds : [...(prior?.fileIds ?? []), ...drive.fileIds];
+        byDrive.set(drive.storageId, { ...drive, fileIds: [...new Set(files)] });
+      }
+    }
+    driveMap.set("MOVIE", [...byDrive.values()]);
+    episodes = [{ ...anchor, episodeCode: "MOVIE",
+      metadataStatus: anchor.metadataStatus === "provider_ahead" ? "confirmed" : anchor.metadataStatus,
+      verifiedFileIds: [...new Set(episodes.flatMap(ep => ep.verifiedFileIds))] }];
+  }
+
+  episodes.sort((a, b) => compareEpisodeCodes(a.episodeCode, b.episodeCode));
+  const today = todayInShanghai();
   const cells = episodes.map((ep) => {
-    const cell = toEpisodeStatusCell(ep);
+    const cell = toEpisodeStatusCell(movie ? ep : reconcileEpisodeAiring(ep, season, today));
     const drives = driveMap.get(ep.episodeCode);
-    return drives && drives.length > 0 ? { ...cell, drives } : cell;
+    if (!drives?.length) return cell;
+    const verifiedFileCount = drives.reduce((sum, d) =>
+      d.fileStatus === "missing_on_drive" ? sum : sum + new Set(d.fileIds.filter(Boolean)).size, 0);
+    return { ...cell, drives, verifiedFileCount };
   });
   const obtainedEpisodes = cells
     .filter((episode) => episode.obtained)
@@ -146,7 +216,7 @@ export async function getTrackedSeasonStatusView(input: {
     title: state.title.title,
     trackedSeasonId: state.season.id,
     seasonNumber: state.season.seasonNumber,
-    totalEpisodes: state.season.totalEpisodes,
+    totalEpisodes: season.totalEpisodes,
     latestAiredEpisode: state.season.latestAiredEpisode,
     obtainedEpisodes,
     missingAiredEpisodes,
@@ -160,6 +230,8 @@ export async function getTrackedSeasonStatusView(input: {
 function toEpisodeStatusCell(episode: EpisodeState): EpisodeStatusCell {
   return {
     episodeCode: episode.episodeCode,
+    title: episode.title,
+    airDate: episode.airDate,
     airStatus: episode.airStatus,
     obtained: episode.obtained,
     metadataStatus: episode.metadataStatus,

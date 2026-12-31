@@ -1,8 +1,11 @@
-import { NextResponse, type NextRequest } from "next/server";
+import { managedFor, mediaDenial, mediaSignal, subtitleRoot, wakeProgressSync } from "../../../lib/sync/v2-access";
+import { allowsTailnetMedia } from "../../../lib/tailnet-media";
+import { connection, NextResponse, type NextRequest } from "next/server";
 import {
   handleVirtualEmbyRequest,
   isDriveFileNotFoundError,
   isVirtualEmbyEnabled,
+  PRIVATE_PLAYBACK_REQUIRED,
   readLocalSubtitleFile,
   type VirtualEmbyLoginThrottle,
 } from "@media-track/workflow";
@@ -13,6 +16,8 @@ import {
   recordLoginSuccess,
 } from "../../../lib/login-throttle";
 import { resolveRequestOrigin } from "../../../lib/request-origin";
+import { resolveIsDesktop } from "../../../lib/playback-mode";
+import { confirmDriveFileMissing, MAX_PROXY_FAILOVER_ATTEMPTS, proxyVideoOrRetry } from "../../../lib/playback-response";
 import { isDemoMode } from "../../../lib/demo-mode";
 import {
   ensureVirtualEmbyTmdbEnrichment,
@@ -26,12 +31,10 @@ import {
   getVirtualEmbyCatalogCache,
   listCachedDriveDirectoryTree,
   resolveCachedDriveDownloadLink,
-  streamProxiedDownload,
   streamProxiedSubtitle,
 } from "../../../lib/virtual-emby-proxy";
 
 const MAX_REQUEST_BODY_BYTES = 64 * 1024;
-const MAX_PROXY_FAILOVER_ATTEMPTS = 6;
 
 const BASE_CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Methods": "GET, POST, DELETE, HEAD, OPTIONS",
@@ -148,6 +151,15 @@ async function dispatch(
   request: NextRequest,
   context: { params: Promise<{ path?: string[] }> },
 ): Promise<Response> {
+  await connection();
+  // Desktop upgrades may still have the old server switch saved.
+  if (resolveIsDesktop()) return new Response(null, { status: 404 });
+  if (isDemoMode()) {
+    return NextResponse.json(
+      { error: "Virtual Emby server is disabled in demo mode." },
+      { status: 403, headers: { "Cache-Control": "private, no-store" } },
+    );
+  }
   const requestOrigin = resolveRequestOrigin(request.headers);
   const corsHeaders = buildCorsHeaders(request, requestOrigin);
 
@@ -160,6 +172,9 @@ async function dispatch(
   }
 
   const repository = getWorkflowRepository();
+  const denied = await mediaDenial(repository, "emby");
+  if (denied) return denied;
+  const signal = mediaSignal(repository, request.signal);
   // Short-circuit BEFORE reading request body when the Virtual Emby server is disabled.
   if (!(await isVirtualEmbyEnabled(repository))) {
     return NextResponse.json(
@@ -185,10 +200,21 @@ async function dispatch(
   const cache = getDownloadLinkCache();
   const catalogCache = getVirtualEmbyCatalogCache();
   const excludeCopyKeys = new Set<string>();
-  const allowProxyStreams = !isRemoteRequest(request.headers);
+  const allowProxyStreams = !isRemoteRequest(request.headers) || allowsTailnetMedia(request.headers);
   const tmdbImageBaseUrl = getVirtualEmbyTmdbImageBaseUrl();
 
   for (let attempt = 0; attempt < MAX_PROXY_FAILOVER_ATTEMPTS; attempt += 1) {
+    const preDenial = await mediaDenial(repository, "emby");
+    if (preDenial || signal.aborted) {
+      return preDenial ?? new Response(null, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+    }
+    const managed = managedFor(repository);
+    const managedAttached = !!managed?.attached;
+    // Hosts keep 302 direct play (they degrade to free standalone on expiry,
+    // and remote OpenTunnel Emby playback relies on 302 for 115/123/光鸭/天翼).
+    // Attached viewers/standbys must proxy through the server so lease expiry
+    // or demotion hard-cuts active streams without CDN redirect escape.
+    const managedViewer = managedAttached && managed?.role !== "host";
     const result = await handleVirtualEmbyRequest(
       {
         method: request.method,
@@ -201,23 +227,38 @@ async function dispatch(
       },
       {
         repository,
-        resolveDownloadLink: (input) =>
-          resolveCachedDriveDownloadLink({ ...input, cache, signal: request.signal }),
+        resolveDownloadLink: async (input) => {
+          const link = await resolveCachedDriveDownloadLink({ ...input, cache, signal, repository });
+          return managedViewer ? { ...link, supportsRedirect: false } : link;
+        },
         listDirectoryTree: (input) =>
           listCachedDriveDirectoryTree({
             storage: input.storage,
             directoryId: input.directoryId,
             ...(input.cacheOnly ? { cacheOnly: true } : {}),
-            signal: request.signal,
+            signal,
           }),
         loginThrottle: embyLoginThrottle,
         tmdbImageBaseUrl,
         allowProxyStreams,
         ensureTmdbEnrichment: ensureVirtualEmbyTmdbEnrichment,
         catalogCache,
+        playbackSignal: managed?.signal,
+        canMutateInventory: !managedViewer,
+        confirmFileMissing: (input) => confirmDriveFileMissing({ ...input, cache, signal, repository }),
+        onInventoryChanged: accountId => wakeProgressSync(repository, accountId),
+        onProgressBoundary: accountId => wakeProgressSync(repository, accountId),
       },
-    );
+    ).catch((error: unknown) => {
+      if (signal.aborted) return null;
+      throw error;
+    });
 
+    const lost = await mediaDenial(repository, "emby");
+    if (!result || lost || signal.aborted) return lost ?? new Response(null, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+    const abortedResponse = () => new Response(null, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+    const imageCacheControl = managedAttached ? "private, no-store" : "public, max-age=31536000, immutable";
+    const subtitleCacheControl = managedAttached ? "private, no-store" : "private, max-age=300";
     switch (result.kind) {
       case "json":
         if (
@@ -251,13 +292,14 @@ async function dispatch(
           const imgCache = getLocalTmdbImageCache();
           if (isHead) {
             const head = await imgCache.headMeta(result.tmdbImage.size, result.tmdbImage.fileName);
+            if (signal.aborted) return abortedResponse();
             if (head.kind === "ok") {
               return new Response(null, {
                 status: 200,
                 headers: mergeHeaders(corsHeaders, {
                   "Content-Type": head.contentType,
                   ...(head.contentLength !== null ? { "Content-Length": String(head.contentLength) } : {}),
-                  "Cache-Control": "public, max-age=31536000, immutable",
+                  "Cache-Control": imageCacheControl,
                   "X-Content-Type-Options": "nosniff",
                   "Content-Security-Policy": "sandbox",
                   "X-Image-Cache": head.source === "disk" ? "DISK-HIT" : `${head.source.toUpperCase()}-HEAD`,
@@ -275,13 +317,14 @@ async function dispatch(
               result.tmdbImage.size,
               result.tmdbImage.fileName,
             );
+            if (signal.aborted) return abortedResponse();
             if (cachedImg.kind === "ok") {
               return new Response(new Uint8Array(cachedImg.data), {
                 status: 200,
                 headers: mergeHeaders(corsHeaders, {
                   "Content-Type": cachedImg.contentType,
                   "Content-Length": String(cachedImg.data.byteLength),
-                  "Cache-Control": "public, max-age=31536000, immutable",
+                  "Cache-Control": imageCacheControl,
                   "X-Content-Type-Options": "nosniff",
                   "Content-Security-Policy": "sandbox",
                   "X-Image-Cache":
@@ -298,77 +341,40 @@ async function dispatch(
           }
           // Fall back gracefully to 302 redirect if local upstream fetch failed transiently.
         }
+        if (signal.aborted) return abortedResponse();
         return new Response(null, {
           status: result.status,
-          headers: mergeHeaders(corsHeaders, { Location: result.location, ...(result.headers ?? {}) }),
+          headers: mergeHeaders(corsHeaders, {
+            Location: result.location,
+            ...(result.headers ?? {}),
+            ...(managedAttached ? { "Cache-Control": "private, no-store" } : {}),
+          }),
         });
       case "proxy": {
         if (!allowProxyStreams) {
           return NextResponse.json(
-            { error: "Proxy-only cloud drives (Quark/UC) are only available on local network" },
+            { error: PRIVATE_PLAYBACK_REQUIRED },
             { status: 403, headers: corsHeaders },
           );
         }
-        const userAgent = request.headers.get("user-agent") ?? undefined;
-        try {
-          return await streamProxiedDownload({
-            method: request.method,
-            rangeHeader: request.headers.get("range"),
-            signal: request.signal,
-            link: result.link,
-            storageId: result.storage.id,
-            fileId: result.fileId,
-            cache,
-            corsHeaders,
-            resolveFreshLink: (signal) =>
-              resolveCachedDriveDownloadLink({
-                storage: result.storage,
-                fileId: result.fileId,
-                ...(userAgent ? { userAgent } : {}),
-                cache,
-                signal,
-              }),
-          });
-        } catch (error) {
-          if (isDriveFileNotFoundError(error)) {
-            const nowIso = new Date().toISOString();
-            if (repository.markEpisodeCopyFileMissing) {
-              await repository
-                .markEpisodeCopyFileMissing({
-                  trackedSeasonId: result.trackedSeasonId,
-                  episodeCode: result.episodeCode,
-                  storageId: result.storage.id,
-                  fileId: result.fileId,
-                  verifiedAt: nowIso,
-                })
-                .catch(() => undefined);
-            } else {
-              await repository
-                .setEpisodeCopyFileStatus?.({
-                  trackedSeasonId: result.trackedSeasonId,
-                  episodeCode: result.episodeCode,
-                  storageId: result.storage.id,
-                  fileStatus: "missing_on_drive",
-                  verifiedAt: nowIso,
-                })
-                .catch(() => undefined);
-            }
-            excludeCopyKeys.add(`${result.storage.id}::${result.fileId}`);
-            catalogCache.invalidate(result.storage.accountId);
-            // Retry dispatch excluding this newly-tombstoned copy so sibling drives can serve it.
-            continue;
-          }
-          return new Response("Upstream media stream unavailable", {
-            status: 502,
-            headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
-          });
+        const response = await proxyVideoOrRetry(request, repository, result, excludeCopyKeys, corsHeaders);
+        if (response) {
+          if (allowsTailnetMedia(request.headers)) response.headers.set("x-mediary-video", "1");
+          return response;
         }
+        if (request.nextUrl.searchParams.get("strictSource") === "1") {
+          return NextResponse.json(
+            { error: "Selected media source is unavailable" },
+            { status: 404, headers: mergeHeaders(corsHeaders, { "Cache-Control": "no-store", "X-Mediary-Copy": "missing" }) },
+          );
+        }
+        continue;
       }
       case "subtitle-proxy": {
         try {
           return await streamProxiedSubtitle({
             method: request.method,
-            signal: request.signal,
+            signal,
             link: result.link,
             storageId: result.storage.id,
             fileId: result.fileId,
@@ -377,9 +383,10 @@ async function dispatch(
             contentType: result.contentType,
             cache,
             corsHeaders,
+            cacheControl: subtitleCacheControl,
             resolveFreshLink: (signal) =>
               resolveCachedDriveDownloadLink({
-                storage: result.storage,
+                repository, storage: result.storage,
                 fileId: result.fileId,
                 cache,
                 signal,
@@ -399,10 +406,12 @@ async function dispatch(
         }
       }
       case "local-subtitle": {
+        const cinema = managedFor(repository);
         try {
-          const data = await readLocalSubtitleFile({
-            storageKey: result.subtitle.storageKey,
-          });
+          const data = cinema?.activeDirectory
+            ? await cinema.ensureLocalSubtitleFile(result.subtitle)
+            : await readLocalSubtitleFile({ ...subtitleRoot(repository), storageKey: result.subtitle.storageKey });
+          if (signal.aborted || (cinema?.attached && !cinema.activeDirectory)) return abortedResponse();
           if (!data) {
             return new Response("External subtitle file not found on local storage", {
               status: 404,
@@ -416,7 +425,7 @@ async function dispatch(
             "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(safeName)}`,
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "sandbox",
-            "Cache-Control": "private, max-age=300",
+            "Cache-Control": subtitleCacheControl,
           });
           const isHead = request.method.toUpperCase() === "HEAD";
           return new Response(isHead ? null : new Uint8Array(data), {
@@ -424,8 +433,9 @@ async function dispatch(
             headers,
           });
         } catch {
+          if (signal.aborted || (cinema && !cinema.activeDirectory)) return abortedResponse();
           return new Response("Local subtitle unavailable", {
-            status: 500,
+            status: 503,
             headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
           });
         }

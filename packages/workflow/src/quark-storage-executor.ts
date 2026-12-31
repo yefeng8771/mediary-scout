@@ -120,6 +120,10 @@ export class QuarkStorageExecutor implements StorageExecutor {
     });
   }
 
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal }): Promise<"present" | "missing" | "unknown"> {
+    return this.client.probeInventoryFile?.(input) ?? "unknown";
+  }
+
   async createDirectory(input: { name: string; parentId: string }): Promise<string> {
     const safeParentId = await this.assertWithinWriteScope(input.parentId, "create directory");
     // Find-or-create: seasons of one title initialize at different times and must
@@ -513,12 +517,19 @@ interface ParsedQuarkShare {
  *  `https://<host>/s/<pwd_id>[?passcode=xxx]` → its pwd_id + passcode. The host
  *  regex lives in the profile so a lookalike domain can never be mis-parsed. */
 export function parseCloudFamilyShareUrl(url: string, profile: CloudDriveProfile): ParsedQuarkShare | null {
-  const match = profile.shareHostPattern.exec(url);
+  const [withoutFragment, fragment] = url.split("#", 2);
+  const match = profile.shareHostPattern.exec(withoutFragment ?? "");
   if (!match?.[1]) {
     return null;
   }
   const params = new URLSearchParams(match[2] ?? "");
-  return { pwdId: match[1], passcode: params.get("passcode") ?? params.get("pwd") ?? "" };
+  return { pwdId: match[1], passcode: params.get("passcode") ?? params.get("pwd") ?? cloudFamilyFragmentPasscode(fragment) ?? "" };
+}
+
+export function cloudFamilyFragmentPasscode(fragment: string | undefined): string | undefined {
+  if (!fragment) return undefined;
+  const params = new URLSearchParams(fragment);
+  return params.get("passcode") ?? params.get("pwd") ?? (/^[a-z0-9]+$/i.test(fragment) ? fragment : undefined);
 }
 
 /** `https://pan.quark.cn/s/<pwd_id>[?passcode=xxx]` → its pwd_id + passcode. */

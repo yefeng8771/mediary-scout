@@ -12,12 +12,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
  */
 
 const prevPg = process.env.MEDIA_TRACK_POSTGRES_URL;
-const prevMultiUser = process.env.MEDIA_TRACK_MULTI_USER;
 
 const boot = async () => {
   process.env.MEDIA_TRACK_SQLITE_PATH = ":memory:";
   delete process.env.MEDIA_TRACK_POSTGRES_URL;
-  delete process.env.MEDIA_TRACK_MULTI_USER; // 单用户
   vi.resetModules();
   return import("./workflow-runtime");
 };
@@ -36,11 +34,6 @@ const mockRemoteRequest = (cookieValue?: string) => {
 afterEach(() => {
   delete process.env.MEDIA_TRACK_SQLITE_PATH;
   if (prevPg !== undefined) process.env.MEDIA_TRACK_POSTGRES_URL = prevPg;
-  if (prevMultiUser !== undefined) {
-    process.env.MEDIA_TRACK_MULTI_USER = prevMultiUser;
-  } else {
-    delete process.env.MEDIA_TRACK_MULTI_USER;
-  }
   vi.doUnmock("next/headers");
   vi.resetModules();
 });
@@ -117,10 +110,9 @@ describe("single-user gate wiring (failure paths)", () => {
   );
 
   it(
-    "远程 + 属于别的账号的有效 session → 不得落进单用户路径",
+    "远程 + 属于旧版遗留账号的有效 session → 不得落进单用户路径",
     async () => {
-      // 同一个库可能有多用户时期遗留的账号（MEDIA_TRACK_MULTI_USER 是运行时开关，
-      // 可以再切回单用户）。那些账号的 session 不该在单用户模式下被认作站主。
+      // 同一个库可能有旧版遗留账号；这些账号的 session 不得被认作站主。
       const rt = await boot();
       // 纯函数层面就应该钉死：只有 acct_default 才算数
       expect(
@@ -145,7 +137,7 @@ describe("single-user gate wiring (failure paths)", () => {
     "LAN + 密码状态读失败 → 保持开放（不因读不到就把本地用户锁死）",
     async () => {
       vi.doMock("next/headers", () => ({
-        headers: async () => new Headers({ "user-agent": "curl" }), // 无 CF 头 = LAN
+        headers: async () => new Headers({ host:"localhost:3000", "user-agent": "curl" }), // 无 CF 头 = LAN
         cookies: async () => ({ get: () => undefined }),
       }));
       const rt = await boot();
@@ -273,12 +265,75 @@ describe("未设密码 + 远程 = 必须 fail-closed（移除 Access 后的公�
     "接线：未设密码 + 局域网 → 仍然直通 acct_default（不得回归）",
     async () => {
       vi.doMock("next/headers", () => ({
-        headers: async () => new Headers({ "user-agent": "curl" }), // 无 CF 头 = LAN
+        headers: async () => new Headers({ host:"localhost:3000", "user-agent": "curl" }), // 无 CF 头 = LAN
         cookies: async () => ({ get: () => undefined }),
       }));
       const rt = await boot();
       expect(await rt.hasLoginPassword()).toBe(false);
       expect(await rt.getCurrentAccountId()).toBe("acct_default");
+    },
+    CRYPTO_TIMEOUT_MS,
+  );
+
+  it(
+    "接线：getCurrentAccountId 覆盖 LAN、已验真 Tailscale、公网无会话与公网有效会话",
+    async () => {
+      const origin = "https://cinema.example";
+      vi.stubEnv("MEDIA_TRACK_PROXY_ORIGIN", origin);
+
+      // 1. LAN
+      vi.doMock("next/headers", () => ({
+        headers: async () => new Headers({ host: "192.168.1.10:3300" }),
+      }));
+      let rt = await boot();
+      expect(await rt.getCurrentAccountId()).toBe("acct_default");
+
+      // 2. Verified Tailscale
+      const { stampTailnetHeaders } = await import("./tailnet-media");
+      const tailHeaders: Record<string, string> = { host: "100.84.0.8" };
+      stampTailnetHeaders(tailHeaders, "direct");
+      vi.doMock("next/headers", () => ({
+        headers: async () => new Headers(tailHeaders),
+      }));
+      vi.resetModules();
+      rt = await import("./workflow-runtime");
+      expect(await rt.getCurrentAccountId()).toBe("acct_default");
+
+      // 3. Public without valid session
+      vi.doMock("next/headers", () => ({
+        headers: async () =>
+          new Headers({
+            host: "cinema.example",
+            "x-forwarded-proto": "https",
+            "x-mediary-remote": "proxy",
+          }),
+      }));
+      vi.resetModules();
+      rt = await import("./workflow-runtime");
+      expect(await rt.getCurrentAccountId()).toBe("acct_unauthenticated");
+
+      // 4. Public with valid current browser session
+      await rt.setSingleUserPassword("secret-123");
+      const login = await rt.loginAccount("", "secret-123", "k", {
+        remoteDevice: "Chrome · Mac",
+        remoteEntry: "proxy",
+        remoteOrigin: origin,
+        remember: false,
+      });
+      expect(login.ok).toBe(true);
+      if (login.ok) {
+        vi.doMock("next/headers", () => ({
+          headers: async () =>
+            new Headers({
+              host: "cinema.example",
+              "x-forwarded-proto": "https",
+              "x-mediary-remote": "proxy",
+              cookie: `__Host-mt_session=${login.signedCookie}`,
+            }),
+        }));
+        expect(await rt.getCurrentAccountId()).toBe("acct_default");
+      }
+      vi.unstubAllEnvs();
     },
     CRYPTO_TIMEOUT_MS,
   );

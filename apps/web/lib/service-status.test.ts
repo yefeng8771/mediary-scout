@@ -5,12 +5,34 @@ import {
   isEnvBackedValue,
   jevPills,
   llmPills,
-  pansouPills,
+  connectorOverviewPills,
+  connectorSubtitlePills,
   prowlarrPills,
-  haisouPills,
   tmdbPills,
   type ServicePill,
 } from "./service-status";
+import { connectorFixture } from "./connector-test-fixtures";
+
+describe("connector status pills", () => {
+  it("distinguishes empty and fully disabled registries", () => {
+    expect(connectorOverviewPills([])).toEqual([{ label: "未接入", tone: "off" }]);
+    expect(connectorOverviewPills([connectorFixture({ enabled: false, status: "fault" })]))
+      .toEqual([{ label: "全部停用", tone: "off" }]);
+  });
+
+  it.each([["ok", null], ["degraded", "查询不完整"], ["fault", "需要检查"]] as const)(
+    "summarizes enabled %s connectors", (status, warning) => {
+      expect(connectorOverviewPills([
+        connectorFixture({ status }), connectorFixture({ enabled: false, status: "fault" }),
+      ])).toEqual([{ label: "1 个已启用", tone: "on" }, ...(warning ? [{ label: warning, tone: "warn" }] : [])]);
+    },
+  );
+
+  it("counts enabled subtitle connector names", () => {
+    expect(connectorSubtitlePills([])).toEqual([{ label: "未接入", tone: "off" }]);
+    expect(connectorSubtitlePills(["家庭连接器", "字幕源"])).toEqual([{ label: "2 个连接器", tone: "on" }]);
+  });
+});
 
 /** 表驱动：每行一个输入 → 期望的完整胶囊列表（顺序即渲染顺序）。 */
 type Case<F extends (...args: never[]) => ServicePill[]> = {
@@ -180,83 +202,13 @@ describe("tmdbPills（与 getTmdbAccesses 同序：DB Key → env TMDB_READ_TOKE
   });
 });
 
-describe("pansouPills（dbBaseURL / envBaseURL = resolveUserPanSouBaseUrl 的两层）", () => {
-  it.each<Case<typeof pansouPills>>([
-    {
-      name: "DB 填了地址 → 自定义实例 (on)",
-      input: { dbBaseURL: "http://192.168.1.1:8888", envBaseURL: "", health: null },
-      want: [{ label: "自定义实例", tone: "on" }],
-    },
-    {
-      name: "DB 优先：DB 有值时 env 那层不参与，也不标 来自环境变量",
-      input: { dbBaseURL: "http://192.168.1.1:8888", envBaseURL: "http://pansou", health: null },
-      want: [{ label: "自定义实例", tone: "on" }],
-    },
-    {
-      name: "DB 空、env 指向自带容器 http://pansou → 内置实例 (neutral)",
-      input: { dbBaseURL: "", envBaseURL: "http://pansou", health: "ok" },
-      want: [{ label: "内置实例", tone: "neutral" }],
-    },
-    {
-      name: "自带容器带端口也算内置；DB 只有空白也算没填",
-      input: { dbBaseURL: "  ", envBaseURL: "http://pansou:8888", health: "" },
-      want: [{ label: "内置实例", tone: "neutral" }],
-    },
-    {
-      name: "DB 空、env 指向别的实例 → 自定义实例 + 来自环境变量",
-      input: { dbBaseURL: "", envBaseURL: "https://pansou.example.com", health: null },
-      want: [{ label: "自定义实例", tone: "on" }, ENV],
-    },
-    {
-      name: "DB 显式填官方默认（带尾斜杠）→ 公共默认实例",
-      input: { dbBaseURL: "https://so.252035.xyz/", envBaseURL: "", health: null },
-      want: [{ label: "公共默认实例", tone: "neutral" }],
-    },
-    {
-      name: "env 指向官方默认 → 公共默认实例 + 来自环境变量",
-      input: { dbBaseURL: "", envBaseURL: "https://so.252035.xyz/", health: null },
-      want: [{ label: "公共默认实例", tone: "neutral" }, ENV],
-    },
-    {
-      name: "env 值不是合法 URL（不抛）→ 按非内置处理",
-      input: { dbBaseURL: "", envBaseURL: "pansou", health: null },
-      want: [{ label: "自定义实例", tone: "on" }, ENV],
-    },
-    {
-      name: "两层都空 → 公共默认实例 (neutral)",
-      input: { dbBaseURL: "", envBaseURL: "", health: "" },
-      want: [{ label: "公共默认实例", tone: "neutral" }],
-    },
-    {
-      name: "最近探活 unhealthy → 追加 连不上 (warn)",
-      input: { dbBaseURL: "http://x", envBaseURL: "", health: "unhealthy" },
-      want: [
-        { label: "自定义实例", tone: "on" },
-        { label: "连不上", tone: "warn" },
-      ],
-    },
-    {
-      name: "env 自定义 + unhealthy → 连不上 排在 来自环境变量 之后",
-      input: { dbBaseURL: "", envBaseURL: "https://pansou.example.com", health: "unhealthy" },
-      want: [{ label: "自定义实例", tone: "on" }, ENV, { label: "连不上", tone: "warn" }],
-    },
-    {
-      name: "探活 ok 不追加",
-      input: { dbBaseURL: "http://x", envBaseURL: "", health: "ok" },
-      want: [{ label: "自定义实例", tone: "on" }],
-    },
-  ])("$name", ({ input, want }) => {
-    expect(pansouPills(input)).toEqual(want);
-  });
-});
-
 describe("prowlarrPills（输入 = getProwlarrConfig 的生效值）", () => {
   const MAGNET_ONLY: ServicePill = { label: "仅磁力盘", tone: "neutral" };
   it.each<Case<typeof prowlarrPills>>([
     {
-      name: "URL + key → 已接入 (on)，仅磁力盘 恒在最后",
+      name: "URL + key 只证明已配置，不能代替实际查询",
       input: { baseURL: "http://x:9696", apiKeySet: true, fromEnv: false },
-      want: [{ label: "已接入", tone: "on" }, MAGNET_ONLY],
+      want: [{ label: "已配置", tone: "neutral" }, MAGNET_ONLY],
     },
     {
       name: "只有 URL → 配置不全 (warn)",
@@ -276,7 +228,7 @@ describe("prowlarrPills（输入 = getProwlarrConfig 的生效值）", () => {
     {
       name: "有一项来自 env → 状态、来自环境变量、仅磁力盘",
       input: { baseURL: "http://prowlarr:9696", apiKeySet: true, fromEnv: true },
-      want: [{ label: "已接入", tone: "on" }, ENV, MAGNET_ONLY],
+      want: [{ label: "已配置", tone: "neutral" }, ENV, MAGNET_ONLY],
     },
     {
       name: "env 只补了一半 → 配置不全 + 来自环境变量 + 仅磁力盘",
@@ -297,28 +249,5 @@ describe("assrtPills", () => {
   it("有 token → 已配置 (on)；无 → 未配置 (off)", () => {
     expect(assrtPills({ tokenSet: true })).toEqual([{ label: "已配置", tone: "on" }]);
     expect(assrtPills({ tokenSet: false })).toEqual([{ label: "未配置", tone: "off" }]);
-  });
-});
-
-describe("haisouPills（输入 = getHaisouApiKey 的生效值）", () => {
-  const QUOTA: ServicePill = { label: "每日 100 次免费", tone: "neutral" };
-  it.each<Case<typeof haisouPills>>([
-    {
-      name: "no key → 未配置",
-      input: { apiKeySet: false, fromEnv: false },
-      want: [{ label: "未配置", tone: "off" }, QUOTA],
-    },
-    {
-      name: "key from DB → 已接入",
-      input: { apiKeySet: true, fromEnv: false },
-      want: [{ label: "已接入", tone: "on" }, QUOTA],
-    },
-    {
-      name: "key from env → 已接入 + 来自环境变量",
-      input: { apiKeySet: true, fromEnv: true },
-      want: [{ label: "已接入", tone: "on" }, ENV, QUOTA],
-    },
-  ])("$name", ({ input, want }) => {
-    expect(haisouPills(input)).toEqual(want);
   });
 });

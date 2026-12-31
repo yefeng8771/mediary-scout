@@ -1,4 +1,7 @@
+import { airDateParts, broadcastMetadataStatus, isEpisodeAired, todayInShanghai } from "./episode-airing.js";
+import { normalizeGenreIds } from "./sync/genres.js";
 import type { MergedSourceHealth } from "./resource-source-health.js";
+import type { DiscoveryObservation, DiscoveryOrigin } from "./discovery-evidence.js";
 
 /**
  * The implicit account that owns all data in a single-user (multi-user disabled)
@@ -70,6 +73,8 @@ export interface MediaTitle {
    *  subtitle floor for 国产片 (CN-origin). Set for tv/anime AND movies (movie
    *  search itself stays origin-independent); absent only for demo titles. */
   originCountries?: string[];
+  /** Portable TMDB genre IDs. Absent = unknown; [] = explicitly none. */
+  genres?: number[];
   /** TMDB release date (YYYY-MM-DD) for a movie — the air-time gate for reserve:
    *  an unreleased film (date in the future) is reserved, not acquired, until it
    *  releases. Absent/null for TV and for movies TMDB has no date for. */
@@ -87,13 +92,20 @@ export interface TrackedSeason {
   status: SeasonStatus;
   qualityPreference: string;
   storageDirectoryId: string;
+  /** Last calibrated directory assignment. An empty ID in this epoch is intentional. */
+  directoryEpoch?: string;
   totalEpisodes: number;
   latestAiredEpisode: number;
+  /** Undated episodes use the actual summary, never the highest dated episode. */
+  summaryAiredEpisode?: number;
+  /** Last authoritative season lookup, used to fence older cached dates. */
+  scheduleCheckedAt?: string;
   latestAiredSource: LatestAiredSource;
 }
 
 export interface EpisodeState {
   trackedSeasonId: string;
+  airDateCheckedAt?: string;
   episodeCode: string;
   airDate: string | null;
   title: string;
@@ -120,6 +132,8 @@ export interface WorkflowRunProgress {
 }
 
 export interface WorkflowRun {
+  /** A manual gap fill owns no tracking rows, even when it is cancelled. */
+  repair?: { seasonNumber?: number };
   id: string;
   kind: WorkflowKind;
   status: WorkflowStatus;
@@ -153,6 +167,8 @@ export interface ResourceCandidate {
   title: string;
   type: ResourceType;
   source: string;
+  /** All installations that supplied this link, including non-selected duplicates. */
+  origins?: DiscoveryOrigin[];
   providerPayload: Record<string, unknown>;
 }
 
@@ -165,6 +181,7 @@ export interface ResourceSnapshot {
   /** 本次搜索各源的健康态。可选：老快照与不关心健康态的 provider 不带此字段。
    *  缺失时按 healthy 处理（向后兼容），因此新增判定必须显式检查而非假设存在。 */
   sourceHealth?: MergedSourceHealth;
+  searches?: DiscoveryObservation[];
   /** Optional pre-agent filter trace (see SnapshotPrefilter). Absent when no filter ran. */
   prefilter?: SnapshotPrefilter;
 }
@@ -318,6 +335,10 @@ export type NotificationReportStatus =
  * as emoji text — both are pure functions of this object.
  */
 export interface NotificationReport {
+  /** The workflow carrier does not imply a user pin. */
+  intent?: "explicit" | "replace";
+  requestedAt?: number;
+  targetSeasons?: readonly number[];
   titleName: string;
   /** "第 1 季" for a single season; null for a whole-series rollup or a movie. */
   seasonLabel: string | null;
@@ -345,6 +366,23 @@ export interface NotificationReport {
   driveLabels?: string[];
   /** Standing selection preference text that was active when the agent searched/picked for this run. */
   selectionPreference?: string;
+  /** Explicit causal metadata for replace-request continuations (R6.10).
+   *  Never guess causality by title/day alone when linking a failed replace to a later copy. */
+  replaceContext?: {
+    requestedAt?: number;
+    episodeTags?: readonly string[];
+    requestId?: string;
+    messageId?: string;
+    originRunId?: string;
+    originalDriveLabel?: string;
+    originalSizeBytes?: number;
+    originalStatus?: "present" | "missing" | "unverified";
+    newDriveLabel?: string;
+    newSizeBytes?: number;
+    hasPending?: boolean;
+    withdrawn?: boolean;
+    whenLabel?: string;
+  };
 }
 
 export interface NotificationEvent {
@@ -445,6 +483,19 @@ export function createEpisodeStates(input: {
   });
 }
 
+/** A confirmed broadcast retires an earlier "ahead" marker even if no
+ * files changed during this scan. Never mutate the persisted drive snapshot. */
+export function reconcileEpisodeAiring(episode: EpisodeState, season: TrackedSeason, today: string): EpisodeState {
+  if (episode.episodeCode === "MOVIE") return episode;
+  const { seasonNumber, episodeNumber } = episodePartsFromCode(episode.episodeCode);
+  if (seasonNumber !== season.seasonNumber) return episode;
+  const aired = isEpisodeAired(episode.airDate, today, episodeNumber <= season.latestAiredEpisode);
+  let airStatus: AirStatus = aired ? "aired" : "unaired";
+  if (!aired && episodeNumber > season.totalEpisodes && !airDateParts(episode.airDate)) airStatus = "unknown";
+  const metadataStatus = broadcastMetadataStatus(episode.metadataStatus, episode.obtained, aired);
+  return { ...episode, airStatus, metadataStatus };
+}
+
 export function reconcileVerifiedFiles(input: {
   season: TrackedSeason;
   episodes: EpisodeState[];
@@ -464,8 +515,6 @@ export function reconcileVerifiedFiles(input: {
 
     const existing = byCode.get(file.episodeCode);
     const episodeNumber = episodeNumberFromCode(file.episodeCode);
-    const metadataStatus: MetadataStatus =
-      existing?.metadataStatus ?? (episodeNumber > input.season.latestAiredEpisode ? "provider_ahead" : "storage_only");
     const next: EpisodeState = existing ?? {
       trackedSeasonId: input.season.id,
       episodeCode: file.episodeCode,
@@ -473,19 +522,19 @@ export function reconcileVerifiedFiles(input: {
       title: file.episodeCode,
       airStatus: episodeNumber <= input.season.latestAiredEpisode ? "aired" : "unknown",
       obtained: false,
-      metadataStatus,
+      metadataStatus: "storage_only",
       verifiedFileIds: [],
     };
 
     byCode.set(file.episodeCode, {
       ...next,
       obtained: true,
-      metadataStatus: episodeNumber > input.season.latestAiredEpisode ? "provider_ahead" : next.metadataStatus,
       verifiedFileIds: Array.from(new Set([...next.verifiedFileIds, file.id])),
     });
   }
 
-  return Array.from(byCode.values()).sort((a, b) => {
+  const today = todayInShanghai();
+  return Array.from(byCode.values(), ep => reconcileEpisodeAiring(ep, input.season, today)).sort((a, b) => {
     const aParts = episodePartsFromCode(a.episodeCode);
     const bParts = episodePartsFromCode(b.episodeCode);
     return aParts.seasonNumber - bParts.seasonNumber || aParts.episodeNumber - bParts.episodeNumber;
@@ -512,6 +561,7 @@ export interface PackageTreeFile {
 
 /** Identity + lifecycle timestamps a runner threads through a persisted workflow run. */
 export interface WorkflowRunMetadata {
+  pinned?: boolean;
   id: string;
   startedAt: string;
   finishedAt: string | null;
@@ -549,6 +599,12 @@ export interface DriveSpaceCacheEntry {
 export type EpisodeCopyFileStatus = "present" | "missing_on_drive";
 
 /** One physical copy of an episode on a specific connected drive (`episode_copies`). */
+export interface EpisodeCopySubtitleFile {
+  fileId: string;
+  name: string;
+  sizeBytes: number;
+}
+
 export interface EpisodeCopy {
   trackedSeasonId: string;
   episodeCode: string;
@@ -562,6 +618,45 @@ export interface EpisodeCopy {
   fileStatus?: EpisodeCopyFileStatus;
   /** ISO timestamp when physical availability was last verified/updated. */
   verifiedAt?: string | null;
+  /** Bound same-directory external subtitle files. Legacy rows default to []. */
+  subtitleFiles?: EpisodeCopySubtitleFile[];
+  /** Source of the file-to-episode association; absent legacy rows behave as null. */
+  bindingSource?: import("./episode-binding.js").EpisodeCopyBindingSource | null;
+}
+
+/** Legacy IDs can supplement an old partial receipt, but cannot override
+ * a verified replacement, a file-level prune or a confirmed missing copy. */
+export function supersedesLegacyFiles(copy: Pick<EpisodeCopy, "fileIds" | "fileStatus" | "verifiedAt">): boolean {
+  return copy.fileStatus === "missing_on_drive" || Boolean(copy.verifiedAt && copy.fileIds.some(Boolean));
+}
+
+export function ownershipFileIds(copy: EpisodeCopy | undefined, episode: EpisodeState): string[] {
+  return copy && (copy.fileStatus === "missing_on_drive" || copy.fileIds.length)
+    ? [...copy.fileIds] : [...episode.verifiedFileIds];
+}
+
+/** Explicit video bindings form one ordered edition. Old unbound directory
+ * backfills can instead contain several independent candidate videos. */
+export function isMultipartBinding(copy: Pick<EpisodeCopy, "fileIds" | "bindingSource">) {
+  return copy.fileIds.length > 1 && (copy.bindingSource === "agent" || copy.bindingSource === "directory_mapper");
+}
+
+/** Compute a file-level invalidation from the current row, never the
+ * player's stale candidate list. A last-file tombstone retains its ID so a
+ * later restoration can be confirmed without parsing a new filename. */
+export function pruneMissingFile(
+  copy: Pick<EpisodeCopy, "fileIds" | "fileStatus" | "verifiedAt" | "bindingSource"> | undefined,
+  episode: EpisodeState | undefined,
+  fileId: string,
+): { fileIds: string[]; fileStatus: EpisodeCopyFileStatus } | null {
+  if (copy?.fileStatus === "missing_on_drive") return null;
+  const ids = new Set(copy?.fileIds ?? []);
+  if (episode?.obtained && !ids.size) {
+    for (const id of episode.verifiedFileIds ?? []) if (id) ids.add(id);
+  }
+  if (!ids.delete(fileId)) return null;
+  if (copy && isMultipartBinding(copy)) return { fileIds: [...copy.fileIds], fileStatus: "missing_on_drive" };
+  return ids.size ? { fileIds: [...ids], fileStatus: "present" } : { fileIds: [fileId], fileStatus: "missing_on_drive" };
 }
 
 /** Per-account watch progress & played state, synced by Virtual Emby and shown in the UI. */
@@ -580,9 +675,11 @@ export interface PlaybackProgress {
   played: boolean;
   playCount: number;
   lastPlayedAt: string;
+  /** Hybrid logical clock of the last explicit watch-progress reset. */
+  resetAt?: string | null;
 }
 
-export type LocalSubtitleSource = "assrt" | "upload";
+export type LocalSubtitleSource = "assrt" | "subdl" | "xunlei" | "upload" | "connector";
 export type LocalSubtitleExt = "srt" | "ass" | "ssa" | "vtt" | "sup";
 export type LocalSubtitleCodec = "subrip" | "ass" | "ssa" | "vtt" | "pgssub";
 
@@ -615,6 +712,60 @@ export interface LocalSubtitle {
   createdAt: string;
 }
 
+export type MuseChannel = "web" | "telegram" | "wechat";
+
+/** Persistent rolling summary & compaction cursor for an account's single continuous Muse thread. */
+export interface MuseThreadRecord {
+  accountId: string;
+  /** Structured Chinese rolling summary of older compacted turns (goals, constraints, decisions, titles). */
+  summary: string;
+  /** ID of the newest `muse_messages` row folded into `summary` (empty string when none compacted yet). */
+  compactedThroughId: string;
+  /** Timestamp of `compactedThroughId` for monotonic `(createdAt, id)` cursor pagination past 200+ messages. */
+  compactedThroughCreatedAt?: string;
+  /** Last reported real prompt input token count from LLM usage for hybrid token budgeting. */
+  lastPromptTokens?: number;
+  /** Total count of historical turns condensed into `summary`. */
+  compactedCount: number;
+  updatedAt: string;
+}
+
+/** One persisted turn in an account's single continuous Muse main timeline. */
+export interface MuseMessageRecord {
+  id: string;
+  accountId: string;
+  role: "user" | "assistant";
+  /** JSON-encoded array of AI SDK v6 UIMessage parts (text, tool invocations, outputs). */
+  partsJson: string;
+  channel: MuseChannel;
+  createdAt: string;
+}
+
+export type MuseSpaceKind = "tonight" | "schedule" | "health" | "custom" | "collection";
+
+/** A declarative living Space composed strictly from pre-built UI blocks + filter rules. */
+export interface MuseSpaceRecord {
+  id: string;
+  accountId: string;
+  slug: string;
+  title: string;
+  kind: MuseSpaceKind;
+  /** Validated JSON recipe (filters + @json-render spec). */
+  specJson: string;
+  pinned: boolean;
+  status: "active" | "archived";
+  updatedAt: string;
+}
+
+/** Transparent, user-editable viewing taste / habit memory remembered by Muse. */
+export interface UserMemoryRecord {
+  id: string;
+  accountId: string;
+  key: string;
+  content: string;
+  updatedAt: string;
+}
+
 export type TmdbEnrichmentKind = "movie" | "tv";
 
 export interface TmdbEnrichedPerson {
@@ -625,8 +776,34 @@ export interface TmdbEnrichedPerson {
   profilePath: string | null;
 }
 
+export interface TmdbPersonKnownWork {
+  tmdbId: number;
+  mediaType: "movie" | "tv";
+  title: string;
+  year: number | null;
+  character: string | null;
+  posterPath: string | null;
+}
+
+export interface TmdbPersonDetail {
+  id: number;
+  name: string;
+  originalName: string | null;
+  biography: string | null;
+  birthday: string | null;
+  placeOfBirth: string | null;
+  knownForDepartment: string | null;
+  profilePath: string | null;
+  knownFor: TmdbPersonKnownWork[];
+}
+
 export interface TmdbTitleEnrichment {
+  /** Public season list from the same TV details response as the credits. */
+  seasonSummaries?: Array<{ seasonNumber: number; totalEpisodes: number; latestAiredEpisode: number }>;
+  /** Exact last broadcast from the title endpoint, independent of a season's schedule. */
+  lastEpisodeToAir?: { seasonNumber: number; episodeNumber: number; airDate: string } | null;
   overview?: string;
+  backdropPath?: string | null;
   tagline?: string;
   voteAverage?: number;
   runtimeMinutes?: number;
@@ -634,6 +811,8 @@ export interface TmdbTitleEnrichment {
   /** Raw TMDB status (e.g. "Returning Series", "Ended", "Canceled", "Released"). */
   status?: string;
   genres: string[];
+  /** Numeric IDs from the same response, never inferred from display names. */
+  genreIds?: number[];
   studios: string[];
   people: TmdbEnrichedPerson[];
 }
@@ -649,6 +828,8 @@ export interface TmdbEpisodeEnrichment {
 }
 
 export interface TmdbSeasonEnrichment {
+  /** Former dates of changed or withdrawn listings within the recent calendar. */
+  priorAirDates?: Array<{ episodeNumber: number; airDate: string }>;
   seasonNumber: number;
   name: string;
   overview: string;
@@ -680,6 +861,9 @@ export type TmdbEnrichmentRecord =
 
 /** Lightweight freshness projection for progressive background warming (avoids deserializing full payloads). */
 export interface TmdbEnrichmentMeta {
+  /** Cached title-level genre IDs, when the row was parsed from a current response. */
+  genreIds?: number[];
+  broadcastChecked?: boolean;
   tmdbKind: TmdbEnrichmentKind;
   tmdbId: number;
   seasonNumber: number;
@@ -720,13 +904,22 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function isValidTitleEnrichmentPayload(value: unknown): value is TmdbTitleEnrichment {
   if (!isPlainObject(value)) return false;
+  if (value.seasonSummaries !== undefined && (!Array.isArray(value.seasonSummaries) ||
+      !value.seasonSummaries.every(s => isPlainObject(s) && Number.isSafeInteger(s.seasonNumber) &&
+        Number(s.seasonNumber) > 0 && Number.isSafeInteger(s.totalEpisodes) && Number(s.totalEpisodes) > 0 &&
+        Number.isSafeInteger(s.latestAiredEpisode) && Number(s.latestAiredEpisode) >= 0))) return false;
+  const last = value["lastEpisodeToAir"];
+  if (last != null && (!isPlainObject(last) || !Number.isSafeInteger(last.seasonNumber) ||
+      !Number.isSafeInteger(last.episodeNumber) || typeof last.airDate !== "string")) return false;
   for (const key of ["overview", "tagline", "releaseDate", "status"] as const) {
     if (value[key] !== undefined && typeof value[key] !== "string") return false;
   }
   for (const key of ["voteAverage", "runtimeMinutes"] as const) {
     if (value[key] !== undefined && (typeof value[key] !== "number" || !Number.isFinite(value[key]))) return false;
   }
+  if (value["backdropPath"] != null && typeof value["backdropPath"] !== "string") return false;
   if (!Array.isArray(value["genres"]) || !value["genres"].every((g) => typeof g === "string")) return false;
+  if (value.genreIds !== undefined && !normalizeGenreIds(value.genreIds)) return false;
   if (!Array.isArray(value["studios"]) || !value["studios"].every((s) => typeof s === "string")) return false;
   if (!Array.isArray(value["people"])) return false;
   for (const p of value["people"]) {
@@ -759,6 +952,9 @@ function isValidSeasonEnrichmentPayload(value: unknown): value is TmdbSeasonEnri
   }
   if (value["airDate"] !== null && typeof value["airDate"] !== "string") return false;
   if (value["posterPath"] !== null && typeof value["posterPath"] !== "string") return false;
+  const prior = value["priorAirDates"];
+  if (prior !== undefined && (!Array.isArray(prior) || !prior.every(p => isPlainObject(p) &&
+    Number.isSafeInteger(p.episodeNumber) && typeof p.airDate === "string"))) return false;
   if (!Array.isArray(value["episodes"])) return false;
   for (const ep of value["episodes"]) {
     if (
@@ -862,6 +1058,8 @@ export function assertValidTmdbEnrichmentRecord(record: TmdbEnrichmentRecord): v
 
 /** Cross-drive union summary for one episode of a tracked season (C9). */
 export interface CrossDriveEpisodeOwnership {
+  /** A drive can know a scheduled episode without owning a file. */
+  schedule?: Pick<EpisodeState, "airDate" | "airDateCheckedAt" | "title">;
   episodeCode: string;
   obtained: boolean;
   metadataStatus: MetadataStatus;
@@ -1041,6 +1239,17 @@ export function buildCrossDriveEpisodeOwnership(input: {
         };
         byEpisode.set(ep.episodeCode, entry);
       }
+      // Date evidence is independent of ownership. A newer checked date
+      // supersedes an older one. Keep bucket order for equal freshness.
+      const schedule = entry.schedule ??= { airDate: null, title: ep.title };
+      const previousCheck = Date.parse(schedule.airDateCheckedAt ?? "");
+      const checked = Date.parse(ep.airDateCheckedAt ?? "");
+      if (ep.airDate && airDateParts(ep.airDate) && (!schedule.airDate ||
+          (Number.isFinite(checked) && (!Number.isFinite(previousCheck) || checked > previousCheck)))) {
+        schedule.airDate = ep.airDate;
+        if (ep.airDateCheckedAt && Number.isFinite(checked)) schedule.airDateCheckedAt = ep.airDateCheckedAt;
+        schedule.title = ep.title;
+      }
       if (ep.obtained) {
         entry.obtained = true;
         if (ep.metadataStatus === "provider_ahead") {
@@ -1051,7 +1260,7 @@ export function buildCrossDriveEpisodeOwnership(input: {
           if (!entry.drives.some((d) => d.storageId === bucket.storageId)) {
             entry.drives.push({
               storageId: bucket.storageId,
-              fileIds: copy && copy.fileIds.length > 0 ? [...copy.fileIds] : [...ep.verifiedFileIds],
+              fileIds: ownershipFileIds(copy, ep),
               sizeBytes: copy?.sizeBytes ?? null,
               quality: copy?.quality ?? null,
               ...(copy?.fileStatus === "missing_on_drive"

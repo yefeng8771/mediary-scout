@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildMovieReport,
   buildReplacementReport,
@@ -91,6 +91,44 @@ function codes(seasonNumber: number, from: number, to: number): string[] {
   }
   return result;
 }
+
+it("P4.5 names only aired gaps once in the report, direct push and daily digest", () => {
+  const s = season({ totalEpisodes: 36, latestAiredEpisode: 32 });
+  const input = { titleName: "广州风云", season: s, episodes: episodes({ season: s, obtained: codes(1, 1, 30) }), noCoverage: true };
+  const report = buildSeasonReport(input);
+  const line = "第 31–32 集暂未找到可用资源 · 将持续尝试";
+  expect(report).toMatchObject({ realMissing: ["E31", "E32"], lines: [line] });
+  expect(formatReportPushText(report)).toContain(line);
+  expect(formatReportPushText(report)).not.toContain("缺集：");
+  expect(formatDailyDigestPushText([{ id: "n", workflowRunId: "patrol", kind: "no_coverage", title: input.titleName,
+    body: "", createdAt: "2026-12-30T06:00:00+08:00", trigger: "scheduled", report }])).toContain(line);
+  expect(buildSeasonReport({ ...input, onDemandOnly: true }).lines).toEqual(["第 31–32 集本次联网未找到可用资源，可以稍后再试"]);
+  expect(buildSeasonReport({ ...input, searchSourceFaultReason: "搜索源不可用" }).lines).toEqual(["搜索源不可用"]);
+  input.episodes[31]!.obtained = true;
+  expect(buildSeasonReport(input).lines[0]).toBe("第 31 集暂未找到可用资源 · 将持续尝试");
+  for (const n of [1, 2, 4, 7, 8, 9]) input.episodes[n - 1]!.obtained = false;
+  expect(buildSeasonReport(input).lines[0]).toBe("第 1–2、4、7–9 集等 7 集暂未找到可用资源 · 将持续尝试");
+});
+
+describe("on-demand discovery", () => {
+  it("distinguishes current coverage from scheduled follow-up on an airing show or replacement", () => {
+    const current = season();
+    const facts = { season: current, episodes: episodes({ season: current, obtained: codes(1, 1, 12) }) };
+    for (const onDemandOnly of [false, true]) {
+      const settings = { titleName: "Example", onDemandOnly };
+      const single = buildSeasonReport({ ...settings, ...facts });
+      const series = buildSeriesReport({ ...settings, seasons: [facts] });
+      const replace = buildReplacementReport({ ...settings, movie: false, results: [{ episode: "S01E02", outcome: "not_found" }] });
+      for (const report of [single, series]) {
+        expect(report.status).toBe("airing");
+        expect(report.lines.join(" ")).toContain(onDemandOnly ? "接入片源" : "自动追踪");
+      }
+      expect(replace.lines[0]?.includes("巡检时接着找")).toBe(!onDemandOnly);
+      const gap = buildSeriesReport({ ...settings, seasons: [facts], noCoverage: true });
+      expect(gap.lines[0]?.includes("将持续尝试")).toBe(!onDemandOnly);
+    }
+  });
+});
 
 describe("formatBytes", () => {
   it("renders MB under a gigabyte and GB at/above it (one decimal)", () => {
@@ -196,6 +234,44 @@ describe("buildSeasonReport", () => {
     // The 4 unaired episodes are NOT a gap.
     expect(report.realMissing).toEqual([]);
     expect(report.lines[0]).toContain("已获取至最新第 12 集");
+  });
+
+  it("retires 心诉 E21/E22 provider-ahead flags on their Shanghai broadcast day", () => {
+    const s = season({ totalEpisodes: 30, latestAiredEpisode: 20 });
+    const rows = episodes({ season: s, obtained: codes(1, 1, 22) });
+    for (const row of rows.slice(20, 22)) {
+      row.airDate = "2026-12-27";
+      row.metadataStatus = "provider_ahead";
+    }
+    vi.useFakeTimers({ now: new Date("2026-12-26T16:00:00Z") });
+    let report;
+    try { report = buildSeasonReport({ titleName: "心诉", season: s, episodes: rows }); }
+    finally { vi.useRealTimers(); }
+    expect(report.lines[0]).not.toContain("资源超前");
+    expect(report.lines[0]).toContain("最新第 22 集");
+  });
+
+  it("does not count an explicitly postponed finale as missing or complete on a stale cursor", () => {
+    const s = season({ totalEpisodes: 6, latestAiredEpisode: 6 });
+    const rows = episodes({ season: s, obtained: codes(1, 1, 5) });
+    rows[5]!.airDate = "2099-01-01";
+    const report = () => buildSeasonReport({ titleName: "心诉", season: s, episodes: rows });
+    expect(report().realMissing).toEqual([]);
+    expect(report().lines[0]).toContain("最新第 5 集");
+    rows[5]!.obtained = true;
+    expect(report().status).toBe("airing");
+    expect(report().lines[0]).toContain("资源超前");
+  });
+
+  it("never formats an episode zero and notices an out-of-order provider-ahead episode", () => {
+    const s = season({ totalEpisodes: 4, latestAiredEpisode: 0 });
+    const empty = episodes({ season: s, obtained: [] });
+    expect(buildSeasonReport({ titleName: "心诉", season: s, episodes: empty }).lines[0]).toContain("尚未开播");
+    expect(buildSeriesReport({ titleName: "心诉", seasons: [{ season: s, episodes: empty }] }).lines[0]).toContain("尚未开播");
+    s.latestAiredEpisode = 3;
+    const rows = episodes({ season: s, obtained: codes(1, 1, 3) });
+    rows[1]!.airDate = "2099-01-01";
+    expect(buildSeasonReport({ titleName: "心诉", season: s, episodes: rows }).lines[0]).toContain("资源超前");
   });
 
   it("reports what we hold, not the aired cursor, when the resource is ahead of TMDB (资源超前)", () => {
@@ -381,7 +457,7 @@ describe("formatDailyDigestPushText", () => {
     const text = formatDailyDigestPushText([
       { id: "n_dune", workflowRunId: "run_dune", kind: "movie_init", title: "沙丘", body: "", createdAt: "2026-10-01T22:10:00.000Z", trigger: "scheduled", report },
     ]);
-    expect(text).toContain("- **沙丘** — 已获取入库 · ⚠️ 可能无中文字幕(兜底) · 5.2 GB");
+    expect(text).toContain("- **沙丘** — 已获取入库 · ⚠️ 可能无中文字幕 · 5.2 GB");
   });
 
   it("a film the patrol still cannot find reads as not found yet", () => {
@@ -436,7 +512,11 @@ describe("buildReplacementReport — a user-requested replace run", () => {
         { episode: "S01E24", outcome: "not_found" },
       ],
     });
-    expect(report).toMatchObject({ status: "replaced", lines: ["换好 1 集（E13），1 集还在找（E24）"] });
+    expect(report).toMatchObject({
+      status: "partial",
+      realMissing: ["S01E24"],
+      lines: ["换好 1 集（E13），1 集还在找（E24）"],
+    });
     expect(report.fileCount).toBeUndefined();
     expect(formatReportPushText(report)).not.toMatch(/入库|获取完成/);
   });

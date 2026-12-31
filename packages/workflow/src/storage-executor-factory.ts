@@ -7,7 +7,7 @@
  * Lives here (not in storage-brands.ts) because building the 115 executor pulls
  * in env/protected-wrapper concerns the brand-identity registry must stay free of.
  */
-import { GuangYaClient } from "./guangya-client.js";
+import { GuangYaClient, type GuangYaRotation } from "./drive-clients-node.js";
 import type { GuangYaClientOptions } from "./guangya-client.js";
 import { GuangYaStorageExecutor } from "./guangya-storage-executor.js";
 import { createProtectedPan115CookieStorageExecutorFromEnv } from "./pan115-storage-factory.js";
@@ -17,6 +17,7 @@ import { Pan123StorageExecutor } from "./pan123-storage-executor.js";
 import type { StorageExecutor } from "./ports.js";
 import { QuarkCookieClient, UC_PROFILE } from "./quark-cookie-client.js";
 import { QuarkStorageExecutor } from "./quark-storage-executor.js";
+import { guardedManualGet } from "./safe-external-url.js";
 import { TianyiClient } from "./tianyi-client.js";
 import type { TianyiClientOptions, TianyiCredential } from "./tianyi-client.js";
 import { TianyiStorageExecutor } from "./tianyi-storage-executor.js";
@@ -36,6 +37,7 @@ export function createExecutorForBrand(input: {
   /** Persist hook for refreshed token-auth credentials (光鸭 refresh rotates tokens;
    *  天翼 session 自愈轮换 sessionKey/accessToken). */
   onCredentialRefresh?: (creds: unknown) => void | Promise<void>;
+  rotateGuangYa?: GuangYaRotation;
 }): StorageExecutor {
   if (input.provider === "pan115") {
     const cookie = input.cookie ?? "";
@@ -70,6 +72,7 @@ export function createExecutorForBrand(input: {
     // Build options without ever setting optional keys to `undefined`
     // (exactOptionalPropertyTypes forbids it).
     const clientOptions: GuangYaClientOptions = {
+      allowTokenRefresh: Boolean(input.rotateGuangYa || input.onCredentialRefresh),
       accessToken: c.accessToken ?? "",
       refreshToken: c.refreshToken ?? "",
     };
@@ -81,7 +84,7 @@ export function createExecutorForBrand(input: {
       clientOptions.onTokensRefreshed = (t) => onRefresh(t);
     }
     return new GuangYaStorageExecutor({
-      client: new GuangYaClient(clientOptions),
+      client: new GuangYaClient({ ...clientOptions, ...(input.rotateGuangYa && { rotate: input.rotateGuangYa }) }),
       writeScopeDirectoryIds: input.scopeCids,
     });
   }
@@ -90,7 +93,7 @@ export function createExecutorForBrand(input: {
     // 纯 token 模型:v1 无凭证刷新(web 面无 refresh 端点,401 → Pan123AuthError
     // → registry isAuthError 冻结重扫),故不接 onCredentialRefresh。
     return new Pan123StorageExecutor({
-      client: new Pan123Client({ token: c.token ?? "" }),
+      client: new Pan123Client({ token: c.token ?? "", manualGet: guardedManualGet }),
       writeScopeDirectoryIds: input.scopeCids,
     });
   }
@@ -100,6 +103,7 @@ export function createExecutorForBrand(input: {
     // keys to `undefined`.
     const clientOptions: TianyiClientOptions = {
       sessionKey: c.sessionKey ?? "",
+      manualGet: guardedManualGet,
       accessToken: c.accessToken ?? "",
       refreshToken: c.refreshToken ?? "",
     };

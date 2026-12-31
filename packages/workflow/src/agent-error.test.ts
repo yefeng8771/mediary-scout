@@ -64,9 +64,31 @@ describe("describeAgentRunError", () => {
     ).toBe(LLM_RATE_LIMIT_GUIDANCE);
   });
 
+  it.each([
+    "您的账户已达到速率限制，请您控制请求频率",
+    "速率限制", "请求频率", "频率超限", "并发数超限", "访问过于频繁",
+  ])("gives LLM guidance for message-only throttling: %s", (message) => {
+    expect(describeAgentRunError(new Error(`Failed after 3 attempts. Last error: ${message}`)))
+      .toBe(LLM_RATE_LIMIT_GUIDANCE);
+  });
+
+  it.each(["UC_LIST_ITEMS_FAILED", "QUARK_API_FAILED", "网盘", "CONNECTOR_RATE_LIMITED"])(
+    "keeps %s upstream errors out of LLM guidance even when a wrapper carries 429", (code) => {
+      const error = Object.assign(new Error("访问过于频繁", { cause: { code } }), { statusCode: 429 });
+      expect(describeAgentRunError(error)).toBe(error.message);
+      expect(isLlmHttpStatusError(error)).toBe(false);
+    },
+  );
+
   it("maps a 429 status-code APICallError-shaped error to the rate-limit guidance", () => {
     const apiError = Object.assign(new Error("Too Many Requests"), { statusCode: 429 });
     expect(describeAgentRunError(apiError)).toBe(LLM_RATE_LIMIT_GUIDANCE);
+  });
+
+  it("maps explicit message-only HTTP 429 but not unrelated numeric identifiers", () => {
+    expect(describeAgentRunError(new Error("Request failed with status code 429"))).toBe(LLM_RATE_LIMIT_GUIDANCE);
+    expect(describeAgentRunError({ message: "请求频率超限" })).toBe(LLM_RATE_LIMIT_GUIDANCE);
+    expect(describeAgentRunError(new Error("Resource 429 not found"))).toBe("Resource 429 not found");
   });
 
   it("maps a 'rate limit exceeded' message to the rate-limit guidance", () => {
@@ -152,7 +174,7 @@ describe("describeAgentRunError", () => {
 
   it("uses the approved agnostic runtime-401 guidance text", () => {
     expect(LLM_AUTH_GUIDANCE).toBe(
-      "AI 模型鉴权失败(401):请到 设置 → AI 模型 检查 API Key 是否有效、模型是否有权限(任意 OpenAI 兼容服务,自带 key)。",
+      "AI 模型鉴权失败（401）：主机用户请到「设置 → 影伴与模型 → 模型中心」检查密钥是否有效、模型是否有权限；成员请联系影院主机。",
     );
   });
 });
@@ -233,7 +255,7 @@ describe("describeAgentRunError — does NOT misclassify netdisk (brand) auth er
 //
 // worker 的免费档文案只在这两个判定器（加上已有的 isLlmRateLimitError /
 // isLlmAuthError）命中时启用；识别不了就退回 agnostic 文案。口径与既有分类器
-// 同款保守：非 LLM 上游（网盘品牌、PanSou/Prowlarr 搜索源）一律短路为 false。
+// 同款保守：非 LLM 上游（网盘品牌、connector/Prowlarr 搜索源）一律短路为 false。
 describe("isLlmModelGoneError — 免费池模型下架（404 / model not found）", () => {
   it("matches 'model not found' gateway text", () => {
     expect(isLlmModelGoneError(new Error("Model not found: nvidia/nemotron-3-ultra-550b-a55b:free"))).toBe(true);
@@ -262,7 +284,7 @@ describe("isLlmModelGoneError — 免费池模型下架（404 / model not found�
   });
 
   it("does NOT match a netdisk/搜索源 error that mentions a model-ish word", () => {
-    expect(isLlmModelGoneError(new Error("PanSou search failed: upstream model route not found"))).toBe(false);
+    expect(isLlmModelGoneError(new Error("SOURCE_BAD_RESPONSE: upstream model route not found"))).toBe(false);
   });
 
   it("returns false for ordinary acquisition errors", () => {
@@ -307,7 +329,7 @@ describe("isLlmServerError — LLM 网关 5xx（服务波动）", () => {
     expect(isLlmServerError(outer)).toBe(true);
   });
 
-  it("short-circuits non-LLM upstreams (netdisk brand / PanSou / Prowlarr)", () => {
+  it("short-circuits non-LLM upstreams (netdisk brand / connector / Prowlarr)", () => {
     // Prowlarr 搜索源 503 带 "prowlarr" 前缀 —— 不是 Kilo 的锅。
     expect(isLlmServerError(new Error("Prowlarr search failed with HTTP 503"))).toBe(false);
     // 网盘品牌限流/5xx 同理。
@@ -321,11 +343,7 @@ describe("isLlmServerError — LLM 网关 5xx（服务波动）", () => {
   });
 });
 
-describe("isLlmHttpStatusError — message-only 状态形态（免费档退避门控，Copilot r6 M）", () => {
-  // 与 isLlmServerError 的分工：那边是「免费档失败文案」的短语分类器（刻意
-  // 不认裸数字），这边是 worker 退避门控的形态判定 —— 必须与 transient 层
-  // （httpStatusClassified 开启后）实际匹配的形态同源（transient-error.ts 的
-  // nodeCarriesHttpStatusShape），message-only 的 LLM 错才不会过不了门。
+describe("isLlmHttpStatusError — typed and message-only LLM backoff", () => {
   it("matches a message-only 'status code 429' (no numeric field — axios-style wrapper)", () => {
     expect(isLlmHttpStatusError(new Error("Request failed with status code 429"))).toBe(true);
   });
@@ -353,8 +371,8 @@ describe("isLlmHttpStatusError — message-only 状态形态（免费档退避�
     expect(isLlmHttpStatusError(Object.assign(new Error("PAN115_REQUEST_FAILED: 请求失败"), { statusCode: 502 }))).toBe(false);
   });
 
-  it("short-circuits search-source (PanSou/Prowlarr) 5xx errors", () => {
-    expect(isLlmHttpStatusError(new Error("PanSou search failed with HTTP 502"))).toBe(false);
+  it("short-circuits search-source (connector/Prowlarr) 5xx errors", () => {
+    expect(isLlmHttpStatusError(new Error("SOURCE_REQUEST_ERROR: HTTP 502"))).toBe(false);
     expect(isLlmHttpStatusError(new Error("Prowlarr query returned HTTP 520"))).toBe(false);
   });
 

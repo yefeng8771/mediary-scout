@@ -17,13 +17,15 @@ import {
 import { buildMovieReport, buildReplacementReport, emptyRunOutcome, formatReportPushText } from "./notification-report.js";
 import { classifyTransferBlock } from "./acquisition-v2/transfer-block.js";
 import { classifySearchSourceFault } from "./acquisition-v2/search-source-fault.js";
-import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "./ports.js";
+import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "./ports.js";
+import type { VerifiedMediaContext } from "./connector-protocol.js";
 import type { DeadLinkStore } from "./acquisition-v2/dead-links.js";
 import { readLandedSize, type LandedSize } from "./acquisition-v2/landed-size.js";
 import type { AgentToolEvent } from "./acquisition-v2/activity.js";
 import { runAcquisitionV2, type RunAcquisitionV2Request, type RunAcquisitionV2Result } from "./acquisition-v2/orchestrator.js";
 import type { JevJudge } from "./jev-judge.js";
 import type { LocalSubtitleLandingPort } from "./local-subtitles.js";
+import type { SubtitleProviderConfig } from "./multi-subtitle-provider.js";
 import { getQualityGuidance, getSearchRecipe } from "./acquisition-v2/search-profile.js";
 import { cleanSelectionPreferenceForPrompt, appliedSelectionPreference } from "./selection-preference.js";
 import { ensureMediaLibraryDirectory } from "./media-library-folder.js";
@@ -42,6 +44,8 @@ function defaultNowIso(): string {
 export interface RunMovieAcquisitionV2Request {
   title: MediaTitle;
   resourceProvider: ResourceProvider;
+  mediaContext?: VerifiedMediaContext;
+  metadataProvider?: MetadataProvider;
   storage: StorageExecutor;
   model: LanguageModel;
   workflowRunId: string;
@@ -57,11 +61,14 @@ export interface RunMovieAcquisitionV2Request {
   storageProvider?: string;
   /** assrt token (Settings → 字幕来源). Undefined = 字幕流程不触发。 */
   assrtToken?: string;
+  /** Multi-source subtitle config (assrt.net + SubDL). */
+  subtitleConfig?: SubtitleProviderConfig;
   /** Local persistent-volume subtitle landing port (shared across all 6 drives). */
   localSubtitlePort?: LocalSubtitleLandingPort;
   /** Optional Jev candidate prefilter (see orchestrator.jevJudge). */
   jevJudge?: JevJudge;
   deadLinkStore?: DeadLinkStore;
+  repairBlocked?: ReadonlySet<string>;
   /** Agent memory (see orchestrator.memory). */
   memory?: { store: AgentMemoryStore; accountId: string; drive?: string };
   /** A replace_request run (see orchestrator.userRequest; requestedEpisodes ["MOVIE"]). */
@@ -85,6 +92,7 @@ export interface RunMovieAcquisitionV2Request {
 
 /** The movie result plus the replace outcome of a replace_request run. */
 export type MovieAcquisitionV2Result = MovieWorkflowResult & {
+  episodeBindings?: import("./episode-binding.js").VerifiedEpisodeBinding[];
   replacement?: RunAcquisitionV2Result["replacement"];
   touchedTargetDrives?: RunAcquisitionV2Result["touchedTargetDrives"];
 };
@@ -117,6 +125,8 @@ export async function runMovieAcquisitionV2(
 
   const v2 = await runAcquisitionV2({
     provider: request.resourceProvider,
+    ...(request.mediaContext ? { mediaContext: request.mediaContext } : {}),
+    ...(request.metadataProvider ? { metadataProvider: request.metadataProvider } : {}),
     executor: request.storage,
     model: request.model,
     workflowRunId: request.workflowRunId,
@@ -141,9 +151,11 @@ export async function runMovieAcquisitionV2(
     ...(request.title.originCountries === undefined ? {} : { originCountries: request.title.originCountries }),
     ...(request.storageProvider === undefined ? {} : { storageProvider: request.storageProvider }),
     ...(request.assrtToken === undefined ? {} : { assrtToken: request.assrtToken }),
+    ...(request.subtitleConfig === undefined ? {} : { subtitleConfig: request.subtitleConfig }),
     ...(request.localSubtitlePort === undefined ? {} : { localSubtitlePort: request.localSubtitlePort }),
     ...(request.jevJudge === undefined ? {} : { jevJudge: request.jevJudge }),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
+    ...(request.repairBlocked && { repairBlocked: request.repairBlocked }),
     ...(request.memory ? { memory: request.memory } : {}),
     ...(request.userRequest ? { userRequest: request.userRequest } : {}),
     ...(request.protectExisting ? { protectExisting: request.protectExisting } : {}),
@@ -170,7 +182,14 @@ export async function runMovieAcquisitionV2(
     firstTouchedMovieDrive?.directoryIds[0] ?? movieDirectoryId;
   let landed: { fileCount: number; totalBytes: number } | undefined;
   if (obtained && !request.userRequest) {
-    if (firstTouchedMovieDrive) {
+    const movieBinding = v2.coverage.bindings.find((b) => b.code === "MOVIE");
+    const boundVideos = movieBinding?.files.filter((f) => f.role === "video") ?? [];
+    if (boundVideos.length > 0) {
+      landed = {
+        fileCount: boundVideos.length,
+        totalBytes: boundVideos.reduce((sum, f) => sum + f.sizeBytes, 0),
+      };
+    } else if (firstTouchedMovieDrive) {
       landed = await readLandedSize(firstTouchedMovieDrive.executor, firstTouchedMovieDrive.directoryIds);
     } else if (!multiDrive) {
       landed = await readLandedSize(request.storage, [movieDirectoryId]);
@@ -195,6 +214,7 @@ export async function runMovieAcquisitionV2(
   });
   return {
     ...result,
+    episodeBindings: v2.coverage.bindings,
     ...(v2.replacement ? { replacement: v2.replacement } : {}),
     ...(v2.touchedTargetDrives ? { touchedTargetDrives: v2.touchedTargetDrives } : {}),
   };
@@ -230,6 +250,9 @@ function buildResult(input: {
   }).map((episode) => ({ ...episode, obtained: input.obtained }));
 
   const t = input.request.title;
+  const onDemandOnly = input.request.resourceProvider.web?.only === true;
+  const sourceFault = classifySearchSourceFault(input.auditEvents);
+  const status = sourceFault?.webSearchIncomplete ? "failed" : input.status;
   const selectionPreference = appliedSelectionPreference(input.auditEvents);
   const meta = {
     posterPath: t.posterPath ?? null,
@@ -242,15 +265,25 @@ function buildResult(input: {
     const report = buildReplacementReport({
       titleName: t.title,
       movie: true,
+      onDemandOnly,
       results: input.replacementResults ?? [],
       transferBlockReason: classifyTransferBlock(input.attempts)?.reason ?? null,
-      searchSourceFaultReason: classifySearchSourceFault(input.auditEvents)?.reason ?? null,
+      searchSourceFaultReason: sourceFault?.reason ?? null,
       meta,
     });
     const notification: NotificationEvent = {
       id: `notification_${input.request.workflowRunId}`,
       workflowRunId: input.request.workflowRunId,
-      kind: report.status === "failed" ? "transfer_failed" : "replacement_done",
+      kind:
+        report.status === "failed"
+          ? "transfer_failed"
+          : report.status === "no_coverage"
+            ? "no_coverage"
+            : report.status === "partial"
+              ? "partial"
+              : report.status === "airing"
+                ? "episodes_restored"
+                : "replacement_done",
       title: t.title,
       body: formatReportPushText(report),
       createdAt: input.now(),
@@ -258,7 +291,7 @@ function buildResult(input: {
       report,
     };
     return {
-      status: input.status,
+      status,
       title: t,
       season,
       episodes,
@@ -286,7 +319,8 @@ function buildResult(input: {
         ...baseReport,
         ...emptyRunOutcome(
           classifyTransferBlock(input.attempts)?.reason ?? null,
-          classifySearchSourceFault(input.auditEvents)?.reason ?? null,
+          sourceFault?.reason ?? null,
+          onDemandOnly,
         ),
       };
   const notification: NotificationEvent = {
@@ -303,7 +337,7 @@ function buildResult(input: {
   };
 
   return {
-    status: input.status,
+    status,
     title: input.request.title,
     season,
     episodes,

@@ -1,4 +1,4 @@
-# media-track 自部署:一把拉起 web(Next + 进程内 worker) / Postgres / PanSou。
+# media-track 自部署:一把拉起 web(Next + 进程内 worker) / Postgres。
 #   docker compose up -d   →   打开 http://<host>:3000   →   设置页扫码连 115 即用
 # TMDB 经 §1 CF Worker 开箱即用;LLM key / 自己的 TMDB key / Prowlarr 在设置页填。
 # ---- Docker Hub 镜像源(墙内必读) ----
@@ -18,7 +18,6 @@
 # 换一个不通就换下一个 —— 公共镜像站会轮流失效,别只记住一个。
 #
 # 留空(默认)= 直连 Docker Hub 官方,境外网络无需任何设置。
-# 注意 pansou 走的是 ghcr.io,**不受此变量影响**(ghcr 在墙内通常可直连)。
 #
 # build 阶段(Dockerfile 里的 node 基础镜像)要同一个值:
 #   docker compose build --build-arg DOCKER_MIRROR=docker.1ms.run web
@@ -48,31 +47,11 @@ services:
     logging: *default-logging
     restart: unless-stopped
 
-  pansou:
-    # From ghcr.io — a Docker Hub registry mirror does NOT cover this. If ghcr is
-    # blocked (mainland China), set PANSOU_IMAGE in .env to a ghcr mirror/proxy.
-    image: ${PANSOU_IMAGE:-ghcr.io/fish2018/pansou-web:latest}
-    # Good channel/plugin defaults (115 + 网盘源 Telegram channels). WITHOUT this,
-    # a fresh pansou-web indexes only magnet channels and returns ZERO 115 shares —
-    # the agent then never sees the good 网盘 4K/REMUX resources. See the file header.
-    env_file:
-      - deploy/pansou.channels.env
-    # Forward optional outbound proxy vars from `.env` so mainland self-hosters who
-    # configure HTTP_PROXY/HTTPS_PROXY give the bundled PanSou container Telegram access too.
-    environment:
-      HTTP_PROXY: ${HTTP_PROXY:-}
-      HTTPS_PROXY: ${HTTPS_PROXY:-}
-      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,pansou,postgres,web}
-      http_proxy: ${http_proxy:-${HTTP_PROXY:-}}
-      https_proxy: ${https_proxy:-${HTTPS_PROXY:-}}
-      no_proxy: ${no_proxy:-${NO_PROXY:-localhost,127.0.0.1,pansou,postgres,web}}
-    logging: *default-logging
-    restart: unless-stopped
-
   web:
     build:
       context: .
       args:
+        GOPROXY: "${GOPROXY:-https://goproxy.cn|https://proxy.golang.org,direct}"
         MEDIA_TRACK_ALLOWED_ORIGINS: ${MEDIA_TRACK_ALLOWED_ORIGINS:-}
         # Per-commit build stamp (+ source-COPY cache-bust). scripts/deploy.sh sets
         # GIT_SHA=$(git rev-parse HEAD); the Dockerfile stamps it into the image as
@@ -87,27 +66,25 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      pansou:
-        condition: service_started
     environment:
       # App self-creates its schema on first query (CREATE TABLE IF NOT EXISTS).
       MEDIA_TRACK_POSTGRES_URL: postgres://mediatrack:mediatrack@postgres:5432/mediatrack
-      # Bundled PanSou via the compose service name (override per-instance in 设置).
-      PANSOU_BASE_URL: http://pansou
       MEDIA_TRACK_SEARCH_PROVIDER: tmdb
-      MEDIA_TRACK_WORKFLOW_ADAPTER: pansou
+      MEDIA_TRACK_WORKFLOW_ADAPTER: connector
+      MEDIA_TRACK_EXA_MCP: ${MEDIA_TRACK_EXA_MCP:-1}
       MEDIA_TRACK_STORAGE_ADAPTER: "115"
-      # Live trio: pansou + 115 REQUIRE the vercel-ai agent (assertWorkflowAgentAdapterPolicy).
+      # Live connector or 115 adapters require the vercel-ai agent (assertWorkflowAgentAdapterPolicy).
       # "real" is not a valid value — it fails the policy and the worker can never drain the
       # queue (获取 stuck "排队", category dirs never provisioned). Must be vercel-ai.
       MEDIA_TRACK_AGENT_ADAPTER: vercel-ai
       MEDIA_TRACK_DEMO_SEED: "0"
       # 本地持久化数据目录（六盘统一外挂字幕等存放在命名卷 mediary-data 中，升级重建不丢）。
       MEDIA_TRACK_DATA_DIR: /app/data
-      # 隧道 token 也给 web:设置页「远程访问」用它作实例身份，向 Mediary Connect
-      # 报到查状态(仅发 Bearer 头做存活探针,不回传任何端点信息)。不传的话已开通
-      # 的实例会把自己显示成「未开通」。cloudflared 那边同样需要它,两处读同一个
-      # .env 变量。未设时为空 → tab 显示未开通,这正是自建/未开通实例的正确状态。
+      # Makes the control available. No tunnel is created until the owner opts in.
+      MEDIA_TRACK_REMOTE_ACCESS: ${MEDIA_TRACK_REMOTE_ACCESS:-1}
+      # Makes Tailscale available in Settings. No node until the owner opts in.
+      MEDIA_TRACK_TAILNET: ${MEDIA_TRACK_TAILNET:-1}
+      # 可选的 Cloudflare Tunnel token（自建隧道时与 cloudflared 共用同一个 .env 变量）。
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
       # 可观测性:完整有序的 agent 逐步轨迹始终落 agent_steps 表(psql 即可复盘)。
       # 额外把每一步打到 stdout(docker compose logs web)是 OPT-IN —— 它会把工具参数
@@ -162,19 +139,10 @@ services:
     logging: *default-logging
     restart: unless-stopped
 
-  # Optional public HTTPS via Cloudflare Tunnel (no public IP, no open ports).
-  # Off by default — only starts under `--profile tunnel`.
-  #   1. Create a tunnel in the Cloudflare Zero Trust dashboard, set its public
-  #      hostname's service URL to  http://web:3000  (the compose service name —
-  #      NOT localhost), and copy the connector token.
-  #   2. Put TUNNEL_TOKEN=<token> in .env  (compose reads .env for interpolation).
-  #   3. docker compose --profile tunnel up -d
-  #   4. ⚠️ Gate the hostname: open http://<host>:${WEB_PORT:-3000}/login on the LAN and set an access
-  #      password (the first one can only be set from the LAN; remote requests then require
-  #      login while the LAN stays open), or put Cloudflare Access in front.
-  #      See docs/deploy.md → 「必须有门禁」. Never expose the hostname unless at
-  #      least one of those two gates is in place.
-  # See docs/deploy.md → 「方式二:Cloudflare Tunnel」 for the full walkthrough.
+  # Optional advanced compatibility profile (`--profile tunnel`, off by default).
+  # The built-in OpenTunnel option needs no connector container. For a self-managed
+  # Cloudflare Tunnel, configure MEDIA_TRACK_PROXY_ORIGIN and use the dedicated
+  # upstream (web:3301). Never forward web:3000. See docs/deploy.md.
   cloudflared:
     image: ${DOCKER_MIRROR:+${DOCKER_MIRROR}/}cloudflare/cloudflared:latest
     command: tunnel --no-autoupdate run

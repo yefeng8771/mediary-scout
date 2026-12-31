@@ -1,70 +1,82 @@
-/** 设置页 tab 的纯模型：id/标签/解析/URL 写回。UI 无关，node 环境可测。 */
-
 export const SETTINGS_TABS = [
-  { id: "drives", label: "网盘" },
-  { id: "services", label: "资源与服务" },
-  { id: "preferences", label: "获取偏好" },
-  { id: "patrol", label: "巡检与通知" },
-  { id: "update", label: "更新" },
-  { id: "account", label: "账号" },
-  { id: "remote", label: "远程访问" },
+  { id: "drives", label: "网盘与片源" },
+  { id: "playback", label: "播放" },
+  { id: "sync", label: "多端同步" },
+  { id: "cue", label: "影伴与模型" },
+  { id: "patrol", label: "自动追更" },
+  { id: "update", label: "系统与更新" },
 ] as const;
 
 export type SettingsTabId = (typeof SETTINGS_TABS)[number]["id"];
-
 export const DEFAULT_SETTINGS_TAB: SettingsTabId = "drives";
-
-const TAB_IDS = new Set<string>(SETTINGS_TABS.map((tab) => tab.id));
-
-/**
- * Tabs whose visibility is NOT derivable client-side and is instead observed
- * from whether their slot actually streamed content (server-rendered `null`
- * → hide). See the MutationObserver in `settings-tabs.tsx` for why the flag
- * cannot simply be read from env at build time.
- *
- * Members render `null` for the same class of reason (not the站主 /
- * feature off / 演示站), so they share one mechanism — but their visibility is
- * INDEPENDENT: 多用户关时 account 隐藏而 remote 仍可显示；演示站只藏 update。
- */
-export const OBSERVED_SETTINGS_TABS = ["account", "remote", "update"] as const;
-
+export const OBSERVED_SETTINGS_TABS = ["sync", "update"] as const;
 export type ObservedSettingsTabId = (typeof OBSERVED_SETTINGS_TABS)[number];
-
-/** 受观察 tab 的可见性映射。缺省 = 不可见（fail-closed，与 tablist 保持一致）。 */
 export type SettingsTabVisibility = Partial<Record<ObservedSettingsTabId, boolean>>;
 
-/** legacy 深链锚点（account-identity 菜单）→ 账号 tab。 */
-const ACCOUNT_HASHES = new Set(["#password", "#accounts"]);
+export function visibleSettingsTabs(visibility: SettingsTabVisibility, viewer = false) {
+  return SETTINGS_TABS.filter(({ id }) => {
+    if (id === "sync" || id === "update") return !!visibility[id];
+    return !viewer || (id !== "drives" && id !== "patrol");
+  }).map(tab => viewer && tab.id === "cue" ? { ...tab, label: "影伴与隐私" } : tab);
+}
 
-/**
- * @param visible 受观察 tab 的可见性。为兼容旧调用点，传布尔时只表示
- *   「账号 tab 可见」——它绝不顺带放开 remote，否则任一受观察 tab 的深链
- *   就能借另一个 tab 的可见性绕过 fail-closed。
- */
+const ACCESS_HASHES = new Set(["#remote-access", "#tailnet", "#opentunnel", "#reverse-proxy", "#access-password"]);
+const VIEWER_UNAVAILABLE_HASHES = new Set([
+  ...ACCESS_HASHES, "#llm", "#companion-channels",
+  "#virtual-emby", "#sources", "#source-list", "#subtitle-sources",
+]);
+
+export function isViewerUnavailableHash(hash: string | undefined): boolean {
+  if (!hash) return false;
+  return hash.startsWith("#drive-") || VIEWER_UNAVAILABLE_HASHES.has(hash);
+}
+
+/** Keep old bookmarks useful, including a direct link from a dropped drive. */
 export function resolveSettingsTab(
   param: string | null | undefined,
   visible: SettingsTabVisibility | boolean,
   hash?: string,
+  viewer = false,
 ): SettingsTabId {
-  const visibility: SettingsTabVisibility =
-    typeof visible === "boolean" ? { account: visible } : visible;
-  const candidate =
-    param && TAB_IDS.has(param)
-      ? (param as SettingsTabId)
-      : !param && hash && ACCOUNT_HASHES.has(hash)
-        ? "account"
-        : DEFAULT_SETTINGS_TAB;
-  if (isObservedTab(candidate) && visibility[candidate] !== true) return DEFAULT_SETTINGS_TAB;
-  return candidate;
+  const visibility = typeof visible === "boolean" ? { update: visible } : visible;
+  const tabs = visibleSettingsTabs(visibility, viewer);
+  let requested: string | null | undefined;
+  if (viewer && isViewerUnavailableHash(hash)) {
+    return visibility.sync ? "sync" : "playback";
+  }
+  if (hash && ACCESS_HASHES.has(hash) || hash === "#system-update") {
+    requested = "update";
+  } else if (hash === "#mediary-sync" || hash === "#sync-pass" || hash === "#price" || hash === "#benefits" || hash === "#joining") {
+    requested = "sync";
+  } else if (hash === "#llm" || hash === "#companion-channels") {
+    requested = "cue";
+  } else if (hash === "#virtual-emby") {
+    requested = "playback";
+  } else if (param === "services" || hash === "#sources" || hash === "#source-list" ||
+    hash === "#subtitle-sources" || hash?.startsWith("#drive-")) {
+    requested = "drives";
+  } else {
+    requested = param;
+  }
+  if (viewer && (requested === "drives" || requested === "patrol")) return visibility.sync ? "sync" : "playback";
+  return tabs.find(tab => tab.id === requested)?.id ?? (viewer ? "playback" : DEFAULT_SETTINGS_TAB);
 }
 
-function isObservedTab(tab: SettingsTabId): tab is ObservedSettingsTabId {
-  return (OBSERVED_SETTINGS_TABS as readonly SettingsTabId[]).includes(tab);
+export function isSettingsTabSelectedInUrl(
+  current: URLSearchParams,
+  tab: SettingsTabId,
+  hash: string,
+  viewer = false,
+): boolean {
+  if (hash || current.get("check") === "sources") return false;
+  const param = current.get("tab");
+  if (viewer) return param === tab || (param === null && tab === "playback");
+  return tab === DEFAULT_SETTINGS_TAB ? param === null : param === tab;
 }
 
-/** 写回 URL query：保留其他参数（?w 工作区）；默认 tab 不留 tab 参数。 */
 export function settingsTabQuery(current: URLSearchParams, tab: SettingsTabId): string {
   const next = new URLSearchParams(current);
+  if (next.get("check") === "sources") next.delete("check");
   if (tab === DEFAULT_SETTINGS_TAB) next.delete("tab");
   else next.set("tab", tab);
   next.sort();

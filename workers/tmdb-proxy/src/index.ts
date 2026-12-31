@@ -1,4 +1,10 @@
-import { handleTmdbProxy, runScheduledRefresh, type EdgeCacheLike, type KvLike } from "./handler";
+import {
+  handleTmdbProxy,
+  runScheduledModelsRefresh,
+  runScheduledRefresh,
+  type EdgeCacheLike,
+  type KvLike,
+} from "./handler";
 
 export interface Env {
   TMDB_CACHE: KvLike;
@@ -26,7 +32,9 @@ export default {
     env: Env,
     ctx?: { waitUntil(p: Promise<unknown>): void },
   ): Promise<Response> {
-    if (!env.TMDB_READ_TOKEN) {
+    const pathname = new URL(request.url).pathname;
+    const isModelsRoute = pathname === "/models" || pathname === "/models/";
+    if (!env.TMDB_READ_TOKEN && !isModelsRoute) {
       return new Response("Proxy misconfigured: missing TMDB_READ_TOKEN secret", { status: 500 });
     }
     const extraTokens = parseExtraTokens(env.TMDB_READ_TOKENS);
@@ -34,7 +42,7 @@ export default {
     return handleTmdbProxy({
       request,
       kv: env.TMDB_CACHE,
-      token: env.TMDB_READ_TOKEN,
+      token: env.TMDB_READ_TOKEN ?? "",
       ...(extraTokens.length > 0 ? { extraTokens } : {}),
       ...(edgeCache ? { edgeCache } : {}),
       ...(ctx ? { waitUntil: (p) => ctx.waitUntil(p) } : {}),
@@ -45,9 +53,10 @@ export default {
   // no user open ever triggers a TMDB request. waitUntil keeps the worker alive
   // until the refresh settles.
   async scheduled(_event: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }): Promise<void> {
-    if (!env.TMDB_READ_TOKEN) {
-      return;
+    const tasks: Array<Promise<unknown>> = [runScheduledModelsRefresh({ kv: env.TMDB_CACHE })];
+    if (env.TMDB_READ_TOKEN) {
+      tasks.push(runScheduledRefresh({ kv: env.TMDB_CACHE, token: env.TMDB_READ_TOKEN }));
     }
-    ctx.waitUntil(runScheduledRefresh({ kv: env.TMDB_CACHE, token: env.TMDB_READ_TOKEN }));
+    ctx.waitUntil(Promise.all(tasks));
   },
 };

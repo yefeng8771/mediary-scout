@@ -1,12 +1,10 @@
 import { Suspense } from "react";
-import { AppSidebar } from "../../components/app-sidebar";
+import { connection } from "next/server";
+import { CinemaShell } from "../../components/cinema-shell";
 import { ActivityFeed } from "../../components/activity-feed";
-import { GitHubNameplate } from "../../components/github-nameplate";
+import { getHasSpaceAttention } from "../../lib/cinema-library";
 import { resolveGlobalWorkspace } from "../../lib/workflow-runtime";
 
-// `searchParams` (the active drive `?w`) is a dynamic input + a DB read. Reading it
-// inside a Suspense boundary lets the static app shell prerender instead of the
-// whole route blocking on it (cacheComponents "blocking-route"). Mirrors page.tsx.
 export default function ActivityPage({
   searchParams,
 }: {
@@ -21,32 +19,37 @@ export default function ActivityPage({
 
 function ActivityShell() {
   return (
-    <div className="app-shell">
-      <AppSidebar active="activity" />
-      <main className="main product-main" aria-busy="true" />
-    </div>
+    <CinemaShell active="none">
+      <div className="m2-container" aria-busy="true">
+        <div className="mx-auto w-full max-w-[860px]">
+          <div className="mb-6 h-12 w-56 animate-pulse rounded-xl bg-[var(--m2-paper-1)]" />
+          <div className="flex flex-col gap-5">
+            <div className="h-36 animate-pulse rounded-[20px] bg-[var(--m2-paper-1)]" />
+            <div className="h-28 animate-pulse rounded-[20px] bg-[var(--m2-paper-1)]" />
+          </div>
+        </div>
+      </div>
+    </CinemaShell>
   );
 }
 
 async function ActivitySurface({ searchParams }: { searchParams: Promise<{ w?: string }> }) {
+  await connection();
   const { w } = await searchParams;
   const workspace = await resolveGlobalWorkspace(w);
+  const hasSpaceAttention = await getHasSpaceAttention(workspace.activeStorageId).catch(() => false);
   return (
-    <div className="app-shell">
-      <AppSidebar active="activity" basePath={workspace.basePath} activeStorageId={workspace.activeStorageId} />
-      <main className="main product-main">
-        <div className="section-heading library-heading">
-          <div>
-            <h1>活动</h1>
-            <p>点了获取之后，资源在这里逐个被处理 —— 看得见 agent 正在干什么</p>
-          </div>
-        </div>
-        {/* ActivityFeed is a client component in the page's STATIC shell (not inside a
-            Suspense'd async server component — those don't hydrate, which froze the
-            live poll). It self-fetches /api/activity on mount and polls. */}
-        <ActivityFeed storageId={workspace.activeStorageId} />
-        <GitHubNameplate />
-      </main>
-    </div>
+    <CinemaShell
+      active="none"
+      storageId={workspace.activeStorageId}
+      hasSpaceAttention={hasSpaceAttention}
+    >
+      <div className="m2-container">
+        <h1 className="m2-display mx-auto mt-0 mb-6 w-full max-w-[860px] text-2xl font-semibold text-[var(--m2-ink)]">
+          后台获取队列
+        </h1>
+        <ActivityFeed storageId={w || undefined} />
+      </div>
+    </CinemaShell>
   );
 }

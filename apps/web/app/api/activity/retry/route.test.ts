@@ -1,24 +1,43 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
+vi.mock("next/server", async () => {
+  const actual = await vi.importActual<typeof import("next/server")>("next/server");
+  return { ...actual, connection: vi.fn(async () => undefined) };
+});
+
 vi.mock("../../../../lib/demo-mode", () => ({ isDemoMode: vi.fn(() => false) }));
 
 const retryFailedWorkflowRun = vi.fn();
 const getWorkflowRunSnapshot = vi.fn();
+const getCurrentAccountId = vi.fn(async () => "acct_default");
+const resolveQueueStorage = vi.fn();
+const checkQueueDiscovery = vi.fn();
 
 vi.mock("../../../../lib/workflow-runtime", () => ({
-  getCurrentAccountId: vi.fn(async () => "acct_default"),
-  getWorkflowRepository: vi.fn(() => ({ retryFailedWorkflowRun, getWorkflowRunSnapshot })),
+  getCurrentAccountId: () => getCurrentAccountId(),
+  getWorkflowRepository: vi.fn(() => ({ retryFailedWorkflowRun, getWorkflowRunSnapshot, getAccountSetting: async () => null })),
+  resolveQueueStorage: (...args: unknown[]) => resolveQueueStorage(...args),
+  checkQueueDiscovery: (...args: unknown[]) => checkQueueDiscovery(...args),
 }));
 
+vi.mock("../../../../lib/sync", { spy: true });
+
 import { isDemoMode } from "../../../../lib/demo-mode";
+import { routeMediarySyncAcquisition } from "../../../../lib/sync";
 import { POST } from "./route";
 
-function post(body: unknown) {
+function post(body: unknown, headers?: Record<string, string>) {
   return POST(
     new NextRequest("http://localhost/api/activity/retry", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        host: "localhost",
+        origin: "http://localhost",
+        "sec-fetch-site": "same-origin",
+        "content-type": "application/json",
+        ...headers,
+      },
       body: JSON.stringify(body),
     }),
   );
@@ -27,17 +46,48 @@ function post(body: unknown) {
 describe("POST /api/activity/retry", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(routeMediarySyncAcquisition).mockReset();
     vi.mocked(isDemoMode).mockReturnValue(false);
+    getCurrentAccountId.mockResolvedValue("acct_default");
+    resolveQueueStorage.mockResolvedValue({ id: "drive", provider: "quark", frozen: false, unknown: false });
+    checkQueueDiscovery.mockResolvedValue(null);
   });
 
-  it("returns the retried result without a reason (and does not re-read the run)", async () => {
-    retryFailedWorkflowRun.mockResolvedValue({ status: "retried" });
-
-    const body = (await (await post({ runId: "r1" })).json()) as Record<string, unknown>;
-
-    expect(body).toEqual({ status: "retried" });
-    // Happy path stays a single query — the snapshot read is refusal-path only.
+  it("never submits a read-only viewer reference to the local workflow", async () => {
+    expect((await post({ runId: "remote:1234567890abcdef12345678" })).status).toBe(403);
     expect(getWorkflowRunSnapshot).not.toHaveBeenCalled();
+  });
+
+  it("returns the retried result after checking the failed run's workspace", async () => {
+    retryFailedWorkflowRun.mockResolvedValue({ status: "retried" });
+    getWorkflowRunSnapshot.mockResolvedValue({ connectedStorageId: "drive", workflowRun: { kind: "type2_init", status: "failed" } });
+    expect(await (await post({ runId: "r1" })).json()).toEqual({ status: "retried" });
+    expect(getWorkflowRunSnapshot).toHaveBeenCalledWith("r1", "acct_default");
+    expect(resolveQueueStorage).toHaveBeenCalledWith("acct_default", "drive", expect.anything());
+    expect(checkQueueDiscovery).toHaveBeenCalledBefore(retryFailedWorkflowRun);
+  });
+
+  it("does not requeue a claimable failed run when discovery is unavailable", async () => {
+    getWorkflowRunSnapshot.mockResolvedValue({ connectedStorageId: "drive", workflowRun: { kind: "type2_init", status: "failed" } });
+    checkQueueDiscovery.mockResolvedValue({ status: "unsupported", message: "Configure a connector" });
+    expect(await (await post({ runId: "r1" })).json()).toEqual({ status: "not_retriable", reason: "discovery_unavailable", message: "Configure a connector" });
+    expect(checkQueueDiscovery).toHaveBeenCalledWith(expect.anything(), "acct_default", expect.objectContaining({ id: "drive" }), "drive");
+    expect(retryFailedWorkflowRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ status: "already_running_on_peer", peer: { deviceId: "peer", label: "客厅" }, since: 1 }, 200, "设备「客厅」正在处理中，无需重复提交。"],
+    [{ status: "already_queued", ticketKey: "key" }, 200, "这项任务已在队列中，无需重复提交。"],
+    [{ status: "dispatched_to_peer", peer: { deviceId: "peer", label: "客厅" }, ticketKey: "key" }, 202, "已交给影院主机「客厅」处理。"],
+    [{ status: "queued_waiting_for_peer", waitingFor: [], ticketKey: "key" }, 202, "影院主机当前离线，上线后自动接手。"],
+  ] as const)("reports remote receipt %j with the correct admission result", async (receipt, status, message) => {
+    getWorkflowRunSnapshot.mockResolvedValue({ connectedStorageId: "drive", workflowRun: { kind: "type2_init", status: "failed" } });
+    vi.mocked(routeMediarySyncAcquisition).mockResolvedValueOnce(receipt.status === "queued_waiting_for_peer" ? { ...receipt, waitingFor: [] } : receipt);
+    const response = await post({ runId: "r1" });
+    expect(response.status).toBe(status);
+    expect(await response.json()).toEqual(status === 200 ? { status: "not_retriable", reason: "not_failed", message }
+      : { status: "retried", message, ...(receipt.status === "dispatched_to_peer" ? { delegatedToLabel: receipt.peer.label } : {}) });
+    expect(retryFailedWorkflowRun).not.toHaveBeenCalled();
   });
 
   it("reports kind_not_retriable for a patrol run so the UI can explain the real remedy", async () => {
@@ -101,6 +151,23 @@ describe("POST /api/activity/retry", () => {
     const res = await post({ runId: "r1" });
 
     expect(res.status).toBe(403);
+    expect(retryFailedWorkflowRun).not.toHaveBeenCalled();
+  });
+
+  it("rejects cross-origin requests with 403, non-JSON content-type with 415, and unauthenticated callers with 401", async () => {
+    const csrfRes = await post(
+      { runId: "r1" },
+      { origin: "https://evil.example", "sec-fetch-site": "cross-site" },
+    );
+    expect(csrfRes.status).toBe(403);
+
+    const badTypeRes = await post({ runId: "r1" }, { "content-type": "text/plain" });
+    expect(badTypeRes.status).toBe(415);
+
+    getCurrentAccountId.mockResolvedValue("acct_unauthenticated");
+    const unauthRes = await post({ runId: "r1" });
+    expect(unauthRes.status).toBe(401);
+
     expect(retryFailedWorkflowRun).not.toHaveBeenCalled();
   });
 });

@@ -1,6 +1,19 @@
-import { createHash, randomBytes } from "node:crypto";
+import { isRemoteRequest, publicScope, singleCookie, REMOTE_INGRESS_HEADER, REMEMBER_SECONDS, TEMPORARY_SESSION_SECONDS, type BrowserScope } from "./request-boundary";
+import { DAILY_SWEEP_TIMES_SETTING_KEY, PATROL_CONCURRENCY_SETTING_KEY } from "@media-track/workflow";
+export { DAILY_SWEEP_TIMES_SETTING_KEY, PATROL_CONCURRENCY_SETTING_KEY };
+import { DEFAULT_DAILY_SWEEP_TIME, HHMM_RE } from "./daily-sweep";
+export { DEFAULT_DAILY_SWEEP_TIME };
+import { deviceKey } from "./remote-identity";
+import { verifiedTailnet } from "./tailnet-media";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { resolveIsDesktop } from "./playback-mode";
 import type { LanguageModel } from "ai";
 import { isAgentMemoryEnabled } from "./agent-memory-server";
+import { createPinnedEndpointFetch, cueEndpointScope, sameLlmOrigin } from "./llm-endpoint-guard";
+import { activeModelRef, echoesCredential, sensitiveModelId, detectLlmProviderPreset, readModelStatus, sameLlmEndpoint, type ModelCenterView, type ModelRole } from "./llm-providers";
+import { resolveCenterRoute, type ResolvedAgentModel } from "./llm-routing";
+import { LLM_API_KEY_SETTING_KEY, LLM_BASE_URL_SETTING_KEY, LLM_MODEL_ID_SETTING_KEY,
+  LLM_KILO_KEY_BINDING_SETTING_KEY, kiloKeyBinding } from "./llm-model-center";
 import { cache } from "react";
 import {
   checkLoginAllowed,
@@ -9,12 +22,12 @@ import {
   normalizeThrottleKey,
 } from "./login-throttle";
 import {
-  PanSouResourceProvider,
+  NO_SEARCH_SOURCE_MESSAGE,
+  discoveryChannelsForStorageBrand,
+  queryExclusion,
+  resolveWorkflowSearchAdapter,
   createProtectedPan115CookieStorageExecutorFromEnv,
   createBootstrapPan115CookieStorageExecutor,
-  CompositeResourceProvider,
-  ProwlarrResourceProvider,
-  HaisouResourceProvider,
   createJevJudge,
   DEFAULT_JEV_BASE_URL,
   type JevJudge,
@@ -25,21 +38,35 @@ import {
   resolveLocalImageCacheMaxBytes,
   resolveLocalImageCacheRootDir,
   warmLibraryTmdbEnrichment,
-  isVirtualEmbyEnabled,
+  backfillTrackedTitleGenres,
+  DEFAULT_WARM_PASS_BUDGET_MS,
   type TmdbAccess,
   type TmdbEnrichmentTarget,
   type ConnectedStorage,
   episodeCode,
+  ExaResourceProvider,
   FakeResourceProvider,
   FakeStorageExecutor,
   FINISHED_RUN_RETENTION_MS,
   createAgentModel,
   createAgentModelFromEnv,
+  resolveAgentModelEnvApiKey,
   createStubAcquisitionModel,
   FREE_LLM_PRESET,
+  MUSE_PROACTIVE_SETTING_KEY,
+  buildTitleIntentNoteSettingKey,
+  cleanSelectionPreferenceForPrompt,
+  composeSelectionPreferenceWithTitleNote,
+  evaluateProactiveNotificationPolicy,
   isFreeLlmPreset,
   isBlankEnvValue,
+  normalizeDiscoveryBaseUrl,
+  isUrgentAccountActionNotice,
+  sanitizeLlmApiKey,
   llmConfigError,
+  matchesProactiveMutedKeyword,
+  parseProactivePolicy,
+  parseTitleIntentNoteSetting,
   resolveRuntimeSelectionPreference,
   formatDailyDigestPushText,
   scheduledDigestItems,
@@ -50,10 +77,14 @@ import {
   prepareSeriesTarget,
   prepareTrackingTarget,
   queueMovieAcquisition,
+  queueCopyRepair,
   queueSeriesInitialization,
   queueTrackingInitialization,
   reserveMovie,
   enqueueUrgentReplaceRequests,
+  queueReplaceRequest,
+  type UserMessageScope,
+  userMessageDrive,
   runQueuedMovieAcquisition,
   runQueuedReplaceRequest,
   runQueuedStagingRecovery,
@@ -66,21 +97,32 @@ import {
   extractLandedMediaEvents,
   refreshConfiguredMediaServers,
   createPostgresWorkflowRepositorySync,
+  MigrationSnapshotError,
   createSqliteWorkflowRepository,
   migrateLegacyCookieToDefaultAccount,
   resolveStorageBinding,
   provisionCategoryDirs,
   parsePan115Uid,
   createExecutorForBrand,
+  guardedManualGet,
   getStorageBrand,
   isRegisteredStorageProvider,
-  allowedResourceTypesForProviders,
+  shortDriveLabel,
+  planLibraryCleanup,
+  executeLibraryCleanup,
+  deleteLocalSubtitleFileAndRecord,
+  type LibraryCleanupDrive,
+  type LibraryCleanupDriveResult,
+  type LibraryCleanupPlan,
+  type LibraryCleanupTarget,
   parseCloudDriveUid,
   parseTianyiUid,
   UC_PROFILE,
   parsePan123Uid,
   generateGuangYaDeviceId,
   GuangYaClient,
+  type GuangYaRotation,
+  type GuangYaTokens,
   isRunOrItsSeasonRecord,
   type QueueClaimOptions,
   type ResolveAccountWorkerContext,
@@ -90,7 +132,6 @@ import {
   verifySession,
   isSessionExpired,
   generateSessionId,
-  DuplicateUsernameError,
   DEFAULT_ACCOUNT_ID,
   pickWorkspaceStorageId,
   resolveQueueStorageChoice,
@@ -101,13 +142,16 @@ import {
   type AcquisitionDriveContext,
   type DriveSpaceCacheEntry,
   type DriveSpaceInfo,
-  type Account,
   type WorkflowScope,
   type MediaSearchCandidate,
   type MediaTitle,
+  type MediaType,
   type NotificationEvent,
+  PUSH_RECEIPT_MAX_BYTES,
   type ResourceProvider,
-  type ResourceType,
+  type DiscoveryMediaChannel,
+  type SubtitleProviderConfig,
+  type ReplacementAcquisitionGuard,
   type SeasonMetadataSync,
   type StagingJanitorDrive,
   type StorageExecutor,
@@ -117,17 +161,33 @@ import {
   type TrackedSeasonStatusView,
   type VerifiedFile,
   type WorkflowRepository,
+  type WorkflowRun,
 } from "@media-track/workflow";
+import { isKiloPresetGateway, normalizeKiloModelId } from "@media-track/workflow/model-gate-shared";
 import {
-  buildPanSouProviderChain,
-  resolveUserPanSouBaseUrl,
-  DEFAULT_PANSOU_BASE_URL as PUBLIC_PANSOU_BASE_URL,
-} from "./pansou-chain";
+  getOrCreateSubtitleTicketSecret,
+  installedCapabilities,
+  listConnectorsForUi,
+  loadEnabledConnectorsWithSecrets,
+  missingSourceKey,
+  readConnectorBindings,
+} from "./connector-registry";
+import { discoverySources, mediaProvider, subtitleOptions } from "./discovery-sources";
 import { findDemoCandidateById, findDemoCandidateByTmdbId } from "./demo-candidates";
 import { seedDemoWorkflowRepository } from "./demo-workflow";
-import { resolveRegistration, deriveBootstrapState, canManageAccounts } from "./account-bootstrap";
 import { isDemoMode } from "./demo-mode";
 import { isUpdateHoldActive, whileInFlight } from "./update-hold";
+import { getCinemaSchedule, completeCinemaSchedule, type CinemaSchedule, canCurrentDeviceRunScheduledPatrol, canStartMediarySyncWorkflowRun, canStartMediarySyncWorkflowRunUnderLock,
+  isMediarySyncAcquisitionHeldByPeer, isMediarySyncFollower, isMediarySyncQuarantined,
+  PATROL_LEASE_TTL_MS, routeMediarySyncAcquisition, runMediarySyncNow, tryRefreshDriveCredentialFromSyncBeforeFreeze,
+  withMediarySyncAccountLock } from "./sync";
+import { isRemoteAcquisitionReceipt, type AcquisitionUnavailableCode, type LocalAcquisitionResult, type RemoteAcquisitionReceipt } from "./sync/acquisition-router";
+import { msgLogicalKey, normalizeEpisodeTags, type AcquireTicketPayload } from "@media-track/workflow/sync";
+import { DriveLoginMismatch, settingsDriveId } from "./settings-drive";
+import { canManageCinema, canRefreshCinemaDrive, CINEMA_MANAGED_MESSAGE, readCinemaModel } from "./sync/access";
+import { managedFor, subtitleRoot, wakeProgressSync } from "./sync/v2-access";
+import { createProfile, guardedStorage } from "./sync/v2-runtime";
+import { credentialEpoch, credentialMode, DRIVE_MODES_KEY, driveStorageIdForBinding, hasUsableCredential, objectValue, portableDriveKey, type DriveModes } from "./sync/drive-policy";
 import { DEFAULT_AUTO_UPDATE_TIME, isAutoUpdateTime, shouldAutoUpdate } from "./auto-update-schedule";
 
 /** Checked by the workflow package right before each claim or patrol reservation, not
@@ -140,7 +200,8 @@ export function isUpdateInProgress(): boolean {
   return isUpdateHoldActive(Date.now());
 }
 
-export type CandidateTrackingRequestResult =
+export type CandidateTrackingRequestResult = LocalTrackingRequestResult | RemoteAcquisitionReceipt;
+type LocalTrackingRequestResult =
   | {
       status: "queued" | "already_running" | "already_tracked";
       workflowRunId: string | null;
@@ -149,17 +210,13 @@ export type CandidateTrackingRequestResult =
   | {
       status: "unsupported";
       message: string;
+      code?: DiscoveryEligibilityFailureCode | AcquisitionUnavailableCode | "llm_not_configured";
     };
 
 let repository: WorkflowRepository | null = null;
 let demoSeedPromise: Promise<void> | null = null;
 let fakeResourceProvider: ResourceProvider | null = null;
 let fakeStorageExecutor: StorageExecutor | null = null;
-// Per-signature model cache (keyed by adapter|baseURL|modelId|apiKey) so multiple
-// accounts with different LLM configs each keep their own built model — a single
-// slot would thrash between accounts in multi-user mode.
-const agentModelCache = new Map<string, ReturnType<typeof createAgentModelFromEnv>>();
-
 /** The Postgres connection string for durable dev/prod state. SQLite has been
  *  retired — dev runs on OrbStack Postgres. */
 export function postgresConnectionString(): string {
@@ -178,90 +235,29 @@ export function getWorkflowRepository(): WorkflowRepository {
     // unchanged: without the SQLite path, it still resolves the Postgres repo.
     const sqlitePath = process.env.MEDIA_TRACK_SQLITE_PATH?.trim();
     repository = sqlitePath
-      ? createSqliteWorkflowRepository({ path: sqlitePath })
-      : createPostgresWorkflowRepositorySync({ connectionString: postgresConnectionString() });
+      ? createProfile(() => createSqliteWorkflowRepository({ path: sqlitePath }), sqlitePath)
+      : createProfile(() => createPostgresWorkflowRepositorySync({ connectionString: postgresConnectionString() }),
+        undefined, postgresConnectionString());
   }
   return repository;
 }
 
-const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+type BrowserLogin = BrowserScope & { remoteDevice: string; remember: boolean };
 
-export type AuthOutcome =
-  | { ok: true; accountId: string; signedCookie: string }
-  | { ok: false; error: string };
-
-/** Create a session row + signed httpOnly cookie value for an account. */
-async function createLoginSession(accountId: string): Promise<string> {
-  const repository = getWorkflowRepository();
-  const sessionId = generateSessionId();
-  const nowMs = Date.now();
-  await repository.createSession({
-    id: sessionId,
-    accountId,
-    expiresAt: new Date(nowMs + SESSION_TTL_MS).toISOString(),
-    createdAt: new Date(nowMs).toISOString(),
-  });
-  return signSession(sessionId, await getSessionSecret());
-}
-
-/**
- * Register a local account (multi-user). v1: open registration (self-host — the
- * operator controls who can reach the instance; login exists to separate data,
- * not to defend a public endpoint). The first account created is the owner, for
- * future group/admin features. Returns a signed session cookie (auto-login).
- */
-export async function registerAccount(username: string, password: string): Promise<AuthOutcome> {
-  const trimmed = username.trim();
-  if (trimmed.length < 2 || password.length < 6) {
-    return { ok: false, error: "用户名至少 2 位、密码至少 6 位。" };
-  }
-  const repository = getWorkflowRepository();
-  const passwordHash = await hashPassword(password);
-  const decision = resolveRegistration(await repository.listAccounts());
-  try {
-    if (decision.kind === "adopt-default") {
-      // First user on an unclaimed instance: claim acct_default in place so the
-      // existing library + drives stay theirs (is_owner already true on seed).
-      await repository.adoptDefaultAccount({ username: trimmed, passwordHash });
-      return {
-        ok: true,
-        accountId: DEFAULT_ACCOUNT_ID,
-        signedCookie: await createLoginSession(DEFAULT_ACCOUNT_ID),
-      };
-    }
-    const account: Account = {
-      id: `acct_${randomBytes(12).toString("hex")}`,
-      username: trimmed,
-      passwordHash,
-      groupId: null,
-      isOwner: false,
-      createdAt: new Date().toISOString(),
-    };
-    await repository.createAccount(account);
-    return { ok: true, accountId: account.id, signedCookie: await createLoginSession(account.id) };
-  } catch (error) {
-    if (error instanceof DuplicateUsernameError) {
-      return { ok: false, error: "用户名已存在。" };
-    }
-    throw error;
-  }
-}
-
-/** Authenticate username+password and start a session. Throttled against brute force. */
+/** Authenticate the single default account and start a session. */
 export async function loginAccount(
   username: string,
   password: string,
   throttleKey?: string,
-): Promise<AuthOutcome> {
+  browser?: BrowserLogin,
+): Promise<{ ok: true; accountId: string; signedCookie: string; expiresAt: string } | { ok: false; error: string }> {
   // 无显式 throttleKey 时（库级调用，无请求上下文）退化为仅按身份。
   // 单用户模式忽略用户名（永远是 acct_default），故身份用常量——否则换个
   // 用户名就换一个桶，限流可被直接绕过。
   // 多用户不做 toLowerCase()：账号查询是精确匹配，折叠大小写会让不同账号共用一个桶。
   // 一律过 normalizeThrottleKey()——显式传入的 key 也必须有界，否则调用方
   // 传超长键就能撑大内存。
-  const key = normalizeThrottleKey(
-    throttleKey ?? (isMultiUserEnabled() ? username : DEFAULT_ACCOUNT_ID),
-  );
+  const key = normalizeThrottleKey(throttleKey ?? DEFAULT_ACCOUNT_ID);
   const now = Date.now();
   const verdict = checkLoginAllowed(key, now);
   if (!verdict.allowed) {
@@ -274,9 +270,7 @@ export async function loginAccount(
 
   // 单用户模式：只认 acct_default（「只输密码」，用户名忽略），且必须已设密码。
   const repo = getWorkflowRepository();
-  const account = isMultiUserEnabled()
-    ? await repo.getAccountByUsername(username.trim())
-    : await repo.getAccountById(DEFAULT_ACCOUNT_ID);
+  const account = await repo.getAccountById(DEFAULT_ACCOUNT_ID);
 
   const hash = account?.passwordHash || DUMMY_HASH;
   const valid = await verifyPassword(password, hash);
@@ -284,26 +278,41 @@ export async function loginAccount(
     recordLoginFailure(key, now);
     return {
       ok: false,
-      error: isMultiUserEnabled() ? "用户名或密码不正确。" : "密码不正确。",
+      error: "密码不正确。",
     };
   }
   // 先建 session 再清限流桶：建 session 可能抛（DB 故障、取密钥失败），
   // 那种情况下这次登录并未成功，桶必须保留，否则服务端间歇故障期间
   // 反复尝试就能一直重置退避。
-  const signedCookie = await createLoginSession(account.id);
+  const id = generateSessionId();
+  const signedCookie = signSession(id, await getSessionSecret());
+  const createdAt = Date.now();
+  const expiresAt = new Date(createdAt + (browser?.remember ? REMEMBER_SECONDS : TEMPORARY_SESSION_SECONDS) * 1000).toISOString();
+  const issued = await repo.createSession({
+    id, accountId: account.id, createdAt: new Date(createdAt).toISOString(), expiresAt,
+    ...(browser && { remoteDevice: browser.remoteDevice, remoteEntry: browser.remoteEntry, remoteOrigin: browser.remoteOrigin }),
+  }, hash);
+  if (!issued) return { ok: false, error: "访问密码已改变，请重新登录。" };
   recordLoginSuccess(key);
-  return { ok: true, accountId: account.id, signedCookie };
+  return { ok: true, accountId: account.id, signedCookie, expiresAt };
 }
 
-/** Destroy the session behind a signed cookie (logout). Best-effort. */
-export async function logoutSession(signedCookie: string | undefined): Promise<void> {
-  if (!signedCookie) {
-    return;
+export async function logoutSession(
+  signedCookie: string | undefined,
+  scope?: BrowserScope,
+  expectedSessionKey?: string,
+): Promise<"logged_out" | "mismatch"> {
+  if (!signedCookie) return "logged_out";
+  const id = verifySession(signedCookie, await getSessionSecret());
+  if (!id) return "logged_out";
+  if (expectedSessionKey !== undefined && deviceKey(id) !== expectedSessionKey) {
+    return "mismatch";
   }
-  const sessionId = verifySession(signedCookie, await getSessionSecret());
-  if (sessionId) {
-    await getWorkflowRepository().deleteSession(sessionId);
-  }
+  const repo = getWorkflowRepository();
+  const row = await repo.getSession(id);
+  if (row && row.accountId === DEFAULT_ACCOUNT_ID && row.remoteEntry === scope?.remoteEntry &&
+      row.remoteOrigin === scope?.remoteOrigin) await repo.deleteSession(id);
+  return "logged_out";
 }
 
 /**
@@ -327,132 +336,35 @@ export async function hasLoginPassword(): Promise<LoginPasswordState> {
 
 /** 单用户模式设置/更新登录密码（`acct_default`）。设置后远程访问即需登录。 */
 export async function setSingleUserPassword(
-  newPassword: string,
+  newPassword: string, initial = false,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   if (newPassword.length < 6) {
     return { ok: false, error: "密码至少 6 位。" };
   }
   const repo = getWorkflowRepository();
-  await repo.setAccountPassword(DEFAULT_ACCOUNT_ID, await hashPassword(newPassword));
-  await repo.deleteSessionsForAccount(DEFAULT_ACCOUNT_ID); // 改密即踢掉全部旧 session
+  const hash = await hashPassword(newPassword);
+  if (initial) {
+    if (!await repo.setInitialPassword(DEFAULT_ACCOUNT_ID, hash)) return { ok: false, error: "密码已设置，请刷新后重试。" };
+  } else await repo.setAccountPassword(DEFAULT_ACCOUNT_ID, hash);
   return { ok: true };
 }
 
-/** 单用户模式清除登录密码（回到全开放态）。 */
+/** 清除后公网拒绝新会话。 */
 export async function clearSingleUserPassword(): Promise<void> {
   const repo = getWorkflowRepository();
   await repo.setAccountPassword(DEFAULT_ACCOUNT_ID, "");
-  await repo.deleteSessionsForAccount(DEFAULT_ACCOUNT_ID);
 }
 
-/** Self-service password change. Verifies the current password, sets the new hash,
- *  and revokes ALL of the account's sessions (incl. the caller's → must re-login). */
-export async function changeOwnPassword(
+/** Whether `accountId` holds owner privileges (implicit true in single-user mode,
+ *  DB `isOwner` check in multi-user mode; unauthenticated sentinel is always false). */
+export async function isAccountOwner(
   accountId: string,
-  currentPassword: string,
-  newPassword: string,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  if (newPassword.length < 6) {
-    return { ok: false, error: "新密码至少 6 位。" };
-  }
-  const repo = getWorkflowRepository();
-  const acct = await repo.getAccountById(accountId);
-  const valid = Boolean(acct && acct.passwordHash.length > 0 && (await verifyPassword(currentPassword, acct.passwordHash)));
-  if (!acct || !valid) {
-    return { ok: false, error: "当前密码不正确。" };
-  }
-  await repo.setAccountPassword(accountId, await hashPassword(newPassword));
-  await repo.deleteSessionsForAccount(accountId);
-  return { ok: true };
+  repo?: Pick<WorkflowRepository, "getAccountById">,
+): Promise<boolean> {
+  if (!accountId || accountId === UNAUTHENTICATED_ACCOUNT_ID) return false;
+  void repo;
+  return true;
 }
-
-/** Owner-only reset of another account's password (no current-password needed).
- *  Server-enforced owner check — NOT just hidden UI. Revokes the target's sessions. */
-export async function resetUserPassword(
-  ownerAccountId: string,
-  targetAccountId: string,
-  newPassword: string,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  const repo = getWorkflowRepository();
-  const owner = await repo.getAccountById(ownerAccountId);
-  if (!canManageAccounts(owner)) {
-    return { ok: false, error: "无权限。" };
-  }
-  if (newPassword.length < 6) {
-    return { ok: false, error: "新密码至少 6 位。" };
-  }
-  const target = await repo.getAccountById(targetAccountId);
-  if (!target) {
-    return { ok: false, error: "账号不存在。" };
-  }
-  await repo.setAccountPassword(targetAccountId, await hashPassword(newPassword));
-  await repo.deleteSessionsForAccount(targetAccountId);
-  return { ok: true };
-}
-
-/** Bootstrap state for the /login claim screen: is the instance unclaimed, and does
- *  the default account already own a library (→ "接管" vs "创建" copy). */
-export async function getBootstrapState(): Promise<{ needsClaim: boolean; hasExistingLibrary: boolean }> {
-  const repo = getWorkflowRepository();
-  const accounts = await repo.listAccounts();
-  const library = await repo.listTrackedSeasonStates(DEFAULT_ACCOUNT_ID);
-  return deriveBootstrapState(accounts, library.length);
-}
-
-/** Current account's display summary for the sidebar identity block — NEVER the
- *  password hash. Null when there's no real account (unauthenticated sentinel).
- *
- *  Per-request memoized via `cache()`: the identity loader renders twice on
- *  multi-user pages (desktop footer + mobile top-bar copy) and both call this —
- *  `cache()` dedupes the `getAccountById` DB read within a single request so we
- *  only hit the DB once even with two mounted loaders. (Next.js / React.cache
- *  per-request memoization pattern.) */
-export const getCurrentAccountSummary = cache(
-  async (): Promise<{ username: string; isOwner: boolean } | null> => {
-    const acct = await getWorkflowRepository().getAccountById(await getCurrentAccountId());
-    return acct ? { username: acct.username, isOwner: acct.isOwner } : null;
-  },
-);
-
-export interface ManagedAccount {
-  id: string;
-  username: string;
-  isOwner: boolean;
-  createdAt: string;
-  driveCount: number;
-}
-
-/** Owner-only: sanitized account list for the 账号管理 panel (no password hashes).
- *  Returns null for non-owners — server-side gate, not just hidden UI. */
-export async function listManagedAccounts(ownerAccountId: string): Promise<ManagedAccount[] | null> {
-  const repo = getWorkflowRepository();
-  const owner = await repo.getAccountById(ownerAccountId);
-  if (!canManageAccounts(owner)) {
-    return null;
-  }
-  const accounts = await repo.listAccounts();
-  const summaries: ManagedAccount[] = [];
-  for (const account of accounts) {
-    const drives = await repo.listConnectedStorages(account.id);
-    summaries.push({
-      id: account.id,
-      username: account.username,
-      isOwner: account.isOwner,
-      createdAt: account.createdAt,
-      driveCount: drives.length,
-    });
-  }
-  return summaries;
-}
-
-/** §7 P1: multi-user mode gates the login/register UI + session enforcement.
- *  Default OFF → single-user, no login, everything is the implicit default
- *  account (P0 behavior, zero-change). */
-export function isMultiUserEnabled(): boolean {
-  return process.env.MEDIA_TRACK_MULTI_USER === "1";
-}
-
-export const SESSION_COOKIE_NAME = "mt_session";
 
 /** Whether the mt_session cookie should carry the Secure flag.
  *  MEDIA_TRACK_COOKIE_SECURE=0 → false (force off, HTTP-only operators).
@@ -467,6 +379,8 @@ export function isCookieSecure(request: {
   headers: { get(name: string): string | null };
   nextUrl?: { protocol?: string };
 }): boolean {
+  if (request.headers.get(REMOTE_INGRESS_HEADER) !== null || request.headers.get("cf-ray") !== null ||
+      request.headers.get("cf-connecting-ip") !== null || request.headers.get("cdn-loop") !== null) return true;
   const explicit = process.env.MEDIA_TRACK_COOKIE_SECURE?.trim();
   if (explicit === "0") return false;
   if (explicit === "1") return true;
@@ -555,24 +469,29 @@ export async function getSessionSecret(): Promise<string> {
     return stored;
   }
   const generated = randomBytes(32).toString("hex");
-  await repository.setSetting(SESSION_SECRET_SETTING_KEY, generated);
-  sessionSecretCache = generated;
-  return generated;
+  if (!repository.setSettingIfAbsent) throw new Error("Missing session secret store");
+  sessionSecretCache = await repository.setSettingIfAbsent(SESSION_SECRET_SETTING_KEY, generated);
+  return sessionSecretCache;
 }
 
-/** Resolve a signed session cookie value to its account id, or null if the
- *  signature is bad, the session is unknown, or it has expired. */
-export async function resolveSessionAccountId(signedCookie: string): Promise<string | null> {
-  const secret = await getSessionSecret();
-  const sessionId = verifySession(signedCookie, secret);
-  if (!sessionId) {
-    return null;
-  }
-  const session = await getWorkflowRepository().getSession(sessionId);
-  if (!session || isSessionExpired(session.expiresAt, new Date().toISOString())) {
-    return null;
-  }
-  return session.accountId;
+export async function browserSession(signed: string, scope: BrowserScope) {
+  const id = verifySession(signed, await getSessionSecret());
+  if (!id) return null;
+  const row = await getWorkflowRepository().getSession(id);
+  if (!row || row.accountId !== DEFAULT_ACCOUNT_ID || !row.remoteDevice ||
+      row.remoteOrigin !== scope.remoteOrigin || row.remoteEntry !== scope.remoteEntry ||
+      !Number.isFinite(Date.parse(row.expiresAt)) || isSessionExpired(row.expiresAt, new Date().toISOString())) return null;
+  return row;
+}
+
+export async function resolveSessionAccountId(signed: string, scope: BrowserScope) {
+  return (await browserSession(signed, scope))?.accountId ?? null;
+}
+
+export async function currentBrowser(h: Headers) {
+  const scope = publicScope(h);
+  const cookie = singleCookie(h);
+  return scope && cookie ? browserSession(cookie, scope) : null;
 }
 
 /**
@@ -593,15 +512,54 @@ export async function resolveSessionAccountId(signedCookie: string): Promise<str
  * has no per-key account_settings, so it reads exactly the global values it
  * always did — single-user behavior is unchanged.
  */
+export interface ScopedSettingsReader {
+  accountId?: string;
+  getCinemaModel?: () => ReturnType<typeof readCinemaModel>;
+  getModelRoute?: (role: ModelRole, includeFallback: boolean) => ReturnType<typeof resolveCenterRoute>;
+  getSetting(key: string): Promise<string | null>;
+  getOwnSetting?(key: string): Promise<string | null>;
+  getGlobalSetting?(key: string): Promise<string | null>;
+}
+
 export function getAccountScopedSettings(
   accountId: string,
   /** Injectable for callers that already hold the repository (a server action
    *  that also writes through it, a test with a swapped repo). Defaults to the
    *  process-wide one, so every existing call site is unchanged. */
-  repo?: Pick<WorkflowRepository, "getAccountSetting" | "getSetting">,
-): { getSetting(key: string): Promise<string | null>; getOwnSetting(key: string): Promise<string | null> } {
+  repo?: Pick<WorkflowRepository, "getAccountSetting" | "getSetting" | "getSyncStateRecord"> &
+    Partial<Pick<WorkflowRepository, "compareAndSetAccountSettingsBatch" | "compareAndSetAccountSetting">>,
+): {
+  accountId: string;
+  getCinemaModel?: () => ReturnType<typeof readCinemaModel>;
+  getModelRoute?: (role: ModelRole, includeFallback: boolean) => ReturnType<typeof resolveCenterRoute>;
+  getSetting(key: string): Promise<string | null>;
+  getOwnSetting(key: string): Promise<string | null>;
+  getGlobalSetting(key: string): Promise<string | null>;
+} {
+  // Fail-closed for the unauthenticated sentinel: NEVER fall back to instance-wide
+  // global settings when a remote caller arrives with a forged or expired cookie.
+  if (accountId === UNAUTHENTICATED_ACCOUNT_ID) {
+    return {
+      accountId,
+      async getSetting(): Promise<string | null> {
+        return null;
+      },
+      async getOwnSetting(): Promise<string | null> {
+        return null;
+      },
+      async getGlobalSetting(): Promise<string | null> {
+        return null;
+      },
+    };
+  }
   const repository = repo ?? getWorkflowRepository();
   return {
+    accountId,
+    getCinemaModel: () => readCinemaModel(accountId, repository),
+    ...(repository.compareAndSetAccountSetting ? {
+      getModelRoute: (role: ModelRole, includeFallback: boolean) =>
+        resolveCenterRoute(repository as WorkflowRepository, accountId, role, includeFallback),
+    } : {}),
     async getSetting(key: string): Promise<string | null> {
       const own = await repository.getAccountSetting(accountId, key);
       if (own !== null && own !== "") {
@@ -609,11 +567,14 @@ export function getAccountScopedSettings(
       }
       return repository.getSetting(key);
     },
-    // The account's own row only, no fallback: for the few readers that must know
-    // WHERE a value came from (getJevConfig: a URL the account chose may not carry a
-    // key the account borrowed from the instance).
+    // The account's own row only, no fallback: for readers that must enforce ownership
+    // tier pairing (getLlmConfig, resolveAgentModelConfig, getProwlarrConfig, getJevConfig)
+    // so an account-owned URL can never borrow an operator/instance API key.
     async getOwnSetting(key: string): Promise<string | null> {
       return repository.getAccountSetting(accountId, key);
+    },
+    async getGlobalSetting(key: string): Promise<string | null> {
+      return repository.getSetting(key);
     },
   };
 }
@@ -628,14 +589,16 @@ export function getAccountScopedSettings(
  */
 export async function getActiveWorkspaceScope(storageId?: string): Promise<WorkflowScope> {
   const accountId = await getCurrentAccountId();
+  await managedFor(getWorkflowRepository())?.currentRepository();
   if (storageId === undefined) {
     return { accountId, connectedStorageId: null };
   }
   const storages = await getWorkflowRepository().listConnectedStorages(accountId);
-  const connectedStorageId = pickWorkspaceStorageId(
-    storages.filter((storage) => isRegisteredStorageProvider(storage.provider)),
-    storageId,
-  );
+  const registered = storages.filter((storage) => isRegisteredStorageProvider(storage.provider));
+  const byRef = storageId.startsWith("ref_")
+    ? registered.find((storage) => settingsDriveId(storage.id, storage.providerUid) === storageId)?.id
+    : undefined;
+  const connectedStorageId = pickWorkspaceStorageId(registered, byRef ?? storageId);
   return { accountId, connectedStorageId };
 }
 
@@ -647,57 +610,368 @@ export function notificationWindowSince(): string {
   return new Date(Date.now() - NOTIFICATION_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
 }
 
-/** 取消追踪:解析当前工作区 scope 后委派仓库删除该剧/季的追踪记录(不碰网盘文件)。
+async function clearTitleIntentNoteOnUntrack(
+  repo: Pick<WorkflowRepository, "getAccountSetting" | "setAccountSetting" | "listTrackedSeasonStates">,
+  accountId: string,
+  tmdbId: number,
+  mediaKind: "movie" | "tv",
+): Promise<void> {
+  try {
+    const remaining = await repo.listTrackedSeasonStates({ accountId, connectedStorageId: null });
+    const stillTracked = remaining.some(
+      (s) => s.title.tmdbId === tmdbId && (s.title.type === "movie") === (mediaKind === "movie"),
+    );
+    if (stillTracked) return;
+    const types: Array<"movie" | "tv" | "anime"> = mediaKind === "movie" ? ["movie"] : ["tv", "anime"];
+    for (const type of types) {
+      const key = buildTitleIntentNoteSettingKey(type, tmdbId);
+      const cur = await repo.getAccountSetting(accountId, key);
+      if (cur !== null && cur !== "") {
+        await repo.setAccountSetting(accountId, key, "");
+      }
+    }
+  } catch {
+    // Best-effort cleanup; never fail a completed untrack
+  }
+}
+
+export interface UntrackOptions {
+  /** 默认 false。true = 取消追踪后删除网盘中本片已入库目录。 */
+  deleteDriveFiles?: boolean;
+  /** 测试注入清理执行器工厂（缺省为 createLibraryCleanupExecutorForStorage）。 */
+  createCleanupExecutor?: (storage: ConnectedStorage) => StorageExecutor;
+  /** 测试注入本地外挂字幕根目录。 */
+  subtitlesRootDir?: string;
+}
+
+export interface UntrackFileCleanupSummary {
+  drives: LibraryCleanupDriveResult[];
+  localSubtitlesRemoved: number;
+}
+
+/** 取消追踪:解析当前工作区 scope 后委派仓库删除该剧/季的追踪记录。
+ *  默认保留网盘文件；当 options.deleteDriveFiles === true 时按「只读核验 → 删 DB → 删远端目录 + 本地外挂字幕」执行。
  *  mediaKind 区分 movie/tv 命名空间(同一数字 id 可同时是电影和剧集)。 */
 export async function untrackTrackedTitle(
   tmdbId: number,
   storageId: string | undefined,
   mediaKind: "movie" | "tv",
   seasonNumber?: number,
-): Promise<{ status: "untracked" | "not_found" | "in_flight"; removedSeasons: number }> {
+  options?: UntrackOptions,
+): Promise<{
+  status: "untracked" | "not_found" | "in_flight";
+  removedSeasons: number;
+  fileCleanup?: UntrackFileCleanupSummary;
+}> {
+  if (options?.deleteDriveFiles !== true) {
+    const scope = await getActiveWorkspaceScope(storageId);
+    const repo = getWorkflowRepository();
+    if (scope.connectedStorageId !== null) {
+      const res = await repo.untrackTitle(tmdbId, scope, mediaKind, seasonNumber);
+      if (res.status === "untracked" && seasonNumber === undefined) {
+        await clearTitleIntentNoteOnUntrack(repo, scope.accountId, tmdbId, mediaKind);
+      }
+      return res;
+    }
+    const states = (await repo.listTrackedSeasonStates(scope)).filter(
+      (state) =>
+        state.title.tmdbId === tmdbId &&
+        (state.title.type === "movie") === (mediaKind === "movie") &&
+        (seasonNumber === undefined || state.season.seasonNumber === seasonNumber),
+    );
+    if (states.length === 0) {
+      return { status: "not_found", removedSeasons: 0 };
+    }
+    const targetSeasonIds = new Set(states.map((s) => s.season.id));
+    const activeRuns = await repo.listActiveWorkflowRuns(scope);
+    const hasActiveRun = activeRuns.some(
+      (snap) =>
+        snap.title.tmdbId === tmdbId &&
+        (snap.title.type === "movie") === (mediaKind === "movie") &&
+        ((snap.workflowRun.status === "running" && snap.workflowRun.kind !== "staging_recovery" && targetSeasonIds.has(snap.season.id)) ||
+          snap.workflowRun.kind === "replace_request"),
+    );
+    if (hasActiveRun) {
+      return { status: "in_flight", removedSeasons: 0 };
+    }
+    const storageIds = [...new Set(states.map((s) => s.connectedStorageId))];
+    let removedSeasons = 0;
+    for (const sid of storageIds) {
+      const res = await repo.untrackTitle(
+        tmdbId,
+        { accountId: scope.accountId, connectedStorageId: sid },
+        mediaKind,
+        seasonNumber,
+      );
+      if (res.status === "in_flight") {
+        return res;
+      }
+      if (res.status === "untracked") {
+        removedSeasons += res.removedSeasons;
+      }
+    }
+    const finalStatus = removedSeasons > 0 ? "untracked" : "not_found";
+    if (finalStatus === "untracked" && seasonNumber === undefined) {
+      await clearTitleIntentNoteOnUntrack(repo, scope.accountId, tmdbId, mediaKind);
+    }
+    return { status: finalStatus, removedSeasons };
+  }
+
+  // deleteDriveFiles === true: 1) Read + structural verify -> 2) DB untrack -> 3) Remote delete + local subtitles
   const scope = await getActiveWorkspaceScope(storageId);
   const repo = getWorkflowRepository();
-  if (scope.connectedStorageId !== null) {
-    return repo.untrackTitle(tmdbId, scope, mediaKind, seasonNumber);
-  }
-  const states = (await repo.listTrackedSeasonStates(scope)).filter(
+  const allTitleStates = (await repo.listTrackedSeasonStates(scope)).filter(
     (state) =>
       state.title.tmdbId === tmdbId &&
-      (state.title.type === "movie") === (mediaKind === "movie") &&
-      (seasonNumber === undefined || state.season.seasonNumber === seasonNumber),
+      (state.title.type === "movie") === (mediaKind === "movie"),
   );
-  if (states.length === 0) {
+  const targetStates = allTitleStates.filter(
+    (state) => seasonNumber === undefined || state.season.seasonNumber === seasonNumber,
+  );
+  if (targetStates.length === 0) {
     return { status: "not_found", removedSeasons: 0 };
   }
-  const targetSeasonIds = new Set(states.map((s) => s.season.id));
+
+  // Strict in-flight guard: ANY queued or running workflow on target seasons
+  // (including hidden `staging_recovery` runs) or title-wide `replace_request` blocks deletion.
+  const targetSeasonIds = new Set(targetStates.map((s) => s.season.id));
   const activeRuns = await repo.listActiveWorkflowRuns(scope);
   const hasActiveRun = activeRuns.some(
     (snap) =>
       snap.title.tmdbId === tmdbId &&
       (snap.title.type === "movie") === (mediaKind === "movie") &&
-      ((snap.workflowRun.status === "running" && snap.workflowRun.kind !== "staging_recovery" && targetSeasonIds.has(snap.season.id)) ||
-        snap.workflowRun.kind === "replace_request"),
+      (targetSeasonIds.has(snap.season.id) || snap.workflowRun.kind === "replace_request"),
   );
   if (hasActiveRun) {
     return { status: "in_flight", removedSeasons: 0 };
   }
-  const storageIds = [...new Set(states.map((s) => s.connectedStorageId))];
-  let removedSeasons = 0;
+
+  const connectedStorages = await repo.listConnectedStorages(scope.accountId);
+  const storageById = new Map(connectedStorages.map((s) => [s.id, s]));
+  const executorFactory = options.createCleanupExecutor ?? createLibraryCleanupExecutorForStorage;
+  const storageIds = [...new Set(targetStates.map((s) => s.connectedStorageId))];
+
+  type PlannedDriveCleanup =
+    | {
+        sid: string | null;
+        kind: "direct";
+        result: LibraryCleanupDriveResult;
+      }
+    | {
+        sid: string;
+        kind: "planned";
+        drive: LibraryCleanupDrive;
+        executor: StorageExecutor | null;
+        plan: LibraryCleanupPlan;
+      };
+
+  const plannedEntries: PlannedDriveCleanup[] = [];
   for (const sid of storageIds) {
+    const statesOnDrive = targetStates.filter((s) => s.connectedStorageId === sid);
+    const allStatesOnDrive = allTitleStates.filter((s) => s.connectedStorageId === sid);
+    const allSeasonNums = new Set(allStatesOnDrive.map((s) => s.season.seasonNumber));
+    const targetSeasonNums = new Set(statesOnDrive.map((s) => s.season.seasonNumber));
+    const wholeTitle = [...allSeasonNums].every((num) => targetSeasonNums.has(num));
+
+    if (sid === null || !storageById.has(sid)) {
+      plannedEntries.push({
+        sid,
+        kind: "direct",
+        result: {
+          storageId: sid ?? "unscoped",
+          driveLabel: "未绑定网盘",
+          outcome: "skipped_unverified",
+          removedDirectories: 0,
+          reason: "未找到关联的网盘配置，远端文件未删除",
+        },
+      });
+      continue;
+    }
+
+    const storage = storageById.get(sid)!;
+    const brand = isRegisteredStorageProvider(storage.provider)
+      ? getStorageBrand(storage.provider)
+      : null;
+    const driveLabel = shortDriveLabel(
+      storage.label?.trim() || brand?.label || storage.provider,
+    );
+    const drive: LibraryCleanupDrive = {
+      storageId: storage.id,
+      provider: storage.provider,
+      driveLabel,
+      status: storage.status,
+      rootCid: storage.rootCid,
+      moviesCid: storage.moviesCid,
+      tvCid: storage.tvCid,
+      animeCid: storage.animeCid,
+      provisionRootId: brand?.provisionRootId ?? "0",
+    };
+    const repTitle = statesOnDrive[0]!.title;
+    const cleanupTarget: LibraryCleanupTarget = {
+      drive,
+      title: {
+        tmdbId: repTitle.tmdbId,
+        type: repTitle.type,
+        title: repTitle.title,
+        year: repTitle.year ?? null,
+      },
+      seasons: statesOnDrive.map((s) => ({
+        seasonNumber: s.season.seasonNumber,
+        storageDirectoryId: s.season.storageDirectoryId,
+      })),
+      wholeTitle,
+    };
+
+    if (storage.status !== "active") {
+      const offlinePlan = await planLibraryCleanup(cleanupTarget, {
+        listChildDirectories: async () => [],
+      });
+      plannedEntries.push({
+        sid,
+        kind: "planned",
+        drive,
+        executor: null,
+        plan: offlinePlan,
+      });
+      continue;
+    }
+
+    try {
+      const executor = executorFactory(storage);
+      const plan = await planLibraryCleanup(cleanupTarget, executor);
+      plannedEntries.push({
+        sid,
+        kind: "planned",
+        drive,
+        executor,
+        plan,
+      });
+    } catch {
+      plannedEntries.push({
+        sid,
+        kind: "planned",
+        drive,
+        executor: null,
+        plan: {
+          storageId: storage.id,
+          ok: false,
+          outcome: "failed",
+          reason: `读取${driveLabel}目录失败，远端文件未删除`,
+        },
+      });
+    }
+  }
+
+  // DB untrack BEFORE any irreversible remote deletion. If a concurrent patrol
+  // claimed a run between our check and untrackTitle, abort with zero remote deletes.
+  const untrackedEntries: PlannedDriveCleanup[] = [];
+  let removedSeasons = 0;
+  for (const entry of plannedEntries) {
     const res = await repo.untrackTitle(
       tmdbId,
-      { accountId: scope.accountId, connectedStorageId: sid },
+      { accountId: scope.accountId, connectedStorageId: entry.sid },
       mediaKind,
       seasonNumber,
     );
     if (res.status === "in_flight") {
-      return res;
+      return { status: "in_flight", removedSeasons };
     }
     if (res.status === "untracked") {
       removedSeasons += res.removedSeasons;
+      untrackedEntries.push(entry);
     }
   }
-  return { status: removedSeasons > 0 ? "untracked" : "not_found", removedSeasons };
+  if (removedSeasons === 0) {
+    return { status: "not_found", removedSeasons: 0 };
+  }
+
+  const driveResults: LibraryCleanupDriveResult[] = [];
+  for (const entry of untrackedEntries) {
+    if (entry.kind === "direct") {
+      driveResults.push(entry.result);
+      continue;
+    }
+    if (!entry.plan.ok || !entry.executor) {
+      const nonExecPlan = entry.plan as Extract<LibraryCleanupPlan, { ok: false }>;
+      driveResults.push({
+        storageId: entry.drive.storageId,
+        driveLabel: entry.drive.driveLabel,
+        outcome: nonExecPlan.outcome,
+        removedDirectories: 0,
+        reason: nonExecPlan.reason,
+      });
+      continue;
+    }
+    try {
+      const driveRes = await executeLibraryCleanup(
+        entry.plan,
+        {
+          storageId: entry.drive.storageId,
+          driveLabel: entry.drive.driveLabel,
+          provider: entry.drive.provider,
+        },
+        entry.executor,
+      );
+      driveResults.push(driveRes);
+    } catch {
+      driveResults.push({
+        storageId: entry.drive.storageId,
+        driveLabel: entry.drive.driveLabel,
+        outcome: "failed",
+        removedDirectories: 0,
+        reason: `${entry.drive.driveLabel}远端文件未删除，可在网盘中手动删除`,
+      });
+    }
+  }
+
+  let localSubtitlesRemoved = 0;
+  if (repo.listLocalSubtitles && repo.deleteLocalSubtitle) {
+    const mediaTypes = Array.from(new Set(targetStates.map((s) => s.title.type)));
+    for (const mt of mediaTypes) {
+      try {
+        const subs = await repo.listLocalSubtitles({
+          accountId: scope.accountId,
+          tmdbId,
+          mediaType: mt,
+        });
+        for (const sub of subs) {
+          if (seasonNumber !== undefined && sub.seasonNumber !== seasonNumber) {
+            continue;
+          }
+          try {
+            const deleted = await deleteLocalSubtitleFileAndRecord({
+              ...subtitleRoot(repo), repository: repo,
+              accountId: scope.accountId,
+              id: sub.id,
+              ...(options.subtitlesRootDir !== undefined
+                ? { rootDir: options.subtitlesRootDir }
+                : {}),
+            });
+            if (deleted) {
+              localSubtitlesRemoved += 1;
+            }
+          } catch {
+            // Best-effort per subtitle; never fail a completed untrack
+          }
+        }
+      } catch {
+        // Best-effort; never fail a completed untrack
+      }
+    }
+  }
+
+  if (seasonNumber === undefined) {
+    await clearTitleIntentNoteOnUntrack(repo, scope.accountId, tmdbId, mediaKind);
+  }
+
+  return {
+    status: "untracked",
+    removedSeasons,
+    fileCleanup: {
+      drives: driveResults,
+      localSubtitlesRemoved,
+    },
+  };
 }
 
 /** Resolve a global page's (通知/活动/设置) active workspace from its `?w` param.
@@ -708,6 +982,7 @@ export async function resolveGlobalWorkspace(w: string | undefined): Promise<{
   connectedStorageId: string | null;
   basePath: string;
   activeStorageId: string | undefined;
+  settingsStorageId?: string;
 }> {
   const accountId = await getCurrentAccountId();
   if (!w) {
@@ -716,7 +991,10 @@ export async function resolveGlobalWorkspace(w: string | undefined): Promise<{
   const storages = (await getWorkflowRepository().listConnectedStorages(accountId)).filter((storage) =>
     isRegisteredStorageProvider(storage.provider),
   );
-  return { accountId, ...resolveWorkspaceFromParam(storages, w) };
+  const selected = storages.find(d => settingsDriveId(d.id, d.providerUid) === w);
+  const resolved = resolveWorkspaceFromParam(storages, selected?.id ?? w);
+  const active = storages.find(d => d.id === resolved.activeStorageId);
+  return { accountId, ...resolved, ...(active && { settingsStorageId: settingsDriveId(active.id, active.providerUid) }) };
 }
 
 /** Count the account's registered drives (115/quark). Used to gate multi-drive
@@ -727,49 +1005,10 @@ export async function getRegisteredDriveCount(): Promise<number> {
   return storages.filter((storage) => isRegisteredStorageProvider(storage.provider)).length;
 }
 
-/**
- * 远程判定：任一 Cloudflare 头存在即为经隧道的远程请求。
- *
- * 用 `cf-ray`/`cdn-loop` 而非仅 `cf-connecting-ip`——后者是唯一能被 zone
- * Transform Rules 删除的 cf-* 头，删掉会把远程误判成内网（fail-open 裸奔）；
- * `cf-ray` 访客删不掉。反方向（LAN 被误判成远程）只多要一次登录，fail-closed。
- *
- * 前提：实例只能经「局域网 + 隧道」两条路到达。部署文档须写明禁 UPnP、
- * 勿把 web 端口直接映射出公网（Emby「thousands hacked」的主要暴露面即 UPnP 打洞）。
- */
-export function isRemoteRequest(hdrs: Headers): boolean {
-  return hdrs.has("cf-ray") || hdrs.has("cdn-loop") || hdrs.has("cf-connecting-ip");
-}
+export { isRemoteRequest } from "./request-boundary";
 
-/**
- * 单用户账号判定（纯函数，本 plan 的安全核心）。**LAN 开放、远程一律需 session。**
- *
- * 远程判定不看密码状态。旧实现第一行是
- * `if (hasPassword === false) return DEFAULT_ACCOUNT_ID`，于是一台尚未设密码的
- * 实例对**公网匿名访客**完全敞开：经隧道进来即拿到 `acct_default`，可读整个
- * 媒体库、五个网盘的凭据与 LLM key，并且能写——`requireAuthenticatedAccountId()`
- * 只拦哨兵，而那条路径压根产不出哨兵。有 Cloudflare Access 挡在前面时这尚可
- * 存活；Access 一移除它就是个活的公网洞，故改为「远程无条件需要 session」。
- *
- * `hasPassword` 因此**不再参与判定**，但**刻意保留**在入参里：
- *  1. 调用方与测试都在传它，删掉是无谓的破坏性改动；
- *  2. 后续 plan 需要据此区分「该显示登录框」还是「该显示设置密码表单」；
- *  3. 留着它能让这段注释持续提醒：任何想用它放宽远程的改动都是在重开这个洞。
- * 未设密码的实例远程会被挡在 `/login`，那里提供设置密码表单（见 app/login/page.tsx），
- * 不会把站主锁死。
- *
- * `"unknown"`（状态读取失败）同样无需特判：远程本来就要 session，局域网本来就放行。
- *
- * 远程放行只认 `acct_default`：同一个库可能残留多用户时期的账号
- * （`MEDIA_TRACK_MULTI_USER` 是运行时开关，可来回切），那些账号的 session
- * 不该在单用户模式下被当作站主，况且改密/清密只会吊销 `acct_default` 的 session，
- * 吊销不掉它们。
- *
- * 抽成纯函数是为了能确定性覆盖全部「内外 × 有无 session」组合——
- * Emby/Jellyfin 的事故正是内外判定出错，这段逻辑必须可被精确测试。
- */
+/** Public requests always require a default-account session, even before first setup. */
 export function resolveSingleUserAccount(opts: {
-  /** 已不参与判定（远程一律需 session）。保留原因见上方 JSDoc。 */
   hasPassword: LoginPasswordState;
   isRemote: boolean;
   sessionAccountId: string | null;
@@ -782,47 +1021,25 @@ export function resolveSingleUserAccount(opts: {
 }
 
 export async function getCurrentAccountId(): Promise<string> {
-  if (!isMultiUserEnabled()) {
-    // 注意：这里**不能**因为「没设密码」就提前返回 acct_default。那正是被移除的
-    // 公网洞——未设密码的实例会对隧道来的匿名访客全开放。密码状态只作为参数
-    // 传给 resolveSingleUserAccount()，由它统一按「LAN 开放 / 远程需 session」判定。
-    const hasPassword = await hasLoginPassword();
-    // 无论是否设过密码，都要看请求来自哪里
-    let hdrs: Headers;
-    let sessionCookie: string | undefined;
-    try {
-      const { cookies, headers } = await import("next/headers");
-      hdrs = await headers();
-      sessionCookie = (await cookies()).get(SESSION_COOKIE_NAME)?.value;
-    } catch {
-      // 无请求上下文（in-process worker）：视为本地直通——采集任务不认 cookie。
-      return DEFAULT_ACCOUNT_ID;
-    }
-    if (!isRemoteRequest(hdrs)) return DEFAULT_ACCOUNT_ID; // LAN → 开放
-    // 已确认是远程：此后任何读取失败都必须 fail-closed，不能退回开放默认值
-    let sessionAccountId: string | null = null;
-    if (sessionCookie) {
-      try {
-        sessionAccountId = await resolveSessionAccountId(sessionCookie);
-      } catch {
-        return UNAUTHENTICATED_ACCOUNT_ID;
-      }
-    }
-    return resolveSingleUserAccount({ hasPassword, isRemote: true, sessionAccountId });
-  }
+  let h: Headers;
   try {
-    const { cookies } = await import("next/headers");
-    const store = await cookies();
-    const raw = store.get(SESSION_COOKIE_NAME)?.value;
-    if (!raw) {
-      return UNAUTHENTICATED_ACCOUNT_ID;
-    }
-    return (await resolveSessionAccountId(raw)) ?? UNAUTHENTICATED_ACCOUNT_ID;
+    h = await (await import("next/headers")).headers();
   } catch {
-    // No request scope (the in-process worker) — it resolves credentials per
-    // claimed run.accountId, not via the request cookie.
+    // The in-process worker has no Next request scope.
     return DEFAULT_ACCOUNT_ID;
   }
+  if (isDemoMode() || verifiedTailnet(h)) return DEFAULT_ACCOUNT_ID;
+  const isRemote = isRemoteRequest(h);
+  if (!isRemote) {
+    return resolveSingleUserAccount({ hasPassword: "unknown", isRemote: false, sessionAccountId: null });
+  }
+  let sessionAccountId: string | null = null;
+  try {
+    sessionAccountId = (await currentBrowser(h))?.accountId ?? null;
+  } catch {
+    sessionAccountId = null;
+  }
+  return resolveSingleUserAccount({ hasPassword: "unknown", isRemote: true, sessionAccountId });
 }
 
 /**
@@ -878,29 +1095,57 @@ export async function getWorkflowStatusView(
   });
 }
 
-export async function queueCandidateTracking(
-  candidateId: string,
-  connectedStorageId?: string | null,
-): Promise<CandidateTrackingRequestResult> {
-  let accountId: string;
-  try {
-    accountId = await requireAuthenticatedAccountId();
-  } catch (error) {
-    return {
-      status: "unsupported",
-      message: error instanceof Error ? error.message : "未登录，无法获取。",
-    };
-  }
+async function queueAccount(accountId?: string) {
+  return accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID ? accountId : await requireAuthenticatedAccountId().catch(() => null);
+}
+
+interface OrderDetails { title?: string; note?: string; mediaType?: MediaType }
+function candidateOrder(candidateId: string, op: "tracking" | "series", details?: OrderDetails) {
+  const movie = op === "tracking" ? parseMovieCandidateId(candidateId) : null;
+  const tv = op === "series" ? parseSeriesCandidateId(candidateId) : parseTvCandidateId(candidateId);
+  const tmdbId = movie ?? tv?.tmdbId;
+  if (!tmdbId || !Number.isSafeInteger(tmdbId)) return null;
+  const mediaType: MediaType = movie != null ? "movie" : details?.mediaType === "anime" ? "anime" : "tv";
+  return { op: op === "series" ? "track_series" as const : movie != null ? "track_movie" as const : "track_season" as const,
+    target: {
+      // Older Sync executors expect a season suffix. For a whole-series order it is only an anchor.
+      candidateId: op === "series" ? `tmdb_tv_${tmdbId}_s${tv?.seasonNumber ?? 1}` : candidateId,
+      tmdbId, mediaType, title: details?.title || findDemoCandidateByTmdbId(tmdbId)?.title || (movie != null ? "电影" : "剧集"),
+      ...(tv?.seasonNumber !== undefined ? { seasonNumber: tv.seasonNumber } : {}),
+    }, ...(details?.note ? { note: details.note } : {}) };
+}
+
+async function withTitleIntent<T extends LocalAcquisitionResult>(repo: WorkflowRepository, accountId: string,
+  target: { mediaType: MediaType; tmdbId: number } | undefined, note: string | undefined, run: () => Promise<T>): Promise<T> {
+  if (!target || !note) return run();
+  const key = buildTitleIntentNoteSettingKey(target.mediaType, target.tmdbId);
+  await repo.setAccountSetting(accountId, key, JSON.stringify({ v: 1, note, createdAt: new Date().toISOString(), source: "muse_approval" }));
+  const result = await run();
+  if (result.status === "unsupported") await repo.setAccountSetting(accountId, key, "").catch(() => undefined);
+  return result;
+}
+
+export async function queueCandidateTracking(candidateId: string, connectedStorageId?: string | null,
+  accountIdOverride?: string, details?: OrderDetails): Promise<CandidateTrackingRequestResult> {
+  const accountId = await queueAccount(accountIdOverride);
+  if (!accountId) return { status: "unsupported", message: "未登录，无法获取。" };
+  const order = candidateOrder(candidateId, "tracking", details);
+  return routeMediarySyncAcquisition({ accountId, ...(connectedStorageId !== undefined ? { storageId: connectedStorageId } : {}),
+    prepare: () => order, runLocal: () => withTitleIntent(getWorkflowRepository(), accountId, order?.target, details?.note,
+      () => queueCandidateTrackingLocal(candidateId, connectedStorageId, accountId)) });
+}
+
+export async function queueCandidateTrackingLocal(candidateId: string, connectedStorageId: string | null | undefined,
+  accountId: string): Promise<LocalTrackingRequestResult> {
+  const llmError = await acquireLlmPreflightError(accountId);
+  if (llmError) return { status: "unsupported", code: "llm_not_configured", message: llmError };
+  const pinnedStorage = Boolean(connectedStorageId && connectedStorageId.trim());
   const workspace = await resolveQueueStorage(accountId, connectedStorageId);
-  if (workspace.unknown) {
-    return { status: "unsupported", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。" };
-  }
-  if (workspace.frozen) {
-    return { status: "unsupported", message: frozenDriveMessage(workspace.provider, "获取") };
-  }
+  const discoveryBlock = await checkQueueDiscovery(getWorkflowRepository(), accountId, workspace, connectedStorageId);
+  if (discoveryBlock) return discoveryBlock;
   const movieTmdbId = parseMovieCandidateId(candidateId);
   if (movieTmdbId !== null) {
-    const movie = await movieTargetFromTmdbId(movieTmdbId);
+    const movie = await movieTargetFromTmdbId(movieTmdbId, accountId);
     if (!movie) {
       return { status: "unsupported", message: "无法获取该电影的信息。" };
     }
@@ -910,6 +1155,7 @@ export async function queueCandidateTracking(
       repository: getWorkflowRepository(),
       accountId,
       connectedStorageId: workspace.id,
+      ...(pinnedStorage ? { pinnedStorage: true } : {}),
     });
     return {
       status: request.status === "queued" ? "queued" : request.status,
@@ -918,7 +1164,7 @@ export async function queueCandidateTracking(
     };
   }
 
-  const target = await trackingTargetFromCandidateId(candidateId);
+  const target = await trackingTargetFromCandidateId(candidateId, accountId);
   if (!target) {
     return {
       status: "unsupported",
@@ -927,12 +1173,14 @@ export async function queueCandidateTracking(
   }
 
   const request = await queueTrackingInitialization({
+    ...(target.airDates && { airDates: target.airDates }),
     title: target.title,
     season: target.season,
     keyword: target.keyword,
     repository: getWorkflowRepository(),
     accountId,
     connectedStorageId: workspace.id,
+    ...(pinnedStorage ? { pinnedStorage: true } : {}),
   });
   const status = request.status === "completed" ? "queued" : request.status;
 
@@ -951,8 +1199,18 @@ export async function queueCandidateTracking(
  * instead: parking those in `queued` strands them and blocks the season.
  * Returns the requeued count (terminal-failed runs are not counted).
  */
+const isSyncExecutionBlocked = async (accountId: string) =>
+  await isMediarySyncFollower(accountId) || await isMediarySyncQuarantined(accountId);
+
 export async function recoverOrphanedRuns(): Promise<number> {
-  return getWorkflowRepository().requeueRunningWorkflowRuns();
+  const repository = getWorkflowRepository();
+  if (await isSyncExecutionBlocked(DEFAULT_ACCOUNT_ID)) return 0;
+  // Crash recovery has no per-account scope. Never reopen an evicted account's
+  // runs as a side effect of recovery for another account.
+  for (const account of await repository.listAccounts()) {
+    if (account.id !== DEFAULT_ACCOUNT_ID && await isSyncExecutionBlocked(account.id)) return 0;
+  }
+  return repository.requeueRunningWorkflowRuns();
 }
 
 /**
@@ -960,10 +1218,19 @@ export async function recoverOrphanedRuns(): Promise<number> {
  * single global 115 cookie into a `connected_storages` row owned by the implicit
  * default account, with CIDs from the env the worker used to read. Single-user
  * deployments see no behavior change — the worker resolves the same cookie, just
- * from the per-account connection record. Best-effort; logged, never throws.
+ * from the per-account connection record. Only a failed pre-upgrade snapshot
+ * must stop startup. Ordinary transient DB failures recover on the next poll.
  */
 export async function runStartupMigrations(): Promise<void> {
   try {
+    const managed = managedFor(getWorkflowRepository());
+    await managed?.start();
+    if (managed?.attached) {
+      // Never import an environment cookie, recover queued runs or start
+      // patrol against a not-yet-verified cinema after a restart.
+      if (managed.role !== "standalone") await managed.action({ op: "sync" });
+      return;
+    }
     const result = await migrateLegacyCookieToDefaultAccount({
       repository: getWorkflowRepository(),
       env: process.env,
@@ -971,7 +1238,7 @@ export async function runStartupMigrations(): Promise<void> {
     });
     if (result.migrated) {
       console.log(
-        `[media-track] migrated legacy 115 cookie → ${DEFAULT_ACCOUNT_ID} connected_storage (uid ${result.providerUid})`,
+        `[media-track] migrated legacy 115 cookie → ${DEFAULT_ACCOUNT_ID} connected_storage`,
       );
     }
     // Tree model: pin legacy tracked rows (null connected_storage_id) to each
@@ -982,18 +1249,86 @@ export async function runStartupMigrations(): Promise<void> {
       console.log(`[media-track] backfilled connected_storage_id on ${filled} legacy row(s)`);
     }
   } catch (error) {
+    // A rejected Next instrumentation hook can leave standalone listening
+    // forever with HTTP 500. The snapshot transaction has already rolled back.
+    if (error instanceof MigrationSnapshotError) {
+      console.error("[media-track]", error.message);
+      process.exit(1);
+    }
     console.error(`[media-track] startup migration failed: ${String(error)}`);
   }
 }
 
-/**
- * §7 form B: resolve the per-account worker context for a CLAIMED run. The worker
- * drains a cross-account queue; for each run it calls this with the run's owner so
- * the acquisition transfers to THAT account's 115 (cookie + landing CIDs), not a
- * shared one. model/resourceProvider/language stay global (shared author LLM/
- * PanSou) for v1 — per-account LLM/Prowlarr is a later refinement.
- */
-export function buildAccountContextResolver(): ResolveAccountWorkerContext {
+/** Read the title-specific acquisition preference for the claimed run's account. */
+async function readTitleIntentNoteForRun(
+  accountId: string,
+  target: { mediaType: MediaType; tmdbId: number } | undefined,
+  repository: Pick<WorkflowRepository, "getAccountSetting"> = getWorkflowRepository(),
+): Promise<string | undefined> {
+  if (!target || !Number.isInteger(target.tmdbId) || target.tmdbId <= 0) {
+    return undefined;
+  }
+  try {
+    if (target.mediaType === "movie") {
+      const raw = await repository.getAccountSetting(
+        accountId,
+        buildTitleIntentNoteSettingKey("movie", target.tmdbId),
+      );
+      return parseTitleIntentNoteSetting(raw)?.note;
+    }
+    // TV and anime share the TMDB `/tv/<id>` namespace (Muse `acquireSeries` defaults
+    // `mediaType` to `"tv"` before `prepareSeriesTarget` classifies anime vs tv).
+    const primaryType: "tv" | "anime" = target.mediaType === "anime" ? "anime" : "tv";
+    const siblingType: "tv" | "anime" = primaryType === "anime" ? "tv" : "anime";
+    const [rawPrimary, rawSibling] = await Promise.all([
+      repository.getAccountSetting(accountId, buildTitleIntentNoteSettingKey(primaryType, target.tmdbId)),
+      repository.getAccountSetting(accountId, buildTitleIntentNoteSettingKey(siblingType, target.tmdbId)),
+    ]);
+    const parsedPrimary = parseTitleIntentNoteSetting(rawPrimary);
+    const parsedSibling = parseTitleIntentNoteSetting(rawSibling);
+    if (parsedPrimary && parsedSibling) {
+      return parsedSibling.createdAt > parsedPrimary.createdAt
+        ? parsedSibling.note
+        : parsedPrimary.note;
+    }
+    return parsedPrimary?.note ?? parsedSibling?.note;
+  } catch {
+    return undefined;
+  }
+}
+
+interface WorkerTarget { mediaType: MediaType; tmdbId: number; webTitles?: string[]; pinnedStorageId?: string }
+
+export function extractPinnedStorageId(run: Pick<WorkflowRun, "auditEvents">): string | undefined {
+  for (const ev of run.auditEvents) {
+    const pinned = ev.data?.pinnedStorageId;
+    if (typeof pinned === "string" && pinned.trim()) return pinned.trim();
+  }
+  return undefined;
+}
+
+/** Patrol replacements and crashed movie patrols also reach the queue.
+ * Require affirmative evidence that the user ordered or retried this run. */
+export function isUserDiscoveryRun(run: Pick<WorkflowRun, "kind" | "auditEvents">): boolean {
+  if (run.kind === "staging_recovery" || run.kind === "type3_monitor") return false;
+  return run.auditEvents.some(event => event.type === "workflow_manual_retried" ||
+    (run.kind === "replace_request" && event.type === "replace_request_queued" && event.data?.origin === "user") ||
+    (run.kind === "movie_init" && event.type === "movie_init_queued") ||
+    (run.kind === "type1_package_init" && event.type === "series_init_queued") ||
+    (run.kind === "type2_init" && event.type === "tracking_request_queued"));
+}
+
+function runnerSubtitleRoot(repo: WorkflowRepository): { subtitlesRootDir?: string } {
+  const { rootDir } = subtitleRoot(repo);
+  return rootDir === undefined ? {} : { subtitlesRootDir: rootDir };
+}
+
+export function buildAccountContextResolver(
+  resolveRunTarget?: (
+    accountId: string,
+    connectedStorageId?: string | null,
+  ) => WorkerTarget | undefined,
+): ResolveAccountWorkerContext {
   return async (accountId: string, connectedStorageId?: string | null) => {
     // Per-account settings (account_settings → global → env) drive the agent
     // model, resource providers, language and quality — so each user's
@@ -1003,15 +1338,27 @@ export function buildAccountContextResolver(): ResolveAccountWorkerContext {
     // specific drive it was queued onto.
     const scoped = getAccountScopedSettings(accountId);
     const parents = await getWorkerStorageParents(accountId, connectedStorageId);
-    const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(scoped);
-    // The run's drive brand selects its resource sources (quark→PanSou quark-only;
-    // 115→PanSou+Prowlarr). null when no drive resolves → default 115 fallback.
+    const {
+      model,
+      llmConfig,
+      preferredLanguage,
+      qualityPreference,
+      selectionPreference: globalSelectionPreference,
+      titleResearch,
+    } = await getAgentModel(scoped);
+    const target = resolveRunTarget?.(accountId, connectedStorageId);
+    const titleNote = await readTitleIntentNoteForRun(accountId, target);
+    const selectionPreference = composeSelectionPreferenceWithTitleNote(
+      globalSelectionPreference,
+      titleNote,
+    );
+    // The run's drive brand limits which connector channels can be used;
+    // when no drive resolves, fall back to the 115 channels.
     const driveProvider =
       (await getAccountStorageCredentials(accountId, connectedStorageId))?.provider ?? "pan115";
-    const assrtToken = await getAssrtToken(scoped);
-    // Web reference (alternate titles, fan-season ↔ episode mapping) follows THIS
-    // account's LLM endpoint — DeepSeek's search when that is what they configured.
-    const titleResearch = await resolveTitleResearchOptions(scoped);
+    const [subtitleConfig, tmdbAccesses] = await Promise.all([getAccountSubtitleConfig(scoped), getTmdbAccesses(scoped)]);
+    const { assrtToken } = subtitleConfig;
+    const metadataProvider = createTmdbMetadataProvider(tmdbAccesses);
     // Per-account: undefined unless THIS account set a key, enabled the prefilter
     // and the save-time probe passed. Undefined → the orchestrator keeps the bare
     // provider, so an unconfigured account costs exactly zero Jev calls.
@@ -1023,12 +1370,15 @@ export function buildAccountContextResolver(): ResolveAccountWorkerContext {
       console.log(`[memory] agent_memory_enabled read failed (defaulting on): ${error instanceof Error ? error.message : String(error)}`);
       return true;
     });
-    const drives = await resolveAccountActiveDrives(accountId);
+    const allDrives = await resolveAccountActiveDrives(accountId);
+    const drives = target?.pinnedStorageId
+      ? allDrives.filter((d) => d.storageId === target.pinnedStorageId)
+      : allDrives;
     const activeProviders =
       drives.length > 0 ? drives.map((d) => d.provider) : [driveProvider];
     return {
       storage: await getWorkerStorageExecutor(accountId, connectedStorageId),
-      resourceProvider: await getWorkerResourceProvider(scoped, activeProviders, accountId),
+      resourceProvider: await getWorkerResourceProvider(scoped, activeProviders, accountId, undefined, { webTitles: target?.webTitles }),
       storageProvider: driveProvider,
       model,
       // The worker uses this ONLY to pick the free-preset failure copy for THIS
@@ -1036,6 +1386,9 @@ export function buildAccountContextResolver(): ResolveAccountWorkerContext {
       // their own Kilo/BYO verdict.
       llmConfig,
       ...(assrtToken === undefined ? {} : { assrtToken }),
+      subtitleConfig,
+      ...runnerSubtitleRoot(getWorkflowRepository()),
+      metadataProvider,
       titleResearch,
       ...(jevJudge === undefined ? {} : { jevJudge }),
       agentMemory,
@@ -1130,50 +1483,51 @@ export async function resolveAccountActiveDrives(
             parents: { tv, anime, movies },
             space,
           };
-        } catch (error) {
-          console.warn(`[multi-drive] skipping drive ${row.id} for ${accountId}: ${String(error)}`);
+        } catch {
+          console.warn(`[multi-drive] skipping unavailable ${row.provider} drive`);
           return null;
         }
       }),
     );
     return resolved.filter((ctx): ctx is AcquisitionDriveContext => ctx !== null);
-  } catch (error) {
-    console.warn(`[multi-drive] failed to resolve active drives for ${accountId}: ${String(error)}`);
+  } catch {
+    console.warn("[multi-drive] failed to resolve active drives");
     return [];
   }
 }
 
-/** 记录自建搜索源的最新健康结论,供设置页徽章读取(它每 8s 轮询,不能自己打网络)。
- *  幂等:值未变化就不写,避免每次搜索都产生一次 DB 写。 */
-//  ⚠️ 必须按账号分键:多用户模式下一个进程服务多个账号,不分键会让账号 B 的
-//  结论因为账号 A 刚写过同一个值而被跳过 —— 于是 B 的源挂了却永远不告警,
-//  正是本 PR 要消灭的那种静默。
-const lastRecordedPanSouHealth = new Map<string, string>();
-async function recordPanSouHealth(healthy: boolean, accountId?: string): Promise<void> {
-  const value = healthy ? "ok" : "unhealthy";
-  try {
-    // 有 request scope(设置页/HTTP)时用请求账号;worker 路径没有 request scope,
-    // 必须用调用方传入的 run 所属账号 —— 否则多用户模式下所有健康结论都记到
-    // acct_default 名下,B 用户永远看不到「自建源连不上」的告警。
-    const resolved = accountId ?? (await getCurrentAccountId());
-    if (lastRecordedPanSouHealth.get(resolved) === value) return;
-    await getWorkflowRepository().setAccountSetting(
-      resolved,
-      PANSOU_HEALTH_SETTING_KEY,
-      value,
-    );
-    lastRecordedPanSouHealth.set(resolved, value);
-  } catch (error) {
-    // 搜索不能因为一次设置写失败而失败。但不静默:打出来,否则就是本 PR 要修的病。
-    console.warn(
-      `[pansou-health] 记录健康态失败(不影响本次搜索): ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
+const MOBILE_PROGRESS_SYNC_INTERVAL_MS = 4_000;
+const mobileProgressSync = new Map<string, { pending: boolean }>();
+
+function publishMobileRunProgress(accountId: string) {
+  const inFlight = mobileProgressSync.get(accountId);
+  if (inFlight) { inFlight.pending = true; return; }
+  const state = { pending: false };
+  mobileProgressSync.set(accountId, state);
+  const flush = () => {
+    state.pending = false;
+    const pause = new Promise<void>(resolve => { setTimeout(resolve, MOBILE_PROGRESS_SYNC_INTERVAL_MS).unref(); });
+    // One outstanding sync and at most one trailing update. Do not build up
+    // a queue of sync calls behind a busy mutex or an offline transport.
+    void Promise.all([pause, runMediarySyncNow(accountId, { primaryOnly: true }).catch(() => undefined)]).then(() => {
+      if (state.pending) flush();
+      else mobileProgressSync.delete(accountId);
+    });
+  };
+  flush();
 }
 
-/** Test-only: 清掉幂等缓存,免得跨用例串味。 */
-export function __resetPanSouHealthCacheForTests(): void {
-  lastRecordedPanSouHealth.clear();
+export function withMobileProgressSync(repo: WorkflowRepository): WorkflowRepository {
+  return new Proxy(repo, {
+    get(target, prop) {
+      if (prop === "updateWorkflowRunProgress") return async (...[runId, progress, accountId]: Parameters<WorkflowRepository["updateWorkflowRunProgress"]>) => {
+        await target.updateWorkflowRunProgress(runId, progress);
+        if (accountId) publishMobileRunProgress(accountId);
+      };
+      const member = Reflect.get(target, prop, target);
+      return typeof member === "function" ? member.bind(target) : member;
+    },
+  });
 }
 
 /** Claim and run the next queued run. The in-process worker passes `claim` (its drive
@@ -1186,16 +1540,32 @@ export async function runNextQueuedWorkflow(claim?: QueueClaimOptions) {
     return { status: "idle" as const };
   }
   // In flight for the updater's busy check, from here to the claim it guards.
-  return whileInFlight(() => runNextQueuedWorkflowNow(claim));
+  return whileInFlight(async () => {
+    let claimedAccount: string | undefined;
+    try {
+      return await runNextQueuedWorkflowNow(claim, account => {
+        claimedAccount = account;
+        void runMediarySyncNow(account);
+      });
+    } finally {
+      if (claimedAccount) {
+        const { getVirtualEmbyCatalogCache } = await import("./virtual-emby-proxy");
+        getVirtualEmbyCatalogCache().invalidate(claimedAccount);
+        void runMediarySyncNow(claimedAccount);
+      }
+    }
+  });
 }
 
-async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
+async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, onClaim: (accountId: string) => void) {
   const repository = getWorkflowRepository();
   // §7 form B: the worker resolves each CLAIMED run's account credentials via
   // resolveAccountContext (claim-first), so bob's acquisition lands in bob's 115.
   // The base deps below are the default account's, used as the fallback the
   // resolver overrides per run.
   const accountId = DEFAULT_ACCOUNT_ID;
+  const mayExecute = async () => !await isSyncExecutionBlocked(accountId);
+  if (!await mayExecute()) return { status: "idle" as const };
   await hydratePan115CookieFromDb();
   // The user's language preference is standing context baked into the agent
   // instance (one global preference), so every workflow — movie, series, type2,
@@ -1206,20 +1576,66 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
   const selection = selectionPreference === undefined ? {} : { selectionPreference };
   const storage = await getWorkerStorageExecutor(accountId);
   const parents = await getWorkerStorageParents(accountId);
-  const resolveAccountContext = buildAccountContextResolver();
+  // The claimed account gets its own provider from the resolver. Avoid reading the
+  // default account's registry and secrets on every idle queue scan.
+  const resourceProvider: ResourceProvider = { search: async (input) => (await getWorkerResourceProvider()).search(input) };
+  let claimedTarget: WorkerTarget | undefined;
+  const claimingRepository: WorkflowRepository = new Proxy(withMobileProgressSync(repository), {
+    get(target, prop) {
+      if (prop === "claimNextQueuedWorkflowRun") {
+        return async (arg: Parameters<WorkflowRepository["claimNextQueuedWorkflowRun"]>[0]) => {
+          return withMediarySyncAccountLock(accountId, async () => {
+            if (!await mayExecute()) return null;
+            const excluded = new Set(arg.excludeConnectedStorageIds);
+            let excludeUnbound = arg.excludeUnbound ?? false;
+            for (const account of await target.listAccounts()) {
+              if (account.id === accountId || !await isSyncExecutionBlocked(account.id)) continue;
+              for (const run of await target.listActiveWorkflowRuns(account.id)) {
+                if (run.connectedStorageId) excluded.add(run.connectedStorageId);
+                else excludeUnbound = true;
+              }
+            }
+            const claimed = await target.claimNextQueuedWorkflowRun({ ...arg, excludeConnectedStorageIds: [...excluded], excludeUnbound });
+            if (claimed) {
+              const canStart = claimed.accountId === accountId ? canStartMediarySyncWorkflowRunUnderLock : canStartMediarySyncWorkflowRun;
+              if (!await canStart(claimed.accountId, claimed.workflowRun.id)) {
+                await target.saveWorkflowRunSnapshot({ ...claimed, keepCurrentEpisodes: true, workflowRun: { ...claimed.workflowRun, status: "failed",
+                  finishedAt: new Date().toISOString(), auditEvents: [...claimed.workflowRun.auditEvents,
+                    { type: "sync_order_refused", message: "同步组当前不允许本机开始这项任务。" }] } });
+                return null;
+              }
+              const { title, originalTitle, aliases } = claimed.title;
+              const pinnedStorageId = extractPinnedStorageId(claimed.workflowRun);
+              claimedTarget = {
+                mediaType: claimed.title.type,
+                tmdbId: claimed.title.tmdbId,
+                ...(isUserDiscoveryRun(claimed.workflowRun) ? { webTitles: [title, originalTitle, ...(aliases ?? [])].filter(Boolean) } : {}),
+                ...(pinnedStorageId ? { pinnedStorageId } : {}),
+              };
+              onClaim(claimed.accountId);
+            }
+            return claimed;
+          });
+        };
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+  });
+  const resolveAccountContext = buildAccountContextResolver(() => claimedTarget);
   const startedAt = new Date().toISOString();
-  const onAuthErrorFreeze = (id: string, reason: string) => freezeConnectedStorage(id, reason);
+  const onAuthErrorFreeze = async (id: string, reason: string) => { await freezeConnectedStorage(id, reason); };
   const claimOption = claim === undefined ? {} : { claim };
   // Urgent user messages ("现在处理", written mid-run, or retry after a failure) get a
   // replace_request as soon as the queue is free — never waiting for the patrol.
   try {
-    await enqueueUrgentReplaceRequests({ repository });
+    if (await mayExecute()) await enqueueMediaryUrgentReplaceRequests(repository);
   } catch (error) {
     console.error(`[user-message] urgent scan failed: ${error instanceof Error ? error.message : String(error)}`);
   }
   const type2 = await runQueuedType2Workflow({
-    repository,
-    resourceProvider: await getWorkerResourceProvider(),
+    repository: claimingRepository,
+    resourceProvider,
     storage,
     model,
     // Free-tier failure copy (Task 5): lets the worker's failure handler run
@@ -1235,14 +1651,15 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     onAuthErrorFreeze,
     mayStartRun,
     ...claimOption,
+    ...runnerSubtitleRoot(repository),
   });
   if (type2.status !== "idle") {
     await pushNotificationsSince(repository, startedAt, { workflowRunId: type2.workflowRunId });
     return type2;
   }
   const series = await runQueuedSeriesInitialization({
-    repository,
-    resourceProvider: await getWorkerResourceProvider(),
+    repository: claimingRepository,
+    resourceProvider,
     storage,
     model,
     // Free-tier failure copy (Task 5): lets the worker's failure handler run
@@ -1258,14 +1675,15 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     onAuthErrorFreeze,
     mayStartRun,
     ...claimOption,
+    ...runnerSubtitleRoot(repository),
   });
   if (series.status !== "idle") {
     await pushNotificationsSince(repository, startedAt, { workflowRunId: series.workflowRunId });
     return series;
   }
   const movie = await runQueuedMovieAcquisition({
-    repository,
-    resourceProvider: await getWorkerResourceProvider(),
+    repository: claimingRepository,
+    resourceProvider,
     storage,
     model,
     // Free-tier failure copy (Task 5): lets the worker's failure handler run
@@ -1280,14 +1698,15 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     onAuthErrorFreeze,
     mayStartRun,
     ...claimOption,
+    ...runnerSubtitleRoot(repository),
   });
   if (movie.status !== "idle") {
     await pushNotificationsSince(repository, startedAt, { workflowRunId: movie.workflowRunId });
     return movie;
   }
   const replace = await runQueuedReplaceRequest({
-    repository,
-    resourceProvider: await getWorkerResourceProvider(),
+    repository: claimingRepository,
+    resourceProvider,
     storage,
     model,
     // Free-tier failure copy (Task 5): lets the worker's failure handler run
@@ -1304,6 +1723,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     onAuthErrorFreeze,
     mayStartRun,
     ...claimOption,
+    ...runnerSubtitleRoot(repository),
     // A work with 待换 episodes skips the patrol, where TMDB sync normally happens.
     ...syncOption(),
   });
@@ -1311,12 +1731,13 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     await pushNotificationsSince(repository, startedAt, { workflowRunId: replace.workflowRunId });
     return replace;
   }
+  if (!await mayExecute()) return { status: "idle" as const };
   // Leftover staging heals itself. No notification and no push — llmConfig is
   // still passed so a free-preset 429/5xx transient error triggers auto-requeue
   // instead of terminally failing the recovery run.
   return runQueuedStagingRecovery({
-    repository,
-    resourceProvider: await getWorkerResourceProvider(),
+    repository: claimingRepository,
+    resourceProvider,
     storage,
     model,
     llmConfig,
@@ -1327,6 +1748,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     onAuthErrorFreeze,
     mayStartRun,
     ...claimOption,
+    ...runnerSubtitleRoot(repository),
   });
 }
 
@@ -1350,6 +1772,88 @@ export const PREFERRED_LANGUAGE_SETTING_KEY = "preferred_language";
 export const QUALITY_PREFERENCE_SETTING_KEY = "quality_preference";
 
 export const SELECTION_PREFERENCE_SETTING_KEY = "selection_preference";
+
+export const MUSE_BRAIN_TOOLS_SETTING_KEY = "muse:brain:tools";
+
+/**
+ * Derive a fence-cleaned acquisition selection hint from the user's customized
+ * Muse `TOOLS.md` (`muse:brain:tools`) when no explicit `selection_preference` is set.
+ * Preserves any active `qualityPreference` ("high"/"medium") so Spaces HD Watch
+ * continues to steer acquisition alongside the user's device/drive notes.
+ */
+export function deriveSelectionHintFromToolsBrain(
+  raw: string | null | undefined,
+  qualityPreference?: "high" | "medium",
+): string | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  let content = raw;
+  try {
+    const parsed = JSON.parse(raw) as { content?: unknown };
+    if (parsed && typeof parsed === "object" && typeof parsed.content === "string") {
+      content = parsed.content;
+    }
+  } catch {
+    // Plain legacy string fallback
+  }
+  const trimmed = content.replace(/\n{3,}/g, "\n\n").trim();
+  if (!trimmed) return undefined;
+  const prefix =
+    qualityPreference === "high"
+      ? "画质守候：优先选 4K / 2160p。\n"
+      : qualityPreference === "medium"
+        ? "画质守候：优先选 1080p。\n"
+        : "";
+  const cleaned = cleanSelectionPreferenceForPrompt(`${prefix}${trimmed}`);
+  return cleaned || undefined;
+}
+
+export const PAUSED_AUTO_CHASE_SETTING_KEY = "patrol_paused_tv_ids";
+
+/** Parse an account's non-destructively paused TV/anime auto-chase TMDB IDs.
+ *  Shows in this list stay in the library & Emby untouched, while daily patrol skips them. */
+export async function getPausedAutoChaseIds(repository: {
+  getSetting(key: string): Promise<string | null>;
+  getOwnSetting?: (key: string) => Promise<string | null>;
+}): Promise<number[]> {
+  const raw = repository.getOwnSetting
+    ? await repository.getOwnSetting(PAUSED_AUTO_CHASE_SETTING_KEY)
+    : await repository.getSetting(PAUSED_AUTO_CHASE_SETTING_KEY);
+  if (!raw?.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(
+      new Set(
+        parsed
+          .map((n) => Number(n))
+          .filter((n) => Number.isInteger(n) && n > 0),
+      ),
+    ).sort((a, b) => a - b);
+  } catch {
+    return [];
+  }
+}
+
+export async function setPausedAutoChase(
+  accountId: string,
+  tmdbId: number,
+  paused: boolean,
+): Promise<number[]> {
+  if (!Number.isInteger(tmdbId) || tmdbId <= 0) {
+    throw new Error("无效的剧集编号");
+  }
+  const repository = getWorkflowRepository();
+  const current = await getPausedAutoChaseIds(getAccountScopedSettings(accountId));
+  const nextSet = new Set(current);
+  if (paused) {
+    nextSet.add(tmdbId);
+  } else {
+    nextSet.delete(tmdbId);
+  }
+  const next = Array.from(nextSet).sort((a, b) => a - b);
+  await repository.setAccountSetting(accountId, PAUSED_AUTO_CHASE_SETTING_KEY, JSON.stringify(next));
+  return next;
+}
 
 /** Read this account's raw saved selection_preference (own row first so an explicit ""
  *  is preserved and does not fall through to global settings; global app_settings is
@@ -1389,26 +1893,114 @@ export async function getQualityPreference(
   return value === "high" || value === "medium" ? value : undefined;
 }
 
-// AI 模型 (LLM) 三件套 — OpenAI-compatible. Stored in the user's OWN app_settings
-// (self-host, BYO-key: the operator never sees these). DB overrides .env.
-export const LLM_BASE_URL_SETTING_KEY = "llm_base_url";
-export const LLM_API_KEY_SETTING_KEY = "llm_api_key";
-export const LLM_MODEL_ID_SETTING_KEY = "llm_model_id";
+export { LLM_BASE_URL_SETTING_KEY, LLM_API_KEY_SETTING_KEY, LLM_MODEL_ID_SETTING_KEY, LLM_KILO_KEY_BINDING_SETTING_KEY, kiloKeyBinding };
 
-/** The user's configured OpenAI-compatible LLM (Settings → AI 模型). Each field is
- *  undefined when unset/blank, so `getAgentModel` cleanly falls back to .env. */
-export async function getLlmConfig(repository: {
-  getSetting(key: string): Promise<string | null>;
-}): Promise<{ baseURL: string | undefined; apiKey: string | undefined; modelId: string | undefined }> {
-  const read = async (key: string): Promise<string | undefined> => {
-    const value = (await repository.getSetting(key))?.trim();
+/** Probe and save accept a fresh key or reuse a credential already paired with
+ * the exact same endpoint. Keyless mode takes precedence over both, including drafts. */
+export function resolveLlmRequestApiKey(input: {
+  baseURL: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  keylessKilo?: boolean;
+  savedBaseURL?: string;
+  savedApiKey?: string;
+}): string {
+  if (input.clearApiKey || input.keylessKilo || !input.baseURL) return "";
+  return sanitizeLlmApiKey(input.apiKey ?? "") ||
+    (sameLlmEndpoint(input.baseURL, input.savedBaseURL) ? sanitizeLlmApiKey(input.savedApiKey ?? "") : "");
+}
+
+export async function resolveLlmProbeApiKey(
+  repository: ScopedSettingsReader,
+  resolved: { baseURL?: string; apiKey?: string },
+  baseURL: string,
+  draft: { baseURL?: string; apiKey?: string; clearApiKey?: boolean; keylessKilo?: boolean },
+): Promise<string> {
+  const request = { ...draft, baseURL };
+  const explicitKey = resolveLlmRequestApiKey(request);
+  if (explicitKey || draft.clearApiKey || draft.keylessKilo) return explicitKey;
+
+  // Without a draft URL, test the configuration runtime actually uses. A draft
+  // URL would be saved as account-owned, so don't borrow an inherited key.
+  let saved = resolved;
+  if (draft.baseURL?.trim()) {
+    const ownBaseURL = (await repository.getOwnSetting?.(LLM_BASE_URL_SETTING_KEY))?.trim();
+    if (!sameLlmEndpoint(baseURL, ownBaseURL)) return "";
+    const db = await getLlmConfig(repository);
+    saved = {
+      ...(db.baseURL ? { baseURL: db.baseURL } : {}),
+      ...(db.apiKey ? { apiKey: db.apiKey } : {}),
+    };
+  }
+  return resolveLlmRequestApiKey({
+    ...request,
+    ...(saved.baseURL ? { savedBaseURL: saved.baseURL } : {}),
+    ...(saved.apiKey ? { savedApiKey: saved.apiKey } : {}),
+  });
+}
+
+/** The user's configured OpenAI-compatible LLM (Settings → 影伴与隐私). Each field is
+ *  undefined when unset/blank, so `getAgentModel` cleanly falls back to .env.
+ *
+ *  Security invariant (multi-user cross-origin isolation):
+ *  When an account sets its OWN `llm_base_url`, its `apiKey` MUST come strictly from
+ *  that same account's `llm_api_key` — NEVER borrowed from global `app_settings`. */
+export async function getLlmConfig(
+  repository: ScopedSettingsReader,
+): Promise<{ baseURL: string | undefined; apiKey: string | undefined; modelId: string | undefined }> {
+  const cinema = await repository.getCinemaModel?.();
+  if (cinema && !cinema.host) return { baseURL: undefined, modelId: undefined, apiKey: undefined };
+  const route = await repository.getModelRoute?.("default", false);
+  if (route) {
+    // Check this exact read before the legacy API drops custom headers.
+    const hidden = sensitiveModelId(route.modelId ?? "", route.baseURL, route.apiKey, route.customHeaders);
+    return { baseURL: route.baseURL, apiKey: route.apiKey, modelId: hidden ? undefined : route.modelId };
+  }
+  return readLegacyLlmConfig(repository);
+}
+
+async function readLegacyLlmConfig(repository: ScopedSettingsReader) {
+  const readFrom = async (
+    fn: (key: string) => Promise<string | null>,
+    key: string,
+  ): Promise<string | undefined> => {
+    const value = (await fn(key))?.trim();
     return value ? value : undefined;
   };
-  return {
-    baseURL: await read(LLM_BASE_URL_SETTING_KEY),
-    apiKey: await read(LLM_API_KEY_SETTING_KEY),
-    modelId: await read(LLM_MODEL_ID_SETTING_KEY),
+  const invalidModel = { apiKey: undefined, modelId: undefined, invalidModel: true } as const;
+  const pair = async (read: (key: string) => Promise<string | null>, baseURL?: string, modelId?: string) => {
+    const apiKey = await readFrom(read, LLM_API_KEY_SETTING_KEY);
+    // Do not carry an unsafe ID into the environment or free-preset tier.
+    if (apiKey && modelId && echoesCredential(modelId, apiKey)) return { baseURL, ...invalidModel };
+    if (!baseURL || !apiKey) return { baseURL, apiKey: undefined, modelId };
+    const binding = await read(LLM_KILO_KEY_BINDING_SETTING_KEY);
+    const boundToKilo = Boolean(binding && binding === kiloKeyBinding(apiKey));
+    const bound = boundToKilo === sameLlmOrigin(baseURL, FREE_LLM_PRESET.baseURL);
+    return { baseURL, apiKey: bound ? apiKey : undefined, modelId };
   };
+  if (repository.getOwnSetting) {
+    const readOwn = (key: string) => repository.getOwnSetting!(key);
+    const [ownBaseURL, ownModelId] = await Promise.all([
+      readFrom(readOwn, LLM_BASE_URL_SETTING_KEY),
+      readFrom(readOwn, LLM_MODEL_ID_SETTING_KEY),
+    ]);
+    const readGlobal = (key: string) => repository.getGlobalSetting
+      ? repository.getGlobalSetting(key)
+      : repository.getSetting(key);
+    const baseURL = ownBaseURL ?? await readFrom(readGlobal, LLM_BASE_URL_SETTING_KEY);
+    const modelId = ownModelId ?? await readFrom(readGlobal, LLM_MODEL_ID_SETTING_KEY);
+    // An ID may be inherited independently of the endpoint. Validate its
+    // original tier before checking the credential bound to the actual URL.
+    if (modelId && Boolean(ownBaseURL) !== Boolean(ownModelId)) {
+      const source = ownModelId ? readOwn : readGlobal;
+      const key = await readFrom(source, LLM_API_KEY_SETTING_KEY);
+      if (echoesCredential(modelId, key ?? "")) return { baseURL, ...invalidModel };
+    }
+    return pair(ownBaseURL ? readOwn : readGlobal, baseURL, modelId);
+  }
+  const read = (key: string) => repository.getSetting(key);
+  const baseURL = await readFrom(read, LLM_BASE_URL_SETTING_KEY);
+  return pair(read, baseURL, await readFrom(read, LLM_MODEL_ID_SETTING_KEY));
 }
 
 /**
@@ -1419,17 +2011,26 @@ export async function getLlmConfig(repository: {
  * account configured nothing of its own — the search then stays keyword-only.
  */
 export async function getAgentModelForSearch(
-  repository: { getSetting(key: string): Promise<string | null> },
+  repository: ScopedSettingsReader,
 ): Promise<LanguageModel | null> {
-  const resolved = await resolveAgentModelConfig(repository);
+  // Never resolve a standby fallback for typed search: a paid primary hitting
+  // 429 must not burn the shared Kilo free pool.
+  const resolved = await resolveAgentModelConfig(repository, "acquire", process.env, false);
   // "free-preset" = the account configured nothing of its own. The shipped free
   // pool is a shared, rate-limited courtesy for acquisitions; a typed
   // description must not spend it (and after the「换回免费模型」button the
   // effective values ARE the preset even though the source reads "db").
   if (resolved.source === "free-preset" || isFreeLlmPreset(resolved)) return null;
   if (llmConfigError(resolved)) return null;
+  const isOwner = resolved.source !== "synced";
   try {
-    return createAgentModel(resolved);
+    return createAgentModel({
+      ...resolved,
+      ssrfPolicy: {
+        blockPrivateAndLoopback: !isOwner,
+        requireHttps: !isOwner,
+      },
+    });
   } catch {
     return null;
   }
@@ -1445,7 +2046,10 @@ export async function getAgentModelForSearch(
 export async function resolveTitleResearchOptions(
   repository: { getSetting(key: string): Promise<string | null> },
 ): Promise<{ web: { llmBaseURL?: string; llmApiKey?: string } }> {
-  const resolved = await resolveAgentModelConfig(repository);
+  return titleResearchOptions(await resolveAgentModelConfig(repository, "acquire", process.env, false));
+}
+
+function titleResearchOptions(resolved: ResolvedAgentModel) {
   return {
     web: {
       ...(resolved.baseURL === undefined ? {} : { llmBaseURL: resolved.baseURL }),
@@ -1457,15 +2061,61 @@ export async function resolveTitleResearchOptions(
 export const TMDB_API_KEY_SETTING_KEY = "tmdb_api_key";
 
 export const ASSRT_TOKEN_SETTING_KEY = "assrt_token";
+export const SUBDL_API_KEY_SETTING_KEY = "subdl_api_key";
 
 /** The user's assrt.net subtitle API token (Settings → 字幕来源). Undefined when
- *  unset/blank → the orchestrator skips the subtitle flow entirely (the agent
- *  never sees viewSubtitleSnapshot/transferSubtitle). Free registration, BYO-token. */
+ *  unset/blank → the orchestrator skips assrt unless another source is active. */
 export async function getAssrtToken(
   repository: { getSetting(key: string): Promise<string | null> },
 ): Promise<string | undefined> {
   const value = (await repository.getSetting(ASSRT_TOKEN_SETTING_KEY))?.trim();
   return value ? value : undefined;
+}
+
+/** Optional SubDL official free REST API key (Settings → 字幕来源). */
+export async function getSubdlApiKey(
+  repository: { getSetting(key: string): Promise<string | null> },
+): Promise<string | undefined> {
+  const value = (await repository.getSetting(SUBDL_API_KEY_SETTING_KEY))?.trim();
+  return value ? value : undefined;
+}
+
+/** Combined account-scoped configuration for optional subtitle sources. */
+export async function getAccountSubtitleConfig(
+  settings: ScopedSettingsReader,
+  repository?: WorkflowRepository,
+  mode: "use" | "inspect" = "use",
+): Promise<SubtitleProviderConfig> {
+  const accountId = settings.accountId;
+  const [assrtToken, subdlApiKey] = await Promise.all([getAssrtToken(settings), getSubdlApiKey(settings)]);
+  const config: SubtitleProviderConfig = {
+    ...(assrtToken ? { assrtToken } : {}),
+    ...(subdlApiKey ? { subdlApiKey } : {}),
+  };
+  if (!accountId || accountId === UNAUTHENTICATED_ACCOUNT_ID) return config;
+  try {
+    const repo = repository ?? getWorkflowRepository();
+    const supportsSubtitles = (item: Awaited<ReturnType<typeof listConnectorsForUi>>[number]) => item.manifest.capabilities.subtitles === "text-v1";
+    // Detail reads and capability announcements must not mint tickets or
+    // write connector health just because someone opened the subtitle panel.
+    if (mode === "inspect") {
+      const bindings = await readConnectorBindings(repo, accountId, item => item.enabled && supportsSubtitles(item));
+      return { ...config, connectors: bindings.filter(item => !missingSourceKey(item)).map(binding => subtitleOptions(binding)) };
+    }
+    const enabled = await loadEnabledConnectorsWithSecrets(repo, accountId, supportsSubtitles);
+    if (enabled.length === 0) return config;
+    const ticketSecret = await getOrCreateSubtitleTicketSecret(repo);
+    return {
+      ...config,
+      connectors: enabled.map(binding => ({
+        ...subtitleOptions(binding, { repo, accountId }), accountId, ticketSecret,
+      })),
+    };
+  } catch (error) {
+    if (mode === "inspect" && !assrtToken && !subdlApiKey) throw error;
+    console.warn("[subtitles] could not load connector settings");
+    return config;
+  }
 }
 
 /** Author-deployed CF Worker that proxies TMDB with the author's key (KV-cached).
@@ -1492,24 +2142,40 @@ export function getVirtualEmbyTmdbImageBaseUrl(
 }
 
 const globalForImageCache = globalThis as typeof globalThis & {
-  __mediaryLocalTmdbImageCache?: LocalTmdbImageCache;
+  __mediaryLocalTmdbImageCache?: {
+    cache: LocalTmdbImageCache;
+    rootDir: string;
+    signal: AbortSignal | undefined;
+  };
 };
 
 /** Shared singleton persistent-volume TMDB image cache used by `/api/tmdb-image` and
  *  Virtual Emby `/Items/{id}/Images/{type}` (direct-first with 10-min GFW cooldown,
  *  falling back to `tmdb-proxy` once and storing permanently in `/app/data/image-cache/`). */
 export function getLocalTmdbImageCache(env: NodeJS.ProcessEnv = process.env): LocalTmdbImageCache {
-  if (!globalForImageCache.__mediaryLocalTmdbImageCache) {
-    const explicit = env.TMDB_IMAGE_BASE_URL?.trim();
-    const proxyBase = (env.TMDB_PROXY_BASE_URL?.trim() || DEFAULT_TMDB_PROXY_BASE_URL).replace(/\/+$/, "");
-    globalForImageCache.__mediaryLocalTmdbImageCache = new LocalTmdbImageCache({
-      rootDir: resolveLocalImageCacheRootDir(env),
+  const mounted = managedFor(repository);
+  const directory = mounted?.activeDirectory;
+  const signal = mounted?.signal;
+  const rootDir = resolveLocalImageCacheRootDir(directory ? { ...env, MEDIA_TRACK_DATA_DIR: directory } : env);
+  const cached = globalForImageCache.__mediaryLocalTmdbImageCache;
+  if (cached && cached.rootDir === rootDir && cached.signal === signal) {
+    return cached.cache;
+  }
+  const explicit = env.TMDB_IMAGE_BASE_URL?.trim();
+  const proxyBase = (env.TMDB_PROXY_BASE_URL?.trim() || DEFAULT_TMDB_PROXY_BASE_URL).replace(/\/+$/, "");
+  const entry = {
+    rootDir,
+    signal,
+    cache: new LocalTmdbImageCache({
+      rootDir,
+      ...(signal ? { signal } : {}),
       maxBytes: resolveLocalImageCacheMaxBytes(env),
       proxyBaseOrigin: proxyBase,
       ...(explicit ? { explicitImageBaseUrl: explicit } : {}),
-    });
-  }
-  return globalForImageCache.__mediaryLocalTmdbImageCache;
+    }),
+  };
+  globalForImageCache.__mediaryLocalTmdbImageCache = entry;
+  return entry.cache;
 }
 
 /** Ordered TMDB access channels: user's own key (direct) → env token (direct) →
@@ -1533,83 +2199,271 @@ export async function getTmdbAccesses(
   return accesses;
 }
 
-/** True when the app runs inside the Electron desktop shell (server-launch sets
- *  MEDIA_TRACK_DESKTOP=1). Unlike the docker/compose stack, the desktop shell
- *  does NOT bundle a PanSou container — so the settings copy points the user at
- *  the self-host tutorial instead of claiming "内置、开箱即用". */
-export function resolveIsDesktop(env: Record<string, string | undefined> = process.env): boolean {
-  return env.MEDIA_TRACK_DESKTOP === "1";
+export { resolveIsDesktop };
+
+const LEGACY_DISCOVERY_CONFIG_KEYS = ["pansou_base_url", "haisou_api_key"] as const;
+export const LEGACY_DISCOVERY_HINT_DISMISSED_KEY = "discovery:v1:legacy_hint_dismissed";
+
+function parseV1UpgradedAt(raw: string | null): number | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed === "string") {
+      const ts = Date.parse(parsed);
+      return Number.isFinite(ts) ? ts : null;
+    }
+    if (parsed && typeof parsed === "object" && "upgradedAt" in parsed &&
+        typeof (parsed as { upgradedAt?: unknown }).upgradedAt === "string") {
+      const ts = Date.parse((parsed as { upgradedAt: string }).upgradedAt);
+      return Number.isFinite(ts) ? ts : null;
+    }
+    return null;
+  } catch {
+    const ts = Date.parse(raw);
+    return Number.isFinite(ts) ? ts : null;
+  }
 }
 
-export const PANSOU_BASE_URL_SETTING_KEY = "pansou_base_url";
-
-/** 自建搜索源的最新健康结论。取值只有三种:`"ok"` / `"unhealthy"` / `""`(未配或
- *  已清空)—— **不是**结构化 reason,别按 reason 去解析。
- *  两个写入方:保存时探活(actions / config-io)与每次真实搜索后的回写
- *  (recordPanSouHealth)。设置页徽章每 8s 轮询,绝不能在那条路径上打网络,
- *  所以它只读这里。 */
-export const PANSOU_HEALTH_SETTING_KEY = "pansou_last_probe";
-
-/** Default public PanSou instance (author-hosted), used when neither the DB
- *  setting nor env overrides it. The compose stack injects PANSOU_BASE_URL to
- *  point at the bundled `pansou` service instead.
- *  从 ./pansou-chain 再导出:装配链要用同一个常量判「用户配的是不是官方源」,
- *  两份字面量一旦漂移,fallback 就会把官方源包成自己的备源、每次失败白跑两遍。 */
-export { DEFAULT_PANSOU_BASE_URL } from "./pansou-chain";
-
-/** The PanSou search aggregator base URL: DB setting > env PANSOU_BASE_URL >
- *  public default. No runtime container auto-detection — compose wires the
- *  service name and this lets a self-hoster override it by hand.
- *  前两层复用 resolveUserPanSouBaseUrl:它和装配链共用一份优先级,免得这里改了
- *  而检索路径没改(或反过来)。 */
-export async function getPanSouBaseUrl(
-  repository: { getSetting(key: string): Promise<string | null> },
+/** Migration UI only. Legacy settings no longer configure any provider. */
+export async function hasLegacyDiscoveryConfigHint(
+  accountId: string,
   env: NodeJS.ProcessEnv = process.env,
-): Promise<string> {
-  const configured = resolveUserPanSouBaseUrl(
-    await repository.getSetting(PANSOU_BASE_URL_SETTING_KEY),
-    env,
-  );
-  return configured || PUBLIC_PANSOU_BASE_URL;
+): Promise<{ hasDbLegacy: boolean; hasEnvLegacy: boolean; upgradedFromV1?: true }> {
+  if (accountId === UNAUTHENTICATED_ACCOUNT_ID) return { hasDbLegacy: false, hasEnvLegacy: false };
+  const repo = getWorkflowRepository();
+  if (await repo.getAccountSetting(accountId, LEGACY_DISCOVERY_HINT_DISMISSED_KEY) === "1") {
+    return { hasDbLegacy: false, hasEnvLegacy: false };
+  }
+  // The old compose injected the address itself. Upgrading the stack removes
+  // that environment variable without ever leaving a user setting behind.
+  const [upgrade, account, ...values] = await Promise.all([
+    repo.getSetting("mediary_v2_upgraded_from_v1"),
+    repo.getAccountById(accountId),
+    ...LEGACY_DISCOVERY_CONFIG_KEYS.flatMap(key => [repo.getAccountSetting(accountId, key), repo.getSetting(key)]),
+  ]);
+  const upgradedAtMs = parseV1UpgradedAt(upgrade);
+  const accountCreatedAtMs = account?.createdAt ? Date.parse(account.createdAt) : Number.NaN;
+  const createdAfterUpgrade = upgradedAtMs !== null && Number.isFinite(accountCreatedAtMs) && accountCreatedAtMs > upgradedAtMs;
+  return {
+    ...(upgrade && !createdAfterUpgrade && (await repo.listConnectedStorages(accountId)).length > 0 ? { upgradedFromV1: true } : {}),
+    hasDbLegacy: values.some((value) => Boolean(value?.trim())),
+    hasEnvLegacy: Boolean(env.PANSOU_BASE_URL?.trim() || env.HAISOU_API_KEY?.trim()),
+  };
 }
 
 export const PROWLARR_BASE_URL_SETTING_KEY = "prowlarr_base_url";
 export const PROWLARR_API_KEY_SETTING_KEY = "prowlarr_api_key";
+export const PROWLARR_LAST_MATCH_SETTING_KEY = "discovery:v1:prowlarr_last_match";
 
-/** The user's configured Prowlarr indexer aggregator (Settings → 资源提供商).
- *  Each field undefined when unset/blank → getWorkerResourceProvider skips it. */
-export async function getProwlarrConfig(
-  repository: { getSetting(key: string): Promise<string | null> },
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<{ baseURL: string | undefined; apiKey: string | undefined }> {
-  const read = async (key: string, envKey: string): Promise<string | undefined> => {
-    const dbValue = (await repository.getSetting(key))?.trim();
-    if (dbValue) return dbValue;
-    const envValue = env[envKey]?.trim();
-    return envValue ? envValue : undefined;
-  };
-  return {
-    baseURL: await read(PROWLARR_BASE_URL_SETTING_KEY, "PROWLARR_BASE_URL"),
-    apiKey: await read(PROWLARR_API_KEY_SETTING_KEY, "PROWLARR_API_KEY"),
-  };
+/** Only an explicit settings check can retire a repair link. Never persist
+ * its search term or associate a hit with a different service or key. */
+export function prowlarrCheckFingerprint(baseURL: string, apiKey: string) {
+  return createHash("sha256").update(JSON.stringify([baseURL, apiKey])).digest("hex");
 }
 
-export const HAISOU_API_KEY_SETTING_KEY = "haisou_api_key";
+type ParsedTierProwlarrKey =
+  | { kind: "unset" }
+  | { kind: "blank" }
+  | { kind: "valid"; apiKey: string }
+  | { kind: "rejected" };
 
-/** 海搜 (haisou) 的官方 API key —— idatariver 项目 b9d1，站方页脚「开放接口」
- *  指向的就是它。每日前 100 次免费，之后阶梯计费，所以它只做补充源。
+// A reverse proxy can host several unrelated services on the same origin.
+function sameProwlarrService(a: string, b: string): boolean {
+  try { return normalizeDiscoveryBaseUrl(a) === normalizeDiscoveryBaseUrl(b); }
+  catch { return false; }
+}
+
+function parseTierProwlarrKey(
+  raw: string | null,
+  baseURL: string | undefined,
+  hasPairedTierUrl: boolean,
+): ParsedTierProwlarrKey {
+  if (raw === null) return { kind: "unset" };
+  const value = raw.trim();
+  if (!value) return { kind: "blank" };
+  if (!baseURL) return { kind: "rejected" };
+  // Legacy plain strings are only safe with a URL from their own settings tier.
+  if (!(value.startsWith("{") || value.startsWith("["))) {
+    return hasPairedTierUrl ? { kind: "valid", apiKey: value } : { kind: "rejected" };
+  }
+  try {
+    const parsed = JSON.parse(value);
+    if (parsed?.v === 1 && parsed.origin === new URL(baseURL).origin && typeof parsed.apiKey === "string") {
+      if (parsed.baseURL !== undefined
+        ? typeof parsed.baseURL !== "string" || !sameProwlarrService(baseURL, parsed.baseURL)
+        : !hasPairedTierUrl) return { kind: "rejected" };
+      const apiKey = parsed.apiKey.trim();
+      return apiKey ? { kind: "valid", apiKey } : { kind: "blank" };
+    }
+  } catch { /* Malformed envelopes must never be used as raw API keys. */ }
+  return { kind: "rejected" };
+}
+
+function readProwlarrApiKey(raw: string | null, baseURL: string | undefined, hasPairedDbUrl = true): string | undefined {
+  const parsed = parseTierProwlarrKey(raw, baseURL, hasPairedDbUrl);
+  return parsed.kind === "valid" ? parsed.apiKey : undefined;
+}
+
+function resolveSharedProwlarrConfig(
+  dbUrl: string | undefined,
+  rawDbKey: string | null,
+  envUrl: string | undefined,
+  envKey: string | undefined,
+): { baseURL: string | undefined; apiKey: string | undefined } {
+  const baseURL = dbUrl ?? envUrl;
+  if (!baseURL) {
+    return { baseURL: undefined, apiKey: undefined };
+  }
+  const dbKey = parseTierProwlarrKey(rawDbKey, baseURL, Boolean(dbUrl));
+  if (dbKey.kind === "valid") {
+    return { baseURL, apiKey: dbKey.apiKey };
+  }
+  const canBorrowEnvKey = !dbUrl || Boolean(envUrl && sameProwlarrService(dbUrl, envUrl));
+  if (canBorrowEnvKey) {
+    return { baseURL, apiKey: envKey };
+  }
+  return { baseURL, apiKey: undefined };
+}
+
+/** Write the URL and its path-bound credential as one transaction. */
+export async function writeAccountProwlarrConfig(
+  repository: WorkflowRepository,
+  accountId: string,
+  input: { baseURL?: string; apiKey?: string },
+): Promise<{ endpointChanged: boolean; baseURL: string; apiKeySet: boolean }> {
+  if (!repository.setAccountSettingsBatch) throw new Error("Atomic Prowlarr settings writes are not supported");
+  const previousBaseURL = (await repository.getAccountSetting(accountId, PROWLARR_BASE_URL_SETTING_KEY))?.trim() ?? "";
+  const next = input.baseURL ?? (previousBaseURL || (await getProwlarrConfig(getAccountScopedSettings(accountId, repository))).baseURL || "");
+  const baseURL = next ? normalizeDiscoveryBaseUrl(next) : "";
+  const endpointChanged = previousBaseURL !== baseURL && !sameProwlarrService(previousBaseURL, baseURL);
+  const apiKey = input.apiKey ?? (!endpointChanged
+    ? readProwlarrApiKey(await repository.getAccountSetting(accountId, PROWLARR_API_KEY_SETTING_KEY), previousBaseURL)
+    : undefined);
+  if (apiKey && !baseURL) throw new Error("请先填写 Prowlarr 地址。");
+  await repository.setAccountSettingsBatch(accountId, [
+    { key: PROWLARR_BASE_URL_SETTING_KEY, value: baseURL },
+    { key: PROWLARR_API_KEY_SETTING_KEY, value: apiKey ? JSON.stringify({ v: 1, origin: new URL(baseURL).origin, baseURL, apiKey }) : "" },
+  ]);
+  return { endpointChanged, baseURL, apiKeySet: !!apiKey };
+}
+
+/** The user's configured Prowlarr indexer aggregator (Settings → 资源连接器).
+ *  Each field undefined when unset/blank → getWorkerResourceProvider skips it.
  *
- *  为什么不走 haisou.cc 自己的 /api/v2：那条路要用户的登录 cookie
- *  (`hs_web_session`)，匿名配额耗尽后连续 429，而且站方页面明写不要用脚本
- *  调用。官方 API 只要一个 apikey，是站方给出的程序化入口。 */
-export async function getHaisouApiKey(
-  repository: { getSetting(key: string): Promise<string | null> },
+ *  Security invariant: an account-owned `prowlarr_base_url` NEVER inherits a global
+ *  or `env.PROWLARR_API_KEY`. A global override can only use an environment
+ *  key for the same canonical service URL, including its path. */
+export async function getProwlarrConfig(
+  repository: ScopedSettingsReader,
   env: NodeJS.ProcessEnv = process.env,
-): Promise<string | undefined> {
-  const dbValue = (await repository.getSetting(HAISOU_API_KEY_SETTING_KEY))?.trim();
-  if (dbValue) return dbValue;
-  const envValue = env["HAISOU_API_KEY"]?.trim();
-  return envValue ? envValue : undefined;
+): Promise<{ baseURL: string | undefined; apiKey: string | undefined }> {
+  const envUrl = env.PROWLARR_BASE_URL?.trim() || undefined;
+  const envKey = envUrl ? env.PROWLARR_API_KEY?.trim() || undefined : undefined;
+
+  if (repository.getOwnSetting) {
+    const rawOwnUrl = await repository.getOwnSetting(PROWLARR_BASE_URL_SETTING_KEY);
+    const rawOwnKey = await repository.getOwnSetting(PROWLARR_API_KEY_SETTING_KEY);
+    const ownUrl = rawOwnUrl?.trim() || undefined;
+    if (ownUrl) return { baseURL: ownUrl, apiKey: readProwlarrApiKey(rawOwnKey, ownUrl) };
+    const globalUrl = repository.getGlobalSetting
+      ? (await repository.getGlobalSetting(PROWLARR_BASE_URL_SETTING_KEY))?.trim() || undefined
+      : (await repository.getSetting(PROWLARR_BASE_URL_SETTING_KEY))?.trim() || undefined;
+    const baseURL = globalUrl ?? envUrl;
+    const ownKey = parseTierProwlarrKey(rawOwnKey, baseURL, false);
+    if (ownKey.kind === "valid") return { baseURL, apiKey: ownKey.apiKey };
+    if (ownKey.kind === "blank") return { baseURL, apiKey: undefined };
+    const rawGlobalKey = repository.getGlobalSetting
+      ? await repository.getGlobalSetting(PROWLARR_API_KEY_SETTING_KEY)
+      : await repository.getSetting(PROWLARR_API_KEY_SETTING_KEY);
+    return resolveSharedProwlarrConfig(globalUrl, rawGlobalKey, envUrl, envKey);
+  }
+
+  const dbUrl = (await repository.getSetting(PROWLARR_BASE_URL_SETTING_KEY))?.trim() || undefined;
+  const rawDbKey = await repository.getSetting(PROWLARR_API_KEY_SETTING_KEY);
+  return resolveSharedProwlarrConfig(dbUrl, rawDbKey, envUrl, envKey);
+}
+
+export function isFakeWorkflowAdapter(env: NodeJS.ProcessEnv = process.env): boolean {
+  return resolveWorkflowSearchAdapter(env) === "fake";
+}
+
+/** Only explicit lookups/orders can use the public MCP. Never advertise it
+ * as an installed connector, an unattended patrol source or a standby probe. */
+export function canUseExaMcp(): boolean {
+  return process.env.MEDIA_TRACK_EXA_MCP !== "0" && process.env.MEDIA_TRACK_PLATFORM_KIND !== "mobile" &&
+    !isDemoMode() && !isFakeWorkflowAdapter();
+}
+
+export type DiscoveryEligibilityFailureCode =
+  | "no_connector_configured"
+  | "all_connectors_disabled"
+  | "subtitle_only_connector"
+  | "drive_channel_mismatch"
+  | "drive_unavailable";
+
+type DiscoveryEligibility =
+  | { eligible: true; channels?: DiscoveryMediaChannel[] }
+  | { eligible: false; code: DiscoveryEligibilityFailureCode; message: string };
+
+type DiscoveryEligibilityRepository = Pick<WorkflowRepository, "getSetting" | "getAccountSetting" | "listConnectedStorages">;
+
+function hasUsableLegacyEnv115(accountId: string, storages: readonly ConnectedStorage[], env: NodeJS.ProcessEnv): boolean {
+  return accountId === DEFAULT_ACCOUNT_ID && storages.length === 0 && Boolean(env.PAN115_COOKIE?.trim()) &&
+    Boolean(env.MEDIA_TRACK_115_TEST_ROOT_CID?.trim() || env.MEDIA_TRACK_115_WRITE_SCOPE_CIDS?.trim());
+}
+
+export async function resolveDiscoveryEligibility(
+  repo: DiscoveryEligibilityRepository,
+  accountId: string,
+  options?: { targetStorageProvider?: string; expectedStorageId?: string | null; env?: NodeJS.ProcessEnv },
+): Promise<DiscoveryEligibility> {
+  const env = options?.env ?? process.env;
+  if (isFakeWorkflowAdapter(env)) return { eligible: true };
+  const storages = await repo.listConnectedStorages(accountId);
+  const activeProviders = storages.filter((drive) => drive.status !== "frozen" && isRegisteredStorageProvider(drive.provider))
+    .map((drive) => drive.provider);
+  const pinned = options?.targetStorageProvider;
+  const providers = pinned !== undefined ? activeProviders.filter((provider) => provider === pinned) : activeProviders;
+  if (options?.expectedStorageId) {
+    const workspace = storages.find((drive) => drive.id === options.expectedStorageId);
+    if (!workspace || workspace.status === "frozen" || (env.MEDIA_TRACK_STORAGE_ADAPTER === "115" &&
+      !hasUsableCredential(workspace.provider, workspace.payload))) return {
+      eligible: false, code: "drive_unavailable", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。",
+    };
+  } else if (!pinned && hasUsableLegacyEnv115(accountId, storages, env)) {
+    providers.push("pan115");
+  } else if (options?.expectedStorageId === null) {
+    return { eligible: false, code: "drive_unavailable", message: NO_CONNECTED_DRIVE_MESSAGE };
+  }
+  if (providers.length === 0) return { eligible: false, code: "drive_unavailable", message: NO_CONNECTED_DRIVE_MESSAGE };
+  const driveChannels = discoveryChannelsForStorageBrand(providers);
+  const settings = getAccountScopedSettings(accountId, repo);
+  const [connectors, prowlarr] = await Promise.all([
+    listConnectorsForUi(repo, accountId), getProwlarrConfig(settings, env),
+  ]);
+  const enabled = connectors.filter((item) => item.enabled);
+  const sourceChannels = new Set(enabled.flatMap((item) => installedCapabilities(item).media));
+  if (prowlarr.baseURL && prowlarr.apiKey) sourceChannels.add("magnet");
+  const channels = driveChannels.filter((channel) => sourceChannels.has(channel));
+  if (channels.length > 0) return { eligible: true, channels };
+  if (sourceChannels.size > 0) return {
+    eligible: false, code: "drive_channel_mismatch",
+    message: sourceChannels.size === 1 && sourceChannels.has("magnet")
+      ? "当前已接入的搜索源仅提供磁力候选，但已连接的网盘不支持磁力离线转存；请前往「设置 → 网盘与片源」接入支持对应网盘分享链的资源连接器。"
+      : "当前资源连接器不支持目标网盘的资源类型；请前往「设置 → 网盘与片源」添加兼容的连接器，或切换到支持的网盘。",
+  };
+  if (connectors.length > 0 && enabled.length === 0) return {
+    eligible: false, code: "all_connectors_disabled",
+    message: "资源连接器已全部停用，无法自动搜索片源；请前往「设置 → 网盘与片源」启用支持片源搜索的连接器。",
+  };
+  if (enabled.some((item) => item.manifest.capabilities.subtitles === "text-v1")) return {
+    eligible: false, code: "subtitle_only_connector",
+    message: "当前启用的资源连接器只提供字幕，无法自动搜索片源；请前往「设置 → 网盘与片源」添加支持片源搜索的连接器。",
+  };
+  return {
+    eligible: false, code: "no_connector_configured",
+    message: "尚未接入资源连接器，无法自动搜索片源；请先前往「设置 → 网盘与片源」添加资源连接器。",
+  };
 }
 
 export const JEV_API_KEY_SETTING_KEY = "jev_api_key";
@@ -1685,7 +2539,7 @@ export async function getJevConfig(
   const ownKey = (await repository.getOwnSetting?.(JEV_API_KEY_SETTING_KEY))?.trim();
   const borrowedKeyAtOwnUrl = Boolean(ownUrl) && !ownKey;
   return {
-    apiKey,
+    apiKey: borrowedKeyAtOwnUrl ? "" : apiKey,
     baseUrl,
     enabled: ((await repository.getSetting(JEV_PREFILTER_ENABLED_SETTING_KEY))?.trim() ?? "") === "1",
     health: stale || borrowedKeyAtOwnUrl ? undefined : health,
@@ -1735,10 +2589,8 @@ export async function resolveJevJudge(
 }
 
 export const DAILY_SWEEP_TIME_SETTING_KEY = "daily_sweep_time";
-/** Default daily 巡检 time (Beijing) when the user hasn't configured one. */
-export const DEFAULT_DAILY_SWEEP_TIME = "06:00";
 
-/** The configured daily-sweep time as "HH:MM" (Beijing), or the 06:00 default
+/** The configured daily-sweep time as "HH:MM" (Beijing), or the default
  *  when unset/malformed. Legacy single-value key — kept as the migration
  *  fallback for getDailySweepTimes. */
 export async function getDailySweepTime(
@@ -1749,12 +2601,8 @@ export async function getDailySweepTime(
   return value && HHMM_RE.test(value) ? value : DEFAULT_DAILY_SWEEP_TIME;
 }
 
-export const DAILY_SWEEP_TIMES_SETTING_KEY = "daily_sweep_times";
 export const MAX_DAILY_SWEEP_TIMES = 6;
 
-const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
-
-export const PATROL_CONCURRENCY_SETTING_KEY = "patrol_max_concurrent_runs";
 export const DEFAULT_PATROL_CONCURRENCY = 1;
 export const MAX_PATROL_CONCURRENCY = 5;
 
@@ -1802,12 +2650,20 @@ function parseMovieCandidateId(candidateId: string): number | null {
 
 export async function movieTargetFromTmdbId(
   tmdbId: number,
+  accountIdOverride?: string,
+  repository?: WorkflowRepository,
+  options?: { signal?: AbortSignal | undefined },
 ): Promise<{ title: MediaTitle; keyword: string } | null> {
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb") {
+    const effectiveAccountId =
+      accountIdOverride && accountIdOverride !== "acct_unauthenticated"
+        ? accountIdOverride
+        : await getCurrentAccountId();
     return prepareMovieTarget({
       tmdbId,
       qualityPreference: defaultQuality(),
-      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId()))),
+      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(effectiveAccountId, repository))),
+      ...(options?.signal ? { signal: options.signal } : {}),
     });
   }
   const candidate = findDemoCandidateByTmdbId(tmdbId);
@@ -1882,7 +2738,7 @@ export async function reserveCandidate(
  * are delivered to every user-configured channel (DB config > env). Delivery
  * failures are logged, never thrown — the run already succeeded.
  */
-async function pushNotificationsSince(
+export async function pushNotificationsSince(
   targetRepository: WorkflowRepository,
   sinceIso: string,
   /** The sweep always sends its digest; a queue drain (a patrol-queued replace run)
@@ -1890,7 +2746,7 @@ async function pushNotificationsSince(
    *  `workflowRunId`: push only that run's notifications (its own record or its
    *  per-season ones). A queued run passes its own id, since other runs going beside
    *  it write notifications in the same window and each pushes its own when it finishes. */
-  opts: { sweep?: boolean; workflowRunId?: string } = {},
+  opts: { sweep?: boolean; workflowRunId?: string; now?: Date } = {},
 ): Promise<void> {
   try {
     // Cross-account: the drain/sweep may have completed runs for several accounts.
@@ -1921,7 +2777,18 @@ async function pushNotificationsSince(
     }
 
     for (const [accountId, entries] of byAccount) {
-      const settings = getAccountScopedSettings(accountId);
+      const settings = getAccountScopedSettings(accountId, targetRepository);
+      const isOwner = await isAccountOwner(accountId, targetRepository);
+      const pushFetchImpl = createPinnedEndpointFetch({
+        requireHttps: !isOwner,
+        blockPrivateAndLoopback: !isOwner,
+        streamResponse: true,
+        maxResponseBytes: PUSH_RECEIPT_MAX_BYTES,
+      });
+      const proactivePolicy = parseProactivePolicy(
+        await settings.getSetting(MUSE_PROACTIVE_SETTING_KEY).catch(() => null),
+      );
+      const pushNow = opts.now ?? new Date();
       // Source-drive tags: only when this account has ≥2 drives mounted (else the
       // map is empty and no message carries a source). Resolution is null/unknown
       // safe (legacy run or unbound drive → that entry is simply not tagged).
@@ -1930,14 +2797,40 @@ async function pushNotificationsSince(
 
       const notifications = entries.map((entry) => entry.notification);
       // A scheduled sweep touches many shows; collapse this account's into ONE
-      // digest. User-triggered events stay per-resource — each its own message.
-      const scheduled = scheduledDigestItems(notifications, { skipIfOnlyRoutine: opts.sweep !== true });
-      const individual = notifications.filter((notification) => notification.trigger !== "scheduled");
+      // digest. User-triggered events AND urgent drive-offline alerts (even if raised
+      // during a scheduled patrol) stay individual so quiet hours never swallow an
+      // urgent account-action notice into a suppressed daily digest.
+      const nonUrgentNotifications = notifications.filter(
+        (notification) => !isUrgentAccountActionNotice(notification),
+      );
+      const scheduled = scheduledDigestItems(nonUrgentNotifications, {
+        skipIfOnlyRoutine: opts.sweep !== true,
+      }).filter((item) => !matchesProactiveMutedKeyword(proactivePolicy, item));
+      const individual = notifications.filter(
+        (notification) =>
+          notification.trigger !== "scheduled" || isUrgentAccountActionNotice(notification),
+      );
 
       for (const notification of individual) {
+        const policyDecision = evaluateProactiveNotificationPolicy({
+          policy: proactivePolicy,
+          notification,
+          now: pushNow,
+        });
+        if (!policyDecision.allow) {
+          console.log(
+            `[media-track] outbound push suppressed by PROACTIVE.md (${policyDecision.reason}) for ${notification.id}`,
+          );
+          continue;
+        }
         const sourceLabel = sourceLabels.get(notification.id);
         try {
-          await sendPushNotifications({ repository: settings, notification, ...(sourceLabel ? { sourceLabel } : {}) });
+          await sendPushNotifications({
+            repository: settings,
+            notification,
+            fetchImpl: pushFetchImpl,
+            ...(sourceLabel ? { sourceLabel } : {}),
+          });
         } catch (error) {
           console.error(
             `[media-track] push for ${notification.id} failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -1955,12 +2848,27 @@ async function pushNotificationsSince(
           createdAt: new Date().toISOString(),
           trigger: "scheduled",
         };
-        try {
-          await sendPushNotifications({ repository: settings, notification: digest });
-        } catch (error) {
-          console.error(
-            `[media-track] digest push failed: ${error instanceof Error ? error.message : String(error)}`,
+        const digestDecision = evaluateProactiveNotificationPolicy({
+          policy: proactivePolicy,
+          notification: digest,
+          now: pushNow,
+        });
+        if (!digestDecision.allow) {
+          console.log(
+            `[media-track] outbound digest push suppressed by PROACTIVE.md (${digestDecision.reason}) for ${accountId}`,
           );
+        } else {
+          try {
+            await sendPushNotifications({
+              repository: settings,
+              notification: digest,
+              fetchImpl: pushFetchImpl,
+            });
+          } catch (error) {
+            console.error(
+              `[media-track] digest push failed: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
         }
       }
 
@@ -1993,30 +2901,26 @@ async function pushNotificationsSince(
   }
 }
 
-export async function queueCandidateSeries(
-  candidateId: string,
-  connectedStorageId?: string | null,
-): Promise<CandidateTrackingRequestResult> {
-  const parsed = parseTvCandidateId(candidateId);
-  if (!parsed) {
-    return { status: "unsupported", message: "暂时只支持剧集的全剧获取。" };
-  }
-  let accountId: string;
-  try {
-    accountId = await requireAuthenticatedAccountId();
-  } catch (error) {
-    return {
-      status: "unsupported",
-      message: error instanceof Error ? error.message : "未登录，无法获取。",
-    };
-  }
+export async function queueCandidateSeries(candidateId: string, connectedStorageId?: string | null,
+  accountIdOverride?: string, details?: OrderDetails): Promise<CandidateTrackingRequestResult> {
+  const accountId = await queueAccount(accountIdOverride);
+  if (!accountId) return { status: "unsupported", message: "未登录，无法获取。" };
+  const order = candidateOrder(candidateId, "series", details);
+  return routeMediarySyncAcquisition({ accountId, ...(connectedStorageId !== undefined ? { storageId: connectedStorageId } : {}),
+    prepare: () => order, runLocal: () => withTitleIntent(getWorkflowRepository(), accountId, order?.target, details?.note,
+      () => queueCandidateSeriesLocal(candidateId, connectedStorageId, accountId)) });
+}
+
+export async function queueCandidateSeriesLocal(candidateId: string, connectedStorageId: string | null | undefined,
+  accountId: string): Promise<LocalTrackingRequestResult> {
+  const parsed = parseSeriesCandidateId(candidateId);
+  if (!parsed) return { status: "unsupported", message: "暂时只支持剧集的全剧获取。" };
+  const llmError = await acquireLlmPreflightError(accountId);
+  if (llmError) return { status: "unsupported", code: "llm_not_configured", message: llmError };
+  const pinnedStorage = Boolean(connectedStorageId && connectedStorageId.trim());
   const workspace = await resolveQueueStorage(accountId, connectedStorageId);
-  if (workspace.unknown) {
-    return { status: "unsupported", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。" };
-  }
-  if (workspace.frozen) {
-    return { status: "unsupported", message: frozenDriveMessage(workspace.provider, "获取") };
-  }
+  const discoveryBlock = await checkQueueDiscovery(getWorkflowRepository(), accountId, workspace, connectedStorageId);
+  if (discoveryBlock) return discoveryBlock;
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb") {
     const target = await prepareSeriesTarget({
       tmdbId: parsed.tmdbId,
@@ -2030,6 +2934,7 @@ export async function queueCandidateSeries(
       repository: getWorkflowRepository(),
       accountId,
       connectedStorageId: workspace.id,
+      ...(pinnedStorage ? { pinnedStorage: true } : {}),
     });
     return {
       status: request.status === "queued" ? "queued" : request.status,
@@ -2038,7 +2943,7 @@ export async function queueCandidateSeries(
     };
   }
 
-  const candidate = findDemoCandidateById(candidateId);
+  const candidate = findDemoCandidateById(candidateId) ?? findDemoCandidateByTmdbId(parsed.tmdbId);
   if (!candidate || candidate.mediaType !== "tv") {
     return { status: "unsupported", message: "暂时只支持剧集的全剧获取。" };
   }
@@ -2062,6 +2967,7 @@ export async function queueCandidateSeries(
     repository: getWorkflowRepository(),
     accountId,
     connectedStorageId: workspace.id,
+    ...(pinnedStorage ? { pinnedStorage: true } : {}),
   });
   return {
     status: request.status === "queued" ? "queued" : request.status,
@@ -2083,8 +2989,10 @@ interface SweepClaims {
 /** 今天已认领的时间点。升级迁移：只有 legacy last_sweep_date=今天时，视「已到点
  *  的 slot 全部已认领」，避免升级当日按新语义重扫一遍。 */
 async function readSweepClaims(
-  repository: { getSetting(key: string): Promise<string | null> },
+  repository: Pick<WorkflowRepository, "getSetting" | "setSetting">,
   today: string,
+  hhmm: string,
+  times: readonly string[],
 ): Promise<string[]> {
   const raw = (await repository.getSetting(LAST_SWEEP_CLAIMS_SETTING_KEY))?.trim();
   if (raw) {
@@ -2101,11 +3009,20 @@ async function readSweepClaims(
   }
   const legacyDate = (await repository.getSetting(LAST_SWEEP_DATE_SETTING_KEY))?.trim();
   if (legacyDate === today) {
-    const times = await getDailySweepTimes(repository);
-    const { hhmm } = beijingDateTime();
-    return times.filter((slot) => hhmm >= slot);
+    // Freeze the migration once. Recalculating this set at every tick
+    // would silently absorb later slots as they became due.
+    const slots = times.filter(slot => hhmm >= slot);
+    await repository.setSetting(LAST_SWEEP_CLAIMS_SETTING_KEY, JSON.stringify({ date: today, slots }));
+    return slots;
   }
   return [];
+}
+
+/** Seed a newly shared schedule once, including upgrades from the single daily slot. */
+export async function initialCinemaSweepClaims(repository: WorkflowRepository, times: readonly string[]) {
+  const { date, hhmm } = beijingDateTime();
+  const slots = await readSweepClaims(repository, date, hhmm, times);
+  return slots.length ? { date, slots } : null;
 }
 
 /** Beijing wall-clock "date" (YYYY-MM-DD) and "HH:MM" right now. */
@@ -2153,7 +3070,7 @@ interface AutoUpdateFailStreak {
   at: string;
 }
 
-function parseAutoUpdateFailStreak(raw: string | null): AutoUpdateFailStreak | null {
+export function parseAutoUpdateFailStreak(raw: string | null): AutoUpdateFailStreak | null {
   if (!raw?.trim()) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<AutoUpdateFailStreak> | null;
@@ -2219,23 +3136,59 @@ export async function runAutoUpdateIfDue(): Promise<void> {
   else console.warn(`[auto-update] ${tag} not started: ${result.reason}`);
 }
 
-const tmdbEnrichmentCoordinator = new TmdbEnrichmentCoordinator();
+// Route bundles and the background worker share flights only within a mount.
+const enrichmentRuntime = globalThis as typeof globalThis & {
+  __mediaryEnrichment?: WeakMap<object, TmdbEnrichmentCoordinator>;
+};
+function enrichmentCoordinator(repo: WorkflowRepository) {
+  const signal = managedFor(repo)?.signal;
+  const owner = signal ?? repo;
+  const coordinators = enrichmentRuntime.__mediaryEnrichment ??= new WeakMap();
+  let coordinator = coordinators.get(owner);
+  if (!coordinator) {
+    coordinator = new TmdbEnrichmentCoordinator(signal);
+    coordinators.set(owner, coordinator);
+  }
+  return coordinator;
+}
 const TMDB_WARM_IDLE_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes when library is caught up
 const TMDB_WARM_BACKFILL_INTERVAL_MS = 2 * 60 * 1000; // 2 minutes while progressive backfill has more items
 const TMDB_WARM_BATCH_SIZE = 6;
 let nextTmdbWarmAtMs = 0;
 let tmdbWarmInFlight = false;
+let genreAccountCursor = 0;
+const genreBacklogAccounts = new Set<string>();
+
+/** One account per turn, even on a multi-account NAS. Never write to a mounted viewer or restore replica. */
+export async function warmHostGenreIndex(repository: WorkflowRepository, accountId: string, budgetMs: number) {
+  if (isDemoMode() || budgetMs <= 0 || isUpdateHoldActive(Date.now()) ||
+      !await canManageCinema(accountId, repository)) return;
+  const managed = managedFor(repository);
+  if (managed?.attached && (!managed.activeDirectory || !await managed.maySchedule())) return;
+  return backfillTrackedTitleGenres({
+    repository, accountId, coordinator: enrichmentCoordinator(repository), budgetMs,
+    ...(managed ? { signal: managed.signal } : {}),
+    getProvider: async () => {
+      const accesses = await getTmdbAccesses(getAccountScopedSettings(accountId, repository));
+      return accesses.length ? createTmdbMetadataProvider(accesses) : null;
+    },
+  });
+}
 
 /** Lazily warm TMDB cinema metadata (ratings, genres, cast, studios, runtimes, season posters,
  *  episode titles/overviews/stills) for a small set of focused Virtual Emby targets within a
  *  tight latency budget. No-op in demo mode. */
 export async function ensureVirtualEmbyTmdbEnrichment(
   targets: readonly TmdbEnrichmentTarget[],
-): Promise<void> {
-  if (isDemoMode() || targets.length === 0) return;
+): Promise<boolean | void> {
+  if (isDemoMode() || targets.length === 0) return false;
   const repository = getWorkflowRepository();
-  await tmdbEnrichmentCoordinator.ensureTargetsWithinBudget({
-    repository,
+  const coordinator = enrichmentCoordinator(repository);
+  // Capture the database now. A late completion must never resolve a profile
+  // proxy against a different cinema after a mount switch.
+  const owner = await managedFor(repository)?.currentRepository() ?? repository;
+  return coordinator.ensureTargetsWithinBudget({
+    repository: owner,
     getProvider: async () => {
       const accesses = await getTmdbAccesses(repository);
       return accesses.length > 0 ? createTmdbMetadataProvider(accesses) : null;
@@ -2244,10 +3197,35 @@ export async function ensureVirtualEmbyTmdbEnrichment(
   });
 }
 
-/** Background progressive warmer for Virtual Emby TMDB enrichment cache.
- *  Self-throttled (2 min while unattempted eligible backlog remains, 30 min once caught up);
- *  guarded against overlap and returns immediately when Virtual Emby is disabled, during an
- *  update hold, or in demo mode. */
+/** On-demand person biography & known-works lookup via the protected TMDB access chain.
+ *  Bounded timeout; callers must verify credits membership before invoking. */
+export async function fetchTmdbPersonDetails(
+  accountId: string,
+  personId: number,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<import("@media-track/workflow").TmdbPersonDetail | null> {
+  if (
+    isDemoMode() ||
+    !accountId ||
+    accountId === UNAUTHENTICATED_ACCOUNT_ID ||
+    !Number.isSafeInteger(personId) ||
+    personId <= 0
+  ) {
+    return null;
+  }
+  const repository = getWorkflowRepository();
+  const accesses = await getTmdbAccesses(getAccountScopedSettings(accountId, repository));
+  const provider = createTmdbMetadataProvider(accesses);
+  const timeout = AbortSignal.timeout(options?.timeoutMs ?? 2_500);
+  const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  return provider.getPersonDetails(personId, { signal });
+}
+
+/** Background progressive warmer for TMDB cinema metadata cache (`genres`, `runtimeMinutes`,
+ *  ratings, cast, season posters, episode titles/stills). Powers Spaces mood/runtime curation,
+ *  MediaDetailSheet, AND Virtual Emby — so it warms politely regardless of whether Virtual Emby
+ *  is enabled. Self-throttled (2 min while unattempted backlog remains, 30 min once caught up);
+ *  guarded against overlap and skipped during update hold or demo mode. */
 export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
   if (isDemoMode() || tmdbWarmInFlight) return;
   const nowMs = Date.now();
@@ -2255,15 +3233,22 @@ export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
   tmdbWarmInFlight = true;
   try {
     const repository = getWorkflowRepository();
-    if (!(await isVirtualEmbyEnabled(repository))) {
-      nextTmdbWarmAtMs = nowMs + TMDB_WARM_BACKFILL_INTERVAL_MS;
-      return;
+    const managed = managedFor(repository);
+    await managed?.start();
+    // Local TMDB enrichment is device-local (not replicated via sync), so allow
+    // mounted viewers with valid read access to warm their own cache; keep
+    // host-only genre indexing gated by `maySchedule()` inside `warmHostGenreIndex`.
+    if (managed?.attached) {
+      const decision = await managed.decision();
+      if (!managed.activeDirectory || decision.access.view === "locked") return;
     }
+    const coordinator = enrichmentCoordinator(repository);
+    const owner = await managed?.currentRepository() ?? repository;
     // Reserve next window before running so concurrent checks never pile up.
     nextTmdbWarmAtMs = nowMs + TMDB_WARM_IDLE_INTERVAL_MS;
     const res = await warmLibraryTmdbEnrichment({
-      repository,
-      coordinator: tmdbEnrichmentCoordinator,
+      repository: owner,
+      coordinator,
       maxFetches: TMDB_WARM_BATCH_SIZE,
       nowMs,
       getProvider: async () => {
@@ -2271,13 +3256,26 @@ export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
         return accesses.length > 0 ? createTmdbMetadataProvider(accesses) : null;
       },
     });
-    if (res.hasMore) {
+    const accounts = [...new Set([DEFAULT_ACCOUNT_ID, ...(await repository.listAccounts()).map(a => a.id)])];
+    const accountSet = new Set(accounts);
+    for (const id of genreBacklogAccounts) {
+      if (!accountSet.has(id)) genreBacklogAccounts.delete(id);
+    }
+    const accountId = accounts[genreAccountCursor++ % accounts.length]!;
+    const remainingBudgetMs = DEFAULT_WARM_PASS_BUDGET_MS - (Date.now() - nowMs);
+    const genres = await warmHostGenreIndex(repository, accountId, remainingBudgetMs);
+    if (genres?.hasMore) {
+      genreBacklogAccounts.add(accountId);
+    } else if (remainingBudgetMs > 0 && !isUpdateHoldActive(Date.now())) {
+      genreBacklogAccounts.delete(accountId);
+    }
+    if (res.hasMore || genreBacklogAccounts.size > 0) {
       // Unattempted eligible backlog remains — schedule next polite batch in 2 minutes.
       nextTmdbWarmAtMs = Date.now() + TMDB_WARM_BACKFILL_INTERVAL_MS;
     }
     if (res.fetched > 0) {
       console.log(
-        `[virtual-emby] warmed TMDB cinema metadata for ${res.fetched} item(s) (checked=${res.checkedTargets}, failed=${res.failed}, hasMore=${res.hasMore})`,
+        `[tmdb-enrichment] warmed TMDB cinema metadata for ${res.fetched} item(s) (checked=${res.checkedTargets}, failed=${res.failed}, hasMore=${res.hasMore})`,
       );
     }
   } finally {
@@ -2285,61 +3283,149 @@ export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
   }
 }
 
-/**
- * 每日巡检（per-slot 认领 + 合并补跑）。任何触发源（worker tick / cron / 手动）都
- * 打这里：每次找出「已到点且今天未认领」的时间点，一次性全部认领并只跑一次 sweep
- * ——常开机器各 slot 准点触发；迟启动（桌面）自动补跑一次；错过整天不重放。桌面与
- * 容器同一语义（原 ignoreTimeGate 特例已退役）。`force` 跑完整 sweep 但不认领任何
- * slot（run-now 不得吞掉计划任务）。
- */
+type PatrolStartRefusal = "update_in_progress" | "already_running" | "not_primary";
 type ScheduledType3Result = {
   outcomes: Awaited<ReturnType<typeof runScheduledType3Monitoring>>;
-  skipped?: "already_swept_today" | "before_scheduled_time" | "update_in_progress";
+  skipped?: "already_swept_today" | "before_scheduled_time" | PatrolStartRefusal;
   scheduledFor?: string;
 };
+type PatrolRefused = { started: false; reason: PatrolStartRefusal };
+type PatrolStart = PatrolRefused | { started: true; completion: Promise<ScheduledType3Result> };
+type ManualPatrolStart = PatrolRefused | { started: true };
+type PatrolSchedule = { date: string; priorClaims: string[]; due: string[]; cinema?: CinemaSchedule };
 
-export async function runScheduledType3(options?: { force?: boolean }): Promise<ScheduledType3Result> {
-  // Checked before any slot is claimed, so a scheduled patrol skipped here still runs
-  // on the new version once the update is done.
-  if (isUpdateHoldActive(Date.now())) {
-    return { skipped: "update_in_progress", outcomes: [] };
-  }
-  // In flight for the updater's busy check: reservations and staging cleanup must not
-  // be cut by a swap. The manual 立即巡检 and cron routes come through here too.
-  return whileInFlight(() => runScheduledType3Now(options));
+// Like the updater hold, this must be shared by the separately bundled Next.js
+// instrumentation worker and route handlers in the same Node process.
+const PATROL_STATE_KEY = Symbol.for("mediary-scout.patrol-state");
+const patrolProcess = globalThis as typeof globalThis & {
+  [PATROL_STATE_KEY]?: {
+    checkingSchedule: boolean;
+    patrolSweepInFlight: boolean;
+    manualAdmission: Promise<ManualPatrolStart> | null;
+  };
+};
+const patrolState = patrolProcess[PATROL_STATE_KEY] ??= {
+  checkingSchedule: false, patrolSweepInFlight: false, manualAdmission: null,
+};
+
+export async function getPatrolStatus(repo: Pick<WorkflowRepository, "getSetting"> = getWorkflowRepository()): Promise<{ running: boolean; lastCompletedAt: string | null }> {
+  // Sample running before the DB read: a sweep that finishes during the read
+  // should cause one additional poll, not an early stop with a stale timestamp.
+  const running = patrolState.patrolSweepInFlight;
+  const lastCompletedAt = await repo.getSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY);
+  return { running, lastCompletedAt };
 }
 
-async function runScheduledType3Now(options?: { force?: boolean }): Promise<ScheduledType3Result> {
+function patrolStartRefusal(): PatrolStartRefusal | null {
+  if (isUpdateHoldActive(Date.now())) return "update_in_progress";
+  return patrolState.patrolSweepInFlight ? "already_running" : null;
+}
+
+async function checkPatrolAdmission() {
+  const blocked = patrolStartRefusal();
+  if (blocked) return { allowed: false as const, reason: blocked };
+  // The lease gate can persist a renewed grant. Don't let the updater swap the
+  // process between the cloud renewal and its local write.
+  return whileInFlight(() => canCurrentDeviceRunScheduledPatrol());
+}
+
+function startPatrolSweep(leaseDeadlineMs: number | undefined, schedule?: PatrolSchedule): PatrolStart {
+  // Recheck after all awaits, then take the slot synchronously. A hold or another
+  // sweep may have started while this request was checking eligibility.
+  const blocked = patrolStartRefusal();
+  if (blocked) return { started: false, reason: blocked };
+  if (leaseDeadlineMs !== undefined && Date.now() >= leaseDeadlineMs) return { started: false, reason: "not_primary" };
+  patrolState.patrolSweepInFlight = true;
+  const completion = whileInFlight(() => runScheduledType3Now(leaseDeadlineMs, schedule)).finally(() => {
+    patrolState.patrolSweepInFlight = false;
+  });
+  return { started: true, completion };
+}
+
+function patrolResult(start: PatrolStart): ScheduledType3Result | Promise<ScheduledType3Result> {
+  return start.started ? start.completion : { skipped: start.reason, outcomes: [] };
+}
+
+async function checkPatrolSchedule(shared: boolean): Promise<PatrolSchedule | ScheduledType3Result> {
   const repository = getWorkflowRepository();
-  let claimedNow: string[] = [];
-  let priorClaims: string[] = [];
-  let claimDate = "";
-  if (!options?.force) {
-    const times = await getDailySweepTimes(repository);
-    const { date, hhmm } = beijingDateTime();
-    priorClaims = await readSweepClaims(repository, date);
-    const due = times.filter((slot) => hhmm >= slot && !priorClaims.includes(slot));
-    if (due.length === 0) {
-      // 还有未到点的 slot → 今天还会再跑，如实报 before_scheduled_time + 下一个
-      // 时间点；只有过了最后一个 slot 且全部认领过才是 already_swept_today。
-      const next = times.find((slot) => slot > hhmm);
-      if (next) {
-        return { skipped: "before_scheduled_time", scheduledFor: next, outcomes: [] };
-      }
-      return { skipped: "already_swept_today", outcomes: [] };
-    }
-    // 先认领后跑（含本次到期的全部 slot）。认领是普通 setSetting（非原子 CAS），
-    // 极端并发双触发理论上可能都读到旧认领而各跑一次——进程内 worker 是单例串行
-    // tick，外部 ping 撞车时下游 per-season reserveWorkflowRun 保证幂等（重复
-    // sweep 的 run 全部 skipped_active），故不为此引入跨引擎原子机制。整体失败在
-    // catch 里回滚到 priorClaims，下一个 tick 重试今天而不是等到明天。
-    claimDate = date;
-    claimedNow = due;
-    await repository.setSetting(
-      LAST_SWEEP_CLAIMS_SETTING_KEY,
-      JSON.stringify({ date, slots: [...new Set([...priorClaims, ...due])].sort() }),
-    );
+  const cinema = shared ? await getCinemaSchedule() : null;
+  if (shared && !cinema) return { skipped: "not_primary", outcomes: [] };
+  const times = cinema?.times ?? await getDailySweepTimes(repository);
+  const { date, hhmm } = beijingDateTime();
+  const priorClaims = cinema ? (cinema.completed?.date === date ? [...cinema.completed.slots] : [])
+    : await readSweepClaims(repository, date, hhmm, times);
+  const due = times.filter((slot) => hhmm >= slot && !priorClaims.includes(slot));
+  if (due.length > 0) return { date, priorClaims, due, ...(cinema ? { cinema } : {}) };
+  const next = times.find((slot) => slot > hhmm);
+  return next
+    ? { skipped: "before_scheduled_time", scheduledFor: next, outcomes: [] }
+    : { skipped: "already_swept_today", outcomes: [] };
+}
+
+/** Run all due, unclaimed slots as one sweep. `force` runs without consuming any
+ *  scheduled slot. Cron and the worker can await the result; Settings only needs
+ *  a receipt, so use startManualPatrolInBackground for its request path. */
+export async function runScheduledType3(options?: { force?: boolean }): Promise<ScheduledType3Result> {
+  const gate = await checkPatrolAdmission();
+  if (!gate.allowed) return { skipped: gate.reason, outcomes: [] };
+  if (options?.force) return patrolResult(startPatrolSweep(gate.leaseDeadlineMs));
+
+  // Recheck here because the lease gate yielded. A second scheduler must not
+  // read the claims while the first is still writing them. An idle schedule
+  // read alone does not take the sweep slot away from a manual caller.
+  const blocked = patrolStartRefusal();
+  if (blocked || patrolState.checkingSchedule) return { skipped: blocked ?? "already_running", outcomes: [] };
+  patrolState.checkingSchedule = true;
+  try {
+    const schedule = await whileInFlight(() => checkPatrolSchedule(gate.leaseDeadlineMs !== undefined));
+    if ("outcomes" in schedule) return schedule;
+    return patrolResult(startPatrolSweep(gate.leaseDeadlineMs, schedule));
+  } finally {
+    patrolState.checkingSchedule = false;
   }
+}
+
+async function admitManualPatrol(): Promise<ManualPatrolStart> {
+  const gate = await checkPatrolAdmission();
+  if (!gate.allowed) return { started: false, reason: gate.reason };
+  const start = startPatrolSweep(gate.leaseDeadlineMs);
+  if (!start.started) return start;
+  // Self-hosted Node process; whileInFlight still covers the entire detached sweep.
+  void start.completion.catch((error: unknown) => {
+    console.error("[patrol-now] background sweep failed:", error);
+  });
+  return { started: true };
+}
+
+export async function startManualPatrolInBackground(): Promise<ManualPatrolStart> {
+  const blocked = patrolStartRefusal();
+  if (blocked) return { started: false, reason: blocked };
+  if (patrolState.manualAdmission) {
+    // A concurrent click shares the lease check. It never queues a second
+    // sweep, even if the first one finishes before a second check would finish.
+    const first = await patrolState.manualAdmission;
+    return first.started ? { started: false, reason: "already_running" } : first;
+  }
+  patrolState.manualAdmission = admitManualPatrol();
+  try {
+    return await patrolState.manualAdmission;
+  } finally {
+    patrolState.manualAdmission = null;
+  }
+}
+
+async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedule?: PatrolSchedule): Promise<ScheduledType3Result> {
+  let syncEnabled = leaseDeadlineMs !== undefined;
+  let currentLeaseDeadlineMs = leaseDeadlineMs ?? 0;
+  const repository = getWorkflowRepository();
+  const { date: claimDate, priorClaims, due: claimedNow } = schedule ?? { date: "", priorClaims: [], due: [] };
+  // Electron has a single-instance lock and one in-flight sweep. Keep the
+  // durable checkpoint at the last completed slot until this run finishes,
+  // so closing the app mid-sweep leaves the missed slots due on restart.
+  const deferClaims = resolveIsDesktop() || !!schedule?.cinema;
+  const saveClaims = () => repository.setSetting(LAST_SWEEP_CLAIMS_SETTING_KEY,
+    JSON.stringify({ date: claimDate, slots: [...new Set([...priorClaims, ...claimedNow])].sort() }));
+  if (schedule && !deferClaims) await saveClaims();
   const startedAt = new Date().toISOString();
   // Opportunistic history GC: drop finished runs (and children) older than 30d so
   // the claim/activity paths stay lean. Best-effort — never blocks the sweep.
@@ -2358,55 +3444,230 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
   // Set when an update hold stopped a show from being reserved mid-sweep: the sweep is
   // then not complete, and its slots must stay open for the new version.
   let heldBack = false;
+  let lostLease = false;
+  let renewing: Promise<void> | undefined;
+  // Force bypasses schedule slots, not ownership. The synchronous deadline
+  // gates new work even while a heartbeat is blocked or the cloud is offline.
+  const leaseExpired = () => syncEnabled && Date.now() >= currentLeaseDeadlineMs;
+  const heartbeat = setInterval(() => {
+    if (renewing || lostLease) return;
+    renewing = whileInFlight(() => canCurrentDeviceRunScheduledPatrol()).then(result => {
+      if (!result.allowed || leaseExpired() || (syncEnabled && result.leaseDeadlineMs === undefined)) lostLease = true;
+      else if (result.leaseDeadlineMs !== undefined) {
+        syncEnabled = true;
+        currentLeaseDeadlineMs = result.leaseDeadlineMs;
+      }
+    }, () => { lostLease = true; }).finally(() => { renewing = undefined; });
+  }, PATROL_LEASE_TTL_MS / 4);
+  const mayContinuePatrol = () => !lostLease && !leaseExpired() && mayStartRun();
+  const mayStartPatrolWork = () => {
+    if (mayContinuePatrol()) return true;
+    heldBack = true;
+    return false;
+  };
   try {
     await hydratePan115CookieFromDb();
     const sync = tmdbSeasonMetadataSync();
-    const accountId = await getCurrentAccountId();
-    const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(getAccountScopedSettings(accountId));
-    const parents = await getWorkerStorageParents(accountId);
+    type TrackedStateItem = Awaited<ReturnType<WorkflowRepository["listAllTrackedSeasonStates"]>>[number];
+    let observedStates: TrackedStateItem[] = [];
+    let stateCursor = 0;
+    const observedSkipWorkKeys = new Set<string>();
+    const observedFrozenDrives = new Set<string>();
+    const patrolDefaultDrives = new Map<string, Promise<string | null>>();
+    const patrolDiscovery = new Map<string, ReturnType<ReplacementAcquisitionGuard>>();
+    const replacementGuard = buildReplacementDiscoveryGuard(repository, "patrol");
+    const checkPatrolAcquisition: ReplacementAcquisitionGuard = (work) => {
+      const key = JSON.stringify([work.accountId, work.drive]);
+      let eligibility = patrolDiscovery.get(key);
+      if (!eligibility) {
+        eligibility = replacementGuard(work).catch((error: unknown) => {
+          console.error(`[patrol] discovery check failed for ${work.accountId}/${work.drive}: ${String(error)}`);
+          return { allowed: false as const, message: "暂时无法检查搜索源配置。" };
+        });
+        patrolDiscovery.set(key, eligibility);
+      }
+      return eligibility;
+    };
+    const patrolStatesBySeasonKey = new Map<string, TrackedStateItem>();
+    let patrolQueuesByScope: Map<string, Array<{ mediaType: MediaType; tmdbId: number }>> | null = null;
+    const patrolRankOf = (s: TrackedStateItem): number =>
+      (s.title.type === "movie" || (s.season.status === "active" && s.episodes.length > 0) ? 1_000_000 : 0) +
+      s.episodes.filter((ep) => ep.obtained).length;
+    const patrolWorkKey = (acct: string, drive: string | null | undefined, titleKey: string) =>
+      JSON.stringify([acct, drive ?? "", titleKey]);
+    const patrolRepository: WorkflowRepository = new Proxy(withMobileProgressSync(repository), {
+      get(target, prop) {
+        if (prop === "reserveWorkflowRun") {
+          // Replacement requests and janitor recovery also reserve runs, and
+          // may have awaited more reads since their last scheduling check.
+          return async (arg: Parameters<WorkflowRepository["reserveWorkflowRun"]>[0]) => {
+            if (!mayStartPatrolWork() || await isMediarySyncAcquisitionHeldByPeer(arg.accountId ?? DEFAULT_ACCOUNT_ID,
+              arg.connectedStorageId ?? null, { mediaType: arg.title.type, tmdbId: arg.title.tmdbId, candidateId: "", title: arg.title.title }) ||
+              !mayStartPatrolWork()) return { status: "not_tracked" as const };
+            return target.reserveWorkflowRun(arg);
+          };
+        }
+        if (prop === "listAllTrackedSeasonStates") {
+          return async () => {
+            const rows = await target.listAllTrackedSeasonStates();
+            observedStates = rows;
+            stateCursor = 0;
+            return rows;
+          };
+        }
+        if (prop === "listWorksWithPendingMessages") {
+          return async (arg: Parameters<WorkflowRepository["listWorksWithPendingMessages"]>[0]) => {
+            const works = await target.listWorksWithPendingMessages(arg);
+            for (const w of works) observedSkipWorkKeys.add(patrolWorkKey(w.accountId, w.drive, w.titleKey));
+            return works;
+          };
+        }
+        if (prop === "listWorksWithPendingReplacements") {
+          return async () => {
+            const works = await target.listWorksWithPendingReplacements();
+            for (const w of works) observedSkipWorkKeys.add(patrolWorkKey(w.accountId, w.drive, w.titleKey));
+            return works;
+          };
+        }
+        if (prop === "listWorksWithProcessingMessages") {
+          return async () => {
+            const works = await target.listWorksWithProcessingMessages();
+            for (const w of works) observedSkipWorkKeys.add(patrolWorkKey(w.accountId, w.drive, w.titleKey));
+            return works;
+          };
+        }
+        if (prop === "listActiveWorkflowRuns") {
+          return async (arg?: Parameters<WorkflowRepository["listActiveWorkflowRuns"]>[0]) => {
+            const runs = await target.listActiveWorkflowRuns(arg);
+            if (typeof arg === "object" && arg !== null && arg.connectedStorageId === null) {
+              for (const run of runs) {
+                if (run.workflowRun.kind === "replace_request" || run.workflowRun.kind === "staging_recovery") {
+                  observedSkipWorkKeys.add(patrolWorkKey(run.accountId, run.connectedStorageId, run.title.id));
+                }
+              }
+            }
+            return runs;
+          };
+        }
+        if (prop === "listConnectedStorages") {
+          return async (acct: string) => {
+            const rows = await target.listConnectedStorages(acct);
+            for (const r of rows) {
+              if (r.status === "frozen") observedFrozenDrives.add(r.id);
+            }
+            return rows;
+          };
+        }
+        const val = Reflect.get(target, prop, target);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    const pausedByAccount = new Map<string, Promise<Set<number>>>();
+    const isPatrolPaused = async (target: {
+      accountId: string;
+      tmdbId: number;
+      mediaType: "movie" | "tv" | "anime";
+    }): Promise<boolean> => {
+      let matchedState: TrackedStateItem | undefined;
+      while (stateCursor < observedStates.length) {
+        const cand = observedStates[stateCursor]!;
+        stateCursor += 1;
+        if (observedSkipWorkKeys.has(patrolWorkKey(cand.accountId, cand.connectedStorageId, cand.title.id))) {
+          continue;
+        }
+        let defDrive = patrolDefaultDrives.get(cand.accountId);
+        if (!defDrive) {
+          defDrive = defaultDriveIdOf(cand.accountId);
+          patrolDefaultDrives.set(cand.accountId, defDrive);
+        }
+        const effDrive = cand.connectedStorageId ?? (await defDrive);
+        if (effDrive !== null && observedFrozenDrives.has(effDrive)) {
+          continue;
+        }
+        if (!isFakeWorkflowAdapter() && !(await checkPatrolAcquisition({
+          accountId: cand.accountId, drive: cand.connectedStorageId ?? "", titleKey: cand.title.id,
+        })).allowed) continue;
+        if (
+          cand.accountId === target.accountId &&
+          cand.title.tmdbId === target.tmdbId &&
+          cand.title.type === target.mediaType
+        ) {
+          matchedState = cand;
+          break;
+        }
+      }
+      let paused = false;
+      if (target.mediaType !== "movie") {
+        let load = pausedByAccount.get(target.accountId);
+        if (!load) {
+          load = getPausedAutoChaseIds(getAccountScopedSettings(target.accountId))
+            .then((ids) => new Set(ids))
+            .catch(() => new Set<number>());
+          pausedByAccount.set(target.accountId, load);
+        }
+        const set = await load;
+        paused = set.has(target.tmdbId);
+      }
+      if (!paused && matchedState) {
+        const seasonKey = `${matchedState.accountId}::${matchedState.season.id}`;
+        const picked = patrolStatesBySeasonKey.get(seasonKey);
+        if (!picked || patrolRankOf(matchedState) > patrolRankOf(picked)) {
+          patrolStatesBySeasonKey.set(seasonKey, matchedState);
+        }
+      }
+      return paused;
+    };
+    const dequeuePatrolTarget = (acct: string, storageId?: string | null) => {
+      if (!patrolQueuesByScope) {
+        patrolQueuesByScope = new Map();
+        for (const s of patrolStatesBySeasonKey.values()) {
+          const scopeKey = `${s.accountId}::${s.connectedStorageId ?? ""}`;
+          const list = patrolQueuesByScope.get(scopeKey) ?? [];
+          list.push({ mediaType: s.title.type, tmdbId: s.title.tmdbId });
+          patrolQueuesByScope.set(scopeKey, list);
+        }
+      }
+      return patrolQueuesByScope.get(`${acct}::${storageId ?? ""}`)?.shift();
+    };
+    const resolvePatrolContext = buildAccountContextResolver(dequeuePatrolTarget);
     result = await runScheduledType3Monitoring({
-      repository,
-      resourceProvider: await getWorkerResourceProvider(),
-      storage: await getWorkerStorageExecutor(accountId),
-      model,
-      llmConfig,
-      ...(preferredLanguage === undefined ? {} : { preferredLanguage }),
-      ...(qualityPreference === undefined ? {} : { qualityPreference }),
-      ...(selectionPreference === undefined ? {} : { selectionPreference }),
-      storageParentDirectoryId: parents.tv,
-      animeStorageParentDirectoryId: parents.anime,
-      moviesParentDirectoryId: parents.movies,
+      repository: patrolRepository,
+      // Real dependencies are resolved per account only after the patrol gate;
+      // inactive accounts may have neither a drive nor functioning model config.
+      resourceProvider: unconfiguredResourceProvider,
+      storage: createUnconfiguredStorageExecutor(),
+      model: createStubAcquisitionModel(),
+      storageParentDirectoryId: "",
       staleActiveRunTimeoutMs: 30 * 60 * 1000,
       maxConcurrentRuns: await getPatrolConcurrency(repository),
       resolveDriveId: defaultDriveIdOf,
-      resolveAccountContext: buildAccountContextResolver(),
-      onAuthErrorFreeze: (id, reason) => freezeConnectedStorage(id, reason),
-      mayStartRun: () => {
-        const allowed = mayStartRun();
-        if (!allowed) heldBack = true;
-        return allowed;
-      },
+      resolveAccountContext: async (accountId, driveId) => mayStartPatrolWork() ? resolvePatrolContext(accountId, driveId) : {},
+      onAuthErrorFreeze: async (id, reason) => { await freezeConnectedStorage(id, reason); },
+      isPatrolPaused,
+      ...(!isFakeWorkflowAdapter() ? { checkAcquisition: checkPatrolAcquisition } : {}),
+      mayStartRun: mayStartPatrolWork,
+      ...runnerSubtitleRoot(repository),
       ...(sync ? { syncSeasonMetadata: sync } : {}),
     });
     // Release this call's slots (as on a failure) and do not stamp a completed sweep,
     // so the new version patrols the rest today. Seasons that did run are only re-checked.
     const stopForUpdate = async () => {
-      if (claimedNow.length > 0) {
+      if (claimedNow.length > 0 && !deferClaims) {
         await repository.setSetting(
           LAST_SWEEP_CLAIMS_SETTING_KEY,
           JSON.stringify({ date: claimDate, slots: priorClaims }),
         );
       }
       await pushNotificationsSince(repository, startedAt, { sweep: true });
-      return { skipped: "update_in_progress" as const, outcomes: result };
+      return { skipped: lostLease || leaseExpired() ? "not_primary" as const : "update_in_progress" as const, outcomes: result };
     };
-    if (heldBack) return await stopForUpdate();
+    if (heldBack || lostLease || leaseExpired()) return await stopForUpdate();
     try {
       const janitor = await sweepOrphanStagingDirs({
-        repository,
-        drives: await stagingJanitorDrives(),
+        repository: patrolRepository,
+        drives: await stagingJanitorDrives(mayStartPatrolWork),
         now: new Date().toISOString(),
-        mayStartRun,
+        mayStartRun: mayStartPatrolWork,
       });
       if (janitor.held) heldBack = true;
     } catch (error) {
@@ -2416,16 +3677,30 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     }
     // The janitor stopped for an update, or the hold started after both had passed their
     // checks: either way the new version should run today's sweep, so do not mark it done.
-    if (heldBack || !mayStartRun()) return await stopForUpdate();
+    clearInterval(heartbeat);
+    await renewing;
+    if (heldBack || !mayContinuePatrol()) return await stopForUpdate();
+    if (schedule?.cinema && !await completeCinemaSchedule(schedule.cinema, claimDate, claimedNow)) {
+      lostLease = true;
+      return await stopForUpdate();
+    }
+    if (schedule && deferClaims) await saveClaims();
     await repository.setSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY, new Date().toISOString());
     await pushNotificationsSince(repository, startedAt, { sweep: true });
+    // One bounded, host-only rotation a day. It does not hold a patrol lease,
+    // queue an acquisition, or cause a successful sweep to run a second time.
+    if (schedule && !isFakeWorkflowAdapter() && !isDemoMode() && await canManageCinema(DEFAULT_ACCOUNT_ID, repository).catch(() => false)) {
+      void import("./virtual-emby-backfill-runner")
+        .then(({ startVirtualEmbyBackfill }) => startVirtualEmbyBackfill(DEFAULT_ACCOUNT_ID, { dailyDate: claimDate }))
+        .catch(() => console.warn("[library] daily calibration unavailable"));
+    }
     return { outcomes: result };
   } catch (error) {
     // The sweep failed before completing — release THIS call's claims (keep the
     // prior ones) so the next ping retries today's due slots instead of skipping
     // until tomorrow. Per-season failures are swallowed inside the monitor, so
     // this only fires on infra-level errors.
-    if (claimedNow.length > 0) {
+    if (claimedNow.length > 0 && !deferClaims) {
       try {
         await repository.setSetting(
           LAST_SWEEP_CLAIMS_SETTING_KEY,
@@ -2436,6 +3711,9 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       }
     }
     throw error;
+  } finally {
+    clearInterval(heartbeat);
+    void runMediarySyncNow(DEFAULT_ACCOUNT_ID);
   }
 }
 
@@ -2450,20 +3728,25 @@ function syncOption(): { syncSeasonMetadata?: SeasonMetadataSync } {
   return sync ? { syncSeasonMetadata: sync } : {};
 }
 
-function tmdbSeasonMetadataSync(): SeasonMetadataSync | undefined {
+export function tmdbSeasonMetadataSync(): SeasonMetadataSync | undefined {
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER !== "tmdb") {
     return undefined;
   }
-  return async ({ tmdbId, seasonNumber }) => {
+  return async ({ tmdbId, seasonNumber, accountId }) => {
+    const settings = getAccountScopedSettings(accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID ? accountId : DEFAULT_ACCOUNT_ID);
     const target = await prepareTrackingTarget({
       tmdbId,
       mediaType: "tv",
       seasonNumber,
+      includeAirDates: true,
       qualityPreference: defaultQuality(),
-      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId()))),
+      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(settings)),
     });
     return {
+      ...(target.airDates && { airDates: target.airDates }),
+      ...(target.episodeTitles && { episodeTitles: target.episodeTitles }),
       latestAiredEpisode: target.season.latestAiredEpisode,
+      ...(target.season.summaryAiredEpisode !== undefined && { summaryAiredEpisode: target.season.summaryAiredEpisode }),
       totalEpisodes: target.season.totalEpisodes,
     };
   };
@@ -2472,7 +3755,7 @@ function tmdbSeasonMetadataSync(): SeasonMetadataSync | undefined {
 /** One fresh executor per connected drive. Frozen drives are handed over with an
  *  empty executor — the janitor skips them before any call. A drive whose
  *  executor cannot be built is omitted; the rest of the patrol still runs. */
-async function stagingJanitorDrives(): Promise<StagingJanitorDrive[]> {
+async function stagingJanitorDrives(mayStart: () => boolean): Promise<StagingJanitorDrive[]> {
   const repository = getWorkflowRepository();
   const drives: StagingJanitorDrive[] = [];
   for (const account of await repository.listAccounts()) {
@@ -2489,7 +3772,9 @@ async function stagingJanitorDrives(): Promise<StagingJanitorDrive[]> {
         });
         continue;
       }
+      if (!mayStart()) return [];
       try {
+        const executor = await getWorkerStorageExecutor(account.id, storage.id);
         drives.push({
           accountId: account.id,
           storageId: storage.id,
@@ -2497,7 +3782,12 @@ async function stagingJanitorDrives(): Promise<StagingJanitorDrive[]> {
           provider: storage.provider,
           tvCid: storage.tvCid,
           animeCid: storage.animeCid,
-          executor: await getWorkerStorageExecutor(account.id, storage.id),
+          executor: {
+            listChildDirectories: executor.listChildDirectories.bind(executor),
+            listTree: executor.listTree.bind(executor),
+            ...(executor.listSubdirectories ? { listSubdirectories: executor.listSubdirectories.bind(executor) } : {}),
+            removeDirectory: async id => mayStart() ? executor.removeDirectory(id) : { removed: false },
+          },
         });
       } catch (error) {
         console.error(
@@ -2517,10 +3807,14 @@ async function seedDemoIfEmpty(targetRepository: WorkflowRepository): Promise<vo
   await seedDemoWorkflowRepository(targetRepository);
 }
 
-async function trackingTargetFromCandidateId(candidateId: string): Promise<{
+async function trackingTargetFromCandidateId(
+  candidateId: string,
+  accountIdOverride?: string,
+): Promise<{
   title: MediaTitle;
   season: TrackedSeason;
   keyword: string;
+  airDates?: ReadonlyMap<number, string>;
 } | null> {
   const parsed = parseTvCandidateId(candidateId);
   if (!parsed) {
@@ -2528,13 +3822,18 @@ async function trackingTargetFromCandidateId(candidateId: string): Promise<{
   }
 
   if (process.env.MEDIA_TRACK_SEARCH_PROVIDER === "tmdb") {
+    const effectiveAccountId =
+      accountIdOverride && accountIdOverride !== "acct_unauthenticated"
+        ? accountIdOverride
+        : await getCurrentAccountId();
     return prepareTrackingTarget({
       tmdbId: parsed.tmdbId,
       mediaType: "tv",
       seasonNumber: parsed.seasonNumber,
+      includeAirDates: true,
       qualityPreference: defaultQuality(),
       storageDirectoryId: storageDirectoryIdForCandidate(candidateId),
-      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(await getCurrentAccountId()))),
+      metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(effectiveAccountId))),
     });
   }
 
@@ -2590,6 +3889,16 @@ function targetFromSearchCandidate(
   };
 }
 
+function parseSeriesCandidateId(candidateId: string): { tmdbId: number; seasonNumber?: number } | null {
+  const match = /^tmdb_tv_(\d+)(?:_s(\d+))?$/.exec(candidateId);
+  if (!match) return null;
+  const tmdbId = Number(match[1]);
+  if (!Number.isSafeInteger(tmdbId) || tmdbId <= 0) return null;
+  if (match[2] === undefined) return { tmdbId };
+  const seasonNumber = Number(match[2]);
+  return Number.isSafeInteger(seasonNumber) && seasonNumber >= 0 ? { tmdbId, seasonNumber } : null;
+}
+
 function parseTvCandidateId(candidateId: string): { tmdbId: number; seasonNumber: number } | null {
   const match = /^tmdb_tv_(\d+)_s(\d+)$/.exec(candidateId);
   if (!match) {
@@ -2601,65 +3910,69 @@ function parseTvCandidateId(candidateId: string): { tmdbId: number; seasonNumber
   };
 }
 
+const unconfiguredResourceProvider: ResourceProvider = {
+  search: async ({ keyword }) => ({
+    id: `unconfigured_${randomUUID()}`,
+    provider: "unconfigured",
+    keyword,
+    candidates: [],
+    createdAt: new Date().toISOString(),
+    sourceHealth: {
+      status: "unhealthy",
+      reason: "unreachable",
+      errorCode: "NO_SEARCH_SOURCE",
+      message: NO_SEARCH_SOURCE_MESSAGE,
+    },
+  }),
+};
+
 export async function getWorkerResourceProvider(
-  settings: { getSetting(key: string): Promise<string | null> } = getWorkflowRepository(),
+  settings?: ScopedSettingsReader,
   provider: string | readonly string[] = "pan115",
-  accountId?: string,
+  accountId = settings?.accountId ?? (settings ? undefined : DEFAULT_ACCOUNT_ID),
+  repository?: WorkflowRepository,
+  options?: { readOnly?: boolean; signal?: AbortSignal | undefined; webTitles?: readonly string[] | undefined },
 ): Promise<ResourceProvider> {
-  // accountId 仅用于健康结论回写(recordPanSouHealth)。多账户场景下,worker 在
-  // claim 后按 run 所属账号重建 provider(resolveWorkerDeps: ctx.resourceProvider
-  // ?? base),走的是 buildAccountContextResolver 那条带 accountId 的路径;这里的
-  // base provider 只在无 resolver(单用户/兜底)时被实际使用,此时 getCurrentAccountId()
-  // 正确地返回 default 账号,所以两处都不丢账号作用域。
-  if (process.env.MEDIA_TRACK_WORKFLOW_ADAPTER === "pansou") {
-    // Unified multi-drive assembly: take the UNION of resourceProviderKinds across
-    // all active connected drives so the agent sees candidates from every connected
-    // drive at once (and Prowlarr is included whenever at least one active drive
-    // supports magnets).
-    const providerList: readonly string[] = typeof provider === "string" ? [provider] : provider;
-    const { kinds, allowedTypes } = allowedResourceTypesForProviders(providerList);
-    const providers: Array<{ name: string; provider: ResourceProvider }> = [
-      {
-        name: "pansou",
-        // 用户配了自建源(DB 或 compose 注入的 env)就包一层 fallback:自建源挂掉时
-        // 退到官方源续命,并把结果标 degraded —— 而不是像事故里那样静默报「没找到」。
-        provider: buildPanSouProviderChain({
-          userBaseURL: resolveUserPanSouBaseUrl(
-            await settings.getSetting(PANSOU_BASE_URL_SETTING_KEY),
-          ),
-          allowedTypes,
-          // 把每次真实搜索观察到的结论回写,设置页徽章才有东西可读。缺了这条,
-          // 告警在生产中永远不触发:保存时探活只写 "ok",而本次事故恰恰是
-          // 「保存时好的、之后才挂」。写失败不能影响搜索本身,所以 catch 后
-          // 只记日志——但**不静默**,否则又是本 PR 要消灭的那个毛病。
-          onSourceHealth: (healthy) => {
-            void recordPanSouHealth(healthy, accountId);
-          },
-        }),
-      },
-    ];
-    if (kinds.includes("prowlarr")) {
-      const prowlarr = await getProwlarrConfig(settings);
-      if (prowlarr.baseURL && prowlarr.apiKey) {
-        providers.push({
-          name: "prowlarr",
-          provider: new ProwlarrResourceProvider({ baseURL: prowlarr.baseURL, apiKey: prowlarr.apiKey }),
-        });
+  if (!isFakeWorkflowAdapter()) {
+    settings ??= getAccountScopedSettings(accountId ?? DEFAULT_ACCOUNT_ID, repository);
+    const allowedTypes = discoveryChannelsForStorageBrand(provider);
+    if (allowedTypes.length === 0) return unconfiguredResourceProvider;
+    const repo = repository ?? (accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID ? getWorkflowRepository() : undefined);
+    const connectors = repo && accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID
+      ? await readConnectorBindings(repo, accountId, item => item.enabled && installedCapabilities(item).media.some(c => allowedTypes.includes(c)))
+      : [];
+    const prowlarr = allowedTypes.includes("magnet") ? await getProwlarrConfig(settings) : { baseURL: undefined, apiKey: undefined };
+    const writer = !options?.readOnly && repo && accountId ? { repo, accountId } : undefined;
+    const selected = mediaProvider(discoverySources(connectors, prowlarr), allowedTypes, options?.signal, writer);
+    const withWeb = (configured?: ResourceProvider) => accountId && accountId !== UNAUTHENTICATED_ACCOUNT_ID &&
+      options?.webTitles?.length && canUseExaMcp()
+      ? new ExaResourceProvider({ channels: allowedTypes, titles: options.webTitles, signal: options.signal, configured })
+      : configured ?? unconfiguredResourceProvider;
+    // A v1 magnet connector can use IMDb for some upstreams while still
+    // accepting keyword-only searches. Match acquisition's verified identity.
+    if (!selected || !options?.readOnly || !connectors.length) return withWeb(selected);
+    const scoped = settings;
+    return withWeb({ async search(input) {
+      const context = input.mediaContext;
+      if (context && !context.imdbId && connectors.some(binding => {
+        if (missingSourceKey(binding)) return false;
+        const { item } = binding;
+        const { media, mediaQuery } = installedCapabilities(item);
+        const excluded = queryExclusion(mediaQuery, input);
+        if (excluded) return excluded.missing?.length === 1 && excluded.missing[0] === "imdbId";
+        if (item.driver || (item.definition && !item.definition.request.fields.imdbId)) return false;
+        return allowedTypes.includes("magnet") && media.includes("magnet");
+      })) {
+        options.signal?.throwIfAborted();
+        try {
+          const metadata = createTmdbMetadataProvider(await getTmdbAccesses(scoped));
+          const { imdbId } = await metadata.getExternalIds(context.mediaType === "movie" ? "movie" : "tv", context.tmdbId);
+          if (imdbId && /^tt[0-9]{7,12}$/.test(imdbId)) input = { ...input, mediaContext: { ...context, imdbId } };
+        } catch { /* The provider reports the missing field; other sources remain eligible. */ }
+        options.signal?.throwIfAborted();
       }
-    }
-    // 海搜：站方官方 API（idatariver b9d1），配了 key 才启用。它排在 PanSou 之后
-    // 只是数组顺序，没有优先级含义 —— Composite 是并集去重。每日前 100 次免费，
-    // 按实际巡检量（一天一个时间点、活跃季个位数）绰绰有余。
-    const haisouApiKey = await getHaisouApiKey(settings);
-    if (haisouApiKey) {
-      providers.push({
-        name: "haisou",
-        provider: new HaisouResourceProvider({ apiKey: haisouApiKey, allowedTypes }),
-      });
-    }
-    return providers.length > 1
-      ? new CompositeResourceProvider({ providers })
-      : providers[0]!.provider;
+      return selected.search(input);
+    } });
   }
   fakeResourceProvider ??= new FakeResourceProvider({
     keywordResults: {
@@ -2682,7 +3995,7 @@ export async function getWorkerResourceProvider(
  *  光鸭 {accessToken,refreshToken,deviceId?}; 天翼 {sessionKey,accessToken,
  *  refreshToken,familySessionKey?}. Deliberately untyped here — each brand's
  *  client validates its own shape downstream. ⚠️ 天翼's durable identity lives at
- *  payload.meta.loginName, NOT in this blob: makeTokenPersister replaces the
+ *  payload.meta.loginName, NOT in this blob: tokenHooks replaces the
  *  payload with blob+meta on every renewal, so a top-level loginName the client
  *  happens to include is transient and must not be relied on. */
 type TokenCredential = Record<string, unknown>;
@@ -2700,6 +4013,7 @@ interface AccountStorageCredentials {
   cookie: string;
   /** Token blob for token-auth brands (光鸭/天翼). null for cookie-auth brands. */
   credential: TokenCredential | null;
+  epoch: number;
   rootCid: string | null;
   moviesCid: string | null;
   tvCid: string | null;
@@ -2719,15 +4033,15 @@ function extractStorageCredential(
   if (brand?.authKind === "token") {
     // Token brands store an opaque credential blob. It counts as "connected" iff
     // every brand-required key (registry: requiredCredentialKeys) is a non-empty
-    // string — 光鸭 needs accessToken+refreshToken (deviceId optional, rides along
-    // in the blob); 天翼 needs the sessionKey/accessToken/refreshToken trio. Return
-    // the raw blob as-is (the brand client trims/validates the rest downstream);
-    // any required key missing → not-connected, exactly like an empty cookie.
+    // string. Return the raw blob as-is (the brand client trims/validates the
+    // rest downstream); any required key missing counts like an empty cookie.
     const blob = (payload ?? {}) as Record<string, unknown>;
     // A token brand with no requiredCredentialKeys is a REGISTRY MISCONFIG, not a
     // connected drive: `[].every(...)` is vacuously true, so without this guard any
     // payload (even {}) would silently pass. Require a non-empty key list.
-    const requiredKeys = brand.requiredCredentialKeys ?? [];
+    // A synced Tianyi drive intentionally lacks the IP-bound sessionKey.
+    // The local client renews it from the durable tokens on demand.
+    const requiredKeys = provider === "tianyi" ? ["accessToken", "refreshToken"] : brand.requiredCredentialKeys ?? [];
     const ok =
       requiredKeys.length > 0 &&
       requiredKeys.every((key) => typeof blob[key] === "string" && (blob[key] as string).trim().length > 0);
@@ -2746,16 +4060,16 @@ export function createPlaybackExecutorForStorage(storage: ConnectedStorage): Sto
     (cid): cid is string => Boolean(cid),
   );
   const brand = isRegisteredStorageProvider(storage.provider) ? getStorageBrand(storage.provider) : null;
-  return createExecutorForBrand({
+  return guardedStorage(createExecutorForBrand({
     provider: storage.provider,
     cookie,
     ...(credential !== null ? { credential } : {}),
     scopeCids,
     env: { ...process.env, MEDIA_TRACK_115_MIN_DELAY_MS: "1" },
     ...(brand?.authKind === "token"
-      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
+      ? tokenHooks(storage.accountId, storage.id, storage.provider, { expectedEpoch: credentialEpoch(storage.payload) })
       : {}),
-  });
+  }), repository);
 }
 
 /** Build a gently-paced StorageExecutor for bulk read-only library indexing (e.g.
@@ -2767,7 +4081,7 @@ export function createScanExecutorForStorage(storage: ConnectedStorage): Storage
     (cid): cid is string => Boolean(cid),
   );
   const brand = isRegisteredStorageProvider(storage.provider) ? getStorageBrand(storage.provider) : null;
-  return createExecutorForBrand({
+  return guardedStorage(createExecutorForBrand({
     provider: storage.provider,
     cookie,
     ...(credential !== null ? { credential } : {}),
@@ -2778,9 +4092,32 @@ export function createScanExecutorForStorage(storage: ConnectedStorage): Storage
       MEDIA_TRACK_115_MAX_API_CALLS: "2000",
     },
     ...(brand?.authKind === "token"
-      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
+      ? tokenHooks(storage.accountId, storage.id, storage.provider, { expectedEpoch: credentialEpoch(storage.payload) })
       : {}),
-  });
+  }), repository);
+}
+
+/** 维护类写执行器：与扫描执行器同凭证/同作用域，115 节奏 500ms、API 上限 120。 */
+export function createLibraryCleanupExecutorForStorage(storage: ConnectedStorage): StorageExecutor {
+  const { cookie, credential } = extractStorageCredential(storage.provider, storage.payload);
+  const scopeCids = [storage.rootCid, storage.moviesCid, storage.tvCid, storage.animeCid].filter(
+    (cid): cid is string => Boolean(cid),
+  );
+  const brand = isRegisteredStorageProvider(storage.provider) ? getStorageBrand(storage.provider) : null;
+  return guardedStorage(createExecutorForBrand({
+    provider: storage.provider,
+    cookie,
+    ...(credential !== null ? { credential } : {}),
+    scopeCids,
+    env: {
+      ...process.env,
+      MEDIA_TRACK_115_MIN_DELAY_MS: process.env.MEDIA_TRACK_115_MIN_DELAY_MS ?? "500",
+      MEDIA_TRACK_115_MAX_API_CALLS: "120",
+    },
+    ...(brand?.authKind === "token"
+      ? tokenHooks(storage.accountId, storage.id, storage.provider, { expectedEpoch: credentialEpoch(storage.payload) })
+      : {}),
+  }), repository);
 }
 
 /**
@@ -2795,6 +4132,8 @@ async function provisionDriveCategoryDirs(
   provider: string,
   cookie: string,
   credential: TokenCredential | null,
+  onCredentialRefresh?: (blob: unknown) => Promise<void>,
+  rotateGuangYa?: GuangYaRotation,
 ): Promise<{ rootCid: string; moviesCid: string; tvCid: string; animeCid: string }> {
   // Per-brand provisioning root is DATA in the registry ("0"/"0"/""/"-11"), not
   // logic — one lookup drives every arm below (was hardcoded per branch).
@@ -2808,7 +4147,7 @@ async function provisionDriveCategoryDirs(
   // and the provision silently failed, leaving the drive with no CIDs.
   let executor: StorageExecutor;
   if (brand.authKind === "token") {
-    executor = createExecutorForBrand({ provider, credential: credential ?? {}, scopeCids: [] });
+    executor = createExecutorForBrand({ provider, credential: credential ?? {}, scopeCids: [], ...(onCredentialRefresh ? { onCredentialRefresh } : {}), ...(rotateGuangYa && { rotateGuangYa }) });
   } else if (provider === "pan115") {
     executor = createBootstrapPan115CookieStorageExecutor({ cookie });
   } else {
@@ -2819,10 +4158,31 @@ async function provisionDriveCategoryDirs(
     ...customDirNamesFromEnv(process.env),
     storage: {
       listChildDirs: (parentId: string) => executor.listChildDirectories(parentId),
-      createDirectory: (dir) => executor.createDirectory(dir),
+      createDirectory: (dir) => guardedStorage(executor, repository).createDirectory(dir),
     },
   });
 }
+
+// Instrumentation and Next route handlers have separate module graphs. Keep
+// only pending exchanges and bind every waiter to its repository and partition.
+const hostRefreshCode = "GUANGYA_HOST_REFRESH_REQUIRED";
+const requiresHostRefresh = (err: unknown) => err instanceof Error && "code" in err && err.code === hostRefreshCode;
+type PendingRotation = {
+  accountId: string;
+  storageId: string;
+  forget: () => void;
+  epoch: number;
+  partition: AbortSignal | undefined;
+  refreshToken: string;
+  promise?: Promise<{ tokens: GuangYaTokens; epoch: number; adopted?: boolean }>;
+  retryWrite?: () => Promise<void>;
+  unpublished?: GuangYaTokens;
+  releaseHandoff?: () => void;
+  retryTimer?: ReturnType<typeof setTimeout>;
+};
+const driveRotations = (globalThis as typeof globalThis & {
+  __mediaryGuangYa?: WeakMap<WorkflowRepository, Map<string, PendingRotation>>;
+}).__mediaryGuangYa ??= new WeakMap<WorkflowRepository, Map<string, PendingRotation>>();
 
 /**
  * Build the persist hook handed to a token-auth executor/probe (光鸭/天翼): when
@@ -2838,38 +4198,36 @@ async function provisionDriveCategoryDirs(
  * (missing the brand's required keys per extractStorageCredential) is never
  * persisted — it would silently turn the drive into "not connected". Re-reads
  * the row at call time to keep its CIDs/label (mirrors the cookie-refresh upsert
- * in connectGuangYa). Best-effort: a persist failure is logged, not thrown — the
- * in-memory client keeps the new credential for the rest of the run regardless.
+ * in connectGuangYa). Never publish a GuangYa pair before the durable write.
  */
-function makeTokenPersister(
+function tokenHooks(
   accountId: string,
   storageId: string,
   provider: string,
-): (creds: unknown) => Promise<void> {
-  return async (creds) => {
+  guard: { expectedEpoch: number },
+  targetRepository?: WorkflowRepository,
+) {
+  const boundRepository = targetRepository ?? getWorkflowRepository();
+  const managed = managedFor(boundRepository);
+  const partition = managed?.signal;
+  const onCredentialRefresh = async (creds: unknown, writer = guard) => withMediarySyncAccountLock(accountId, async () => {
     try {
+      partition?.throwIfAborted();
       const blob = (creds ?? {}) as Record<string, unknown>;
-      const repository = getWorkflowRepository();
-      const drive = (await repository.listConnectedStorages(accountId)).find((s) => s.id === storageId);
-      if (!drive) {
-        console.warn(
-          `[media-track] ${provider} token refresh: drive ${storageId} (account ${accountId}) vanished, skip persist`,
-        );
-        return;
+      const activeRepository = boundRepository;
+      const drive = (await activeRepository.listConnectedStorages(accountId)).find((s) => s.id === storageId);
+      if (!drive || drive.provider !== provider || credentialEpoch(drive.payload) !== writer.expectedEpoch) {
+        throw new Error("Drive credential changed");
       }
       // Guard: never replace the payload with a blob missing the brand's required
       // keys — a buggy/partial refresh would otherwise silently disconnect the
       // drive (extractStorageCredential → null: no freeze, no error, just gone).
       if (!extractStorageCredential(drive.provider, blob).credential) {
-        console.warn(`[media-track] ${provider} token refresh: incomplete blob for ${storageId}, skip persist`);
-        return;
+        throw new Error("Incomplete refreshed credential");
       }
-      const prevMeta = (drive.payload as { meta?: unknown } | null)?.meta;
-      const payload = {
-        ...blob,
-        ...(prevMeta === undefined ? {} : { meta: prevMeta }),
-      };
-      await repository.upsertConnectedStorage({
+      const payload = refreshedTokenPayload(provider, blob, objectValue(drive.payload));
+      partition?.throwIfAborted();
+      await activeRepository.upsertConnectedStorage({
         id: drive.id,
         accountId,
         provider: drive.provider,
@@ -2882,10 +4240,319 @@ function makeTokenPersister(
         animeCid: drive.animeCid,
         createdAt: drive.createdAt,
       });
-    } catch (error) {
-      console.error(`[media-track] token refresh persist failed for ${storageId}: ${String(error)}`);
+      writer.expectedEpoch = payload.meta.credentialEpoch;
+      // Push rotated rotating-token credentials (GuangYa/Tianyi) immediately so
+      // read-only viewers and TVs never stay stuck on an expired accessToken.
+      wakeProgressSync(activeRepository, accountId);
+    } catch {
+      if (provider === "guangya") throw new Error("GUANGYA_TRANSIENT: token persistence failed");
+      console.error(`[media-track] ${provider} token refresh persist failed`);
     }
+  });
+  const peer: GuangYaRotation["peer"] = async deviceId => {
+    partition?.throwIfAborted();
+    const drive = (await boundRepository.listConnectedStorages(accountId)).find(row => row.id === storageId);
+    partition?.throwIfAborted();
+    if (!drive || drive.provider !== provider) throw new Error("Drive changed");
+    const payload = objectValue(drive.payload);
+    const epoch = credentialEpoch(payload);
+    if (epoch <= guard.expectedEpoch) return null;
+    if (payload.deviceId !== deviceId || !hasUsableCredential(provider, payload)) throw new Error("Drive identity changed");
+    guard.expectedEpoch = epoch;
+    return { accessToken: String(payload.accessToken), refreshToken: String(payload.refreshToken), deviceId };
   };
+  const exchangeGrant: GuangYaRotation["exchange"] = async (refreshToken, deviceId, exchange) => {
+    partition?.throwIfAborted();
+    const key = JSON.stringify([accountId, storageId, guard.expectedEpoch]);
+    const rotations = driveRotations.get(boundRepository) ?? new Map<string, PendingRotation>();
+    driveRotations.set(boundRepository, rotations);
+    const pending = rotations.get(key);
+    const same = pending && pending.partition === partition && pending.epoch === guard.expectedEpoch &&
+      pending.refreshToken === refreshToken;
+    if (pending && !same && !pending.partition?.aborted) throw new Error("Drive rotation changed");
+    const entry: PendingRotation = same ? pending : {
+      accountId, storageId, partition, epoch: guard.expectedEpoch, refreshToken,
+      forget() {
+        if (rotations.get(key) === entry) rotations.delete(key);
+        partition?.removeEventListener("abort", entry.forget);
+        entry.releaseHandoff?.();
+        delete entry.releaseHandoff;
+        clearTimeout(entry.retryTimer);
+        delete entry.retryWrite;
+        delete entry.unpublished;
+      },
+    };
+    const rotate = async () => {
+      const drive = (await boundRepository.listConnectedStorages(accountId)).find(row => row.id === storageId);
+      partition?.throwIfAborted();
+      if (!drive || drive.provider !== "guangya") {
+        entry.forget();
+        throw new Error("Drive changed");
+      }
+      const payload = objectValue(drive.payload);
+      const epoch = credentialEpoch(payload);
+      if (epoch > entry.epoch && payload.deviceId === deviceId && hasUsableCredential(provider, payload)) {
+        // A sibling committed between the peer lookup and slot acquisition.
+        delete entry.unpublished;
+        return { tokens: { accessToken: String(payload.accessToken), refreshToken: String(payload.refreshToken), deviceId }, epoch, adopted: true };
+      }
+      if (epoch !== entry.epoch || String(payload.refreshToken).trim() !== refreshToken) {
+        delete entry.unpublished;
+        throw new Error("Drive credential changed");
+      }
+      if (!await canRefreshCinemaDrive(accountId, storageId, boundRepository)) {
+        // A viewer can re-probe the latest Sync pair, never rotate a shared grant.
+        throw Object.assign(new Error(hostRefreshCode), { code: hostRefreshCode });
+      }
+      let shared = false;
+      if (managed?.attached && managed.role === "host") {
+        const modes = objectValue(await boundRepository.getAccountSetting(accountId, DRIVE_MODES_KEY)) as DriveModes;
+        shared = credentialMode(modes, storageId, portableDriveKey(provider, drive.providerUid)) === "synced";
+      }
+      partition?.throwIfAborted();
+      // A failed write must retry this pair, not spend the old grant again.
+      if (shared && managed) entry.releaseHandoff ??= managed.holdCredentialHandoff();
+      const writer = { expectedEpoch: entry.epoch };
+      const tokens = entry.unpublished ?? await exchange();
+      partition?.throwIfAborted();
+      if (tokens.accessToken !== payload.accessToken || tokens.refreshToken !== payload.refreshToken) {
+        entry.unpublished = tokens;
+        await onCredentialRefresh(tokens, writer);
+        delete entry.unpublished;
+      }
+      return { tokens, epoch: writer.expectedEpoch };
+    };
+    const run = () => {
+      if (entry.promise) return entry.promise;
+      const work = managed ? managed.duringCredentialRotation(rotate, managed.signal) : rotate();
+      clearTimeout(entry.retryTimer);
+      entry.promise = work.finally(() => {
+        delete entry.promise;
+        if (!entry.unpublished || partition?.aborted) return entry.forget();
+        // Standalone and local viewer logins have no host probe tick.
+        // Retry only the unpublished write, never a fresh provider exchange.
+        entry.retryTimer = setTimeout(() => { void entry.retryWrite?.().catch(() => undefined); }, 15_000);
+        entry.retryTimer.unref?.();
+      });
+      return entry.promise;
+    };
+    if (!same) {
+      rotations.set(key, entry);
+      partition?.addEventListener("abort", entry.forget, { once: true });
+      entry.retryWrite = async () => { if (entry.unpublished) await run(); };
+    }
+    const result = await run();
+    partition?.throwIfAborted();
+    // Legacy drives can start with no pinned Did. A sibling generated a
+    // different Did, so rebuild that client against the newly pinned row.
+    if (result.tokens.deviceId !== deviceId) throw new Error("Reload the refreshed drive identity");
+    guard.expectedEpoch = result.epoch;
+    return result.adopted ? { ...result.tokens, adopted: true } : result.tokens;
+  };
+  return { onCredentialRefresh, ...(provider === "guangya" && { rotateGuangYa: { peer, exchange: exchangeGrant } }) };
+}
+
+function refreshedTokenPayload(provider: string, blob: TokenCredential, previous: Record<string, unknown>) {
+  const incomingDeviceId = typeof (blob as Record<string, unknown>).deviceId === "string"
+    ? String((blob as Record<string, unknown>).deviceId).trim()
+    : "";
+  const prevDeviceId = typeof previous.deviceId === "string" ? previous.deviceId.trim() : "";
+  return {
+    ...(provider === "tianyi" && typeof previous.sson === "string" ? { sson: previous.sson } : {}),
+    ...blob,
+    ...(provider === "guangya" && !incomingDeviceId && prevDeviceId ? { deviceId: prevDeviceId } : {}),
+    meta: { ...objectValue(previous.meta), credentialEpoch: credentialEpoch(previous) + 1 },
+  };
+}
+
+const ROTATING_TOKEN_KEEPALIVE_INTERVAL_MS = 30 * 60 * 1000;
+const ROTATING_TOKEN_EXPIRY_SKEW_MS = 10 * 60 * 1000;
+const ROTATING_TOKEN_EXPIRY_SAFETY_MARGIN_MS = 60_000;
+const ROTATING_TOKEN_BACKOFF_MS = [60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000, ROTATING_TOKEN_KEEPALIVE_INTERVAL_MS] as const;
+
+function clampRotatingRetryAt(nowMs: number, expMs: number | null, backoffMs: number): number {
+  const rawNext = nowMs + backoffMs;
+  if (expMs === null || expMs <= nowMs) return rawNext;
+  const ceiling = expMs - ROTATING_TOKEN_EXPIRY_SAFETY_MARGIN_MS;
+  if (ceiling > nowMs) return Math.min(rawNext, ceiling);
+  // Already inside the final safety minute before expiry: retry strictly before `expMs` without spinning.
+  return Math.min(rawNext, Math.max(nowMs + 15_000, expMs - 5_000));
+}
+const rotatingTokenSchedule = new Map<string, { nextCheckAt: number; backoffStep: number; lastAttemptedExpMs: number | null }>();
+
+export function parseJwtExpMs(token: string): number | null {
+  const seg = token.split(".")[1];
+  if (!seg) return null;
+  try {
+    const padded = seg.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(seg.length / 4) * 4, "=");
+    const payload = JSON.parse(Buffer.from(padded, "base64").toString("utf8")) as { exp?: unknown };
+    return typeof payload.exp === "number" && Number.isFinite(payload.exp) && payload.exp > 0
+      ? payload.exp * 1000
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Host-side bounded keepalive for shared rotating-token drives (`guangya` / `tianyi`).
+ * Viewers/TVs are read-only consumers and cannot safely burn single-use refresh tokens,
+ * so the host refreshes expiring access tokens proactively, persists the bumped
+ * `credentialEpoch` (preserving `deviceId`), wakes Sync immediately, and freezes only
+ * on authoritative auth failures so Web and TV report identical login health.
+ */
+export async function keepaliveRotatingDriveTokens(
+  accountId: string = DEFAULT_ACCOUNT_ID,
+  opts?: {
+    force?: boolean;
+    nowMs?: number;
+    repository?: WorkflowRepository;
+    probe?: (
+      drive: ConnectedStorage,
+      credential: TokenCredential | null,
+      onCredentialRefresh: (creds: unknown) => Promise<void>,
+    ) => Promise<void>;
+    onFreeze?: (storageId: string, reason: string, failedEpoch: number, accountId: string) => Promise<boolean>;
+  },
+): Promise<Array<{ storageId: string; provider: string; outcome: "skipped" | "ok" | "transient" | "frozen" }>> {
+  const nowMs = opts?.nowMs ?? Date.now();
+  const repo = opts?.repository ?? getWorkflowRepository();
+  const managed = managedFor(repo);
+  const partition = managed?.signal;
+  if (partition?.aborted) return [];
+  // Only the active cinema host (or a standalone instance) may rotate shared tokens.
+  if (managed?.attached && managed.role !== "host") return [];
+  const rawModes = await repo.getAccountSetting(accountId, DRIVE_MODES_KEY);
+  const modes = objectValue(rawModes) as DriveModes;
+  const pendingWrites = Array.from(driveRotations.get(repo)?.values() ?? []);
+  const drives = await repo.listConnectedStorages(accountId);
+  const retried = new Map<string, boolean>();
+  for (const entry of pendingWrites) {
+    if (entry.accountId !== accountId || entry.promise) continue;
+    const drive = drives.find(row => row.id === entry.storageId && row.provider === "guangya");
+    if (!drive || entry.partition !== partition || credentialEpoch(drive.payload) !== entry.epoch ||
+        String(objectValue(drive.payload).refreshToken).trim() !== entry.refreshToken) {
+      entry.forget();
+    } else if (entry.retryWrite && entry.unpublished) {
+      // A failed durable write must not wait for another 401 or probe. It
+      // also applies to frozen or local-only logins, without unfreezing them.
+      try { await entry.retryWrite(); retried.set(drive.id, true); }
+      catch { retried.set(drive.id, false); }
+    }
+  }
+  const results: Array<{ storageId: string; provider: string; outcome: "skipped" | "ok" | "transient" | "frozen" }> = [];
+  for (const drive of drives) {
+    if (partition?.aborted) break;
+    if (retried.has(drive.id)) {
+      results.push({ storageId: drive.id, provider: drive.provider, outcome: retried.get(drive.id) ? "ok" : "transient" });
+      continue;
+    }
+    if (drive.status !== "active" || (drive.provider !== "guangya" && drive.provider !== "tianyi")) continue;
+    const driveKey = portableDriveKey(drive.provider, drive.providerUid);
+    if (credentialMode(modes, drive.id, driveKey) === "local_override") {
+      results.push({ storageId: drive.id, provider: drive.provider, outcome: "skipped" });
+      continue;
+    }
+    const { credential } = extractStorageCredential(drive.provider, drive.payload);
+    if (!credential) {
+      results.push({ storageId: drive.id, provider: drive.provider, outcome: "skipped" });
+      continue;
+    }
+    const accessToken = typeof (credential as Record<string, unknown>).accessToken === "string"
+      ? String((credential as Record<string, unknown>).accessToken)
+      : "";
+    const expMs = drive.provider === "guangya" ? parseJwtExpMs(accessToken) : null;
+    const expiringSoon = expMs !== null && expMs - nowMs <= ROTATING_TOKEN_EXPIRY_SKEW_MS;
+    const prevSchedule = rotatingTokenSchedule.get(drive.id);
+    // Allow one proactive refresh per expiring JWT window, then obey nextCheckAt/backoff
+    // so the 10-minute skew window never hammers validateToken every 15s tick.
+    const freshExpiryWindow = expiringSoon && prevSchedule?.lastAttemptedExpMs !== expMs;
+    if (!opts?.force && !freshExpiryWindow && prevSchedule && nowMs < prevSchedule.nextCheckAt) {
+      results.push({ storageId: drive.id, provider: drive.provider, outcome: "skipped" });
+      continue;
+    }
+    const initialEpoch = credentialEpoch(drive.payload);
+    const guard = { expectedEpoch: initialEpoch };
+    const hooks = tokenHooks(accountId, drive.id, drive.provider, guard, repo);
+    try {
+      if (opts?.probe) {
+        await opts.probe(drive, credential, hooks.onCredentialRefresh);
+      } else if (drive.provider === "guangya" && expiringSoon) {
+        const blob = credential as { accessToken?: string; refreshToken?: string; deviceId?: string };
+        await new GuangYaClient({
+          accessToken: blob.accessToken ?? "",
+          refreshToken: blob.refreshToken ?? "",
+          ...(blob.deviceId === undefined ? {} : { deviceId: blob.deviceId }),
+          ...(hooks.rotateGuangYa && { rotate: hooks.rotateGuangYa }),
+        }).refreshAccessToken();
+      } else {
+        await probeStorageConnection(drive.provider, "", drive.rootCid, credential, hooks);
+      }
+      if (partition?.aborted) {
+        results.push({ storageId: drive.id, provider: drive.provider, outcome: "skipped" });
+        continue;
+      }
+      const rotated = guard.expectedEpoch > initialEpoch;
+      let nextExpMs = expMs;
+      if (rotated && drive.provider === "guangya") {
+        const refreshedRow = (await repo.listConnectedStorages(accountId)).find(d => d.id === drive.id);
+        const refreshedCred = refreshedRow && extractStorageCredential(refreshedRow.provider, refreshedRow.payload).credential;
+        const refreshedToken = refreshedCred && typeof (refreshedCred as Record<string, unknown>).accessToken === "string"
+          ? String((refreshedCred as Record<string, unknown>).accessToken)
+          : "";
+        nextExpMs = refreshedToken ? parseJwtExpMs(refreshedToken) : null;
+      }
+      if (expiringSoon && !rotated) {
+        const step = Math.min((prevSchedule?.backoffStep ?? -1) + 1, ROTATING_TOKEN_BACKOFF_MS.length - 1);
+        rotatingTokenSchedule.set(drive.id, {
+          nextCheckAt: clampRotatingRetryAt(nowMs, expMs, ROTATING_TOKEN_BACKOFF_MS[step]!),
+          backoffStep: step,
+          lastAttemptedExpMs: expMs,
+        });
+      } else {
+        const targetAt = nextExpMs !== null
+          ? Math.min(nowMs + ROTATING_TOKEN_KEEPALIVE_INTERVAL_MS, Math.max(nowMs + 60_000, nextExpMs - ROTATING_TOKEN_EXPIRY_SKEW_MS))
+          : nowMs + ROTATING_TOKEN_KEEPALIVE_INTERVAL_MS;
+        rotatingTokenSchedule.set(drive.id, {
+          nextCheckAt: targetAt,
+          backoffStep: 0,
+          lastAttemptedExpMs: rotated ? nextExpMs : expMs,
+        });
+      }
+      results.push({ storageId: drive.id, provider: drive.provider, outcome: "ok" });
+    } catch (error) {
+      if (partition?.aborted) {
+        results.push({ storageId: drive.id, provider: drive.provider, outcome: "skipped" });
+        continue;
+      }
+      const brand = isRegisteredStorageProvider(drive.provider) ? getStorageBrand(drive.provider) : null;
+      if (brand?.isAuthError(error)) {
+        const freezeFn = opts?.onFreeze ?? freezeConnectedStorage;
+        const froze = await freezeFn(drive.id, "网盘登录已失效", guard.expectedEpoch, accountId);
+        if (froze) {
+          rotatingTokenSchedule.delete(drive.id);
+          results.push({ storageId: drive.id, provider: drive.provider, outcome: "frozen" });
+        } else {
+          const step = Math.min((prevSchedule?.backoffStep ?? -1) + 1, ROTATING_TOKEN_BACKOFF_MS.length - 1);
+          rotatingTokenSchedule.set(drive.id, {
+            nextCheckAt: clampRotatingRetryAt(nowMs, expMs, ROTATING_TOKEN_BACKOFF_MS[step]!),
+            backoffStep: step,
+            lastAttemptedExpMs: expMs,
+          });
+          results.push({ storageId: drive.id, provider: drive.provider, outcome: "transient" });
+        }
+      } else {
+        const step = Math.min((prevSchedule?.backoffStep ?? -1) + 1, ROTATING_TOKEN_BACKOFF_MS.length - 1);
+        rotatingTokenSchedule.set(drive.id, {
+          nextCheckAt: clampRotatingRetryAt(nowMs, expMs, ROTATING_TOKEN_BACKOFF_MS[step]!),
+          backoffStep: step,
+          lastAttemptedExpMs: expMs,
+        });
+        results.push({ storageId: drive.id, provider: drive.provider, outcome: "transient" });
+      }
+    }
+  }
+  return results;
 }
 
 function hasUsableStorageCredential(storage: { provider: string; payload: unknown }): boolean {
@@ -2940,7 +4607,8 @@ async function getAccountStorageCredentials(
     if (!drive) {
       return null;
     }
-    const { cookie, credential } = extractStorageCredential(drive.provider, drive.payload);
+    let { cookie, credential } = extractStorageCredential(drive.provider, drive.payload);
+    let epoch = credentialEpoch(drive.payload);
     // No usable credential (no cookie for 115/夸克, no token blob for 光鸭/天翼)
     // → treat as not-connected, exactly like the old empty-cookie guard.
     if (!cookie && !credential) {
@@ -2953,27 +4621,37 @@ async function getAccountStorageCredentials(
     // persisted so subsequent runs skip. Best-effort: a failure leaves the CIDs
     // null and the scoped executor still fails loud (surfaced, not silent).
     const liveMode = process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115";
-    if (liveMode && drive.status === "active" && !(rootCid && moviesCid && tvCid && animeCid)) {
+    if (liveMode && drive.status === "active" && !(rootCid && moviesCid && tvCid && animeCid) &&
+        await canManageCinema(accountId, getWorkflowRepository())) {
+      let latestBlob: TokenCredential | null = null;
+      let provisioned: Awaited<ReturnType<typeof provisionDriveCategoryDirs>> | undefined;
       try {
-        const p = await provisionDriveCategoryDirs(drive.provider, cookie, credential);
-        ({ rootCid, moviesCid, tvCid, animeCid } = p);
-        await getWorkflowRepository().upsertConnectedStorage({
-          id: drive.id,
-          accountId,
-          provider: drive.provider,
-          providerUid: drive.providerUid,
-          label: drive.label,
-          payload: drive.payload,
-          rootCid,
-          moviesCid,
-          tvCid,
-          animeCid,
-          createdAt: drive.createdAt,
-        });
-        console.log(`[media-track] auto-provisioned ${drive.provider} dirs for ${drive.id} (root=${rootCid})`);
-      } catch (error) {
-        console.error(`[media-track] auto-provision failed for ${drive.id}: ${String(error)}`);
+        const hooks = tokenHooks(accountId, drive.id, drive.provider, { expectedEpoch: epoch });
+        provisioned = await provisionDriveCategoryDirs(drive.provider, cookie, credential, async refreshed => {
+          const blob = objectValue(refreshed);
+          if (extractStorageCredential(drive.provider, blob).credential) latestBlob = blob;
+        }, hooks.rotateGuangYa);
+        console.log(`[media-track] auto-provisioned ${drive.provider} dirs`);
+      } catch {
+        console.error(`[media-track] auto-provision failed for ${drive.provider}`);
       }
+      // A refresh token can be consumed before a later directory fails. Persist
+      // the refresh independently of the CIDs, without overwriting a newer pull.
+      const latest = await withMediarySyncAccountLock(accountId, async () => {
+        const repository = getWorkflowRepository();
+        const current = await repository.findConnectedStorageByUid(drive.provider, drive.providerUid);
+        if (current?.id !== drive.id || current.accountId !== accountId) return null;
+        const previous = objectValue(current.payload);
+        const rotated = latestBlob !== null && credentialEpoch(previous) === epoch;
+        const payload = rotated ? refreshedTokenPayload(drive.provider, latestBlob!, previous) : current.payload;
+        const next = { ...current, ...provisioned, payload };
+        if (rotated || provisioned) await repository.upsertConnectedStorage(next);
+        return next;
+      });
+      if (!latest) return null;
+      ({ rootCid, moviesCid, tvCid, animeCid } = latest);
+      ({ cookie, credential } = extractStorageCredential(drive.provider, latest.payload));
+      epoch = credentialEpoch(latest.payload);
     }
     return {
       id: drive.id,
@@ -2981,6 +4659,7 @@ async function getAccountStorageCredentials(
       status: drive.status,
       cookie,
       credential,
+      epoch,
       rootCid,
       moviesCid,
       tvCid,
@@ -3009,15 +4688,18 @@ async function getAccountStorageCredentials(
 export async function resolveQueueStorage(
   accountId: string,
   explicitConnectedStorageId?: string | null,
+  repository?: WorkflowRepository,
 ): Promise<{ id: string | null; frozen: boolean; unknown: boolean; provider: string | null }> {
   try {
-    const storages = (await getWorkflowRepository().listConnectedStorages(accountId)).filter(
+    const repo = repository ?? getWorkflowRepository();
+    const storages = (await repo.listConnectedStorages(accountId)).filter(
       (storage) => isRegisteredStorageProvider(storage.provider),
     );
-    const order = await getAccountDriveOrder(accountId);
+    const order = await getAccountDriveOrder(accountId, repo);
     const ordered = sortDrivesByOrder(storages, order);
     if (!explicitConnectedStorageId) {
-      const firstActive = ordered.find((s) => s.status !== "frozen");
+      const firstActive = ordered.find((s) => s.status !== "frozen" && hasUsableCredential(s.provider, s.payload))
+        ?? ordered.find((s) => s.status !== "frozen");
       if (firstActive) {
         return { id: firstActive.id, frozen: false, unknown: false, provider: firstActive.provider };
       }
@@ -3041,20 +4723,255 @@ export function frozenDriveMessage(provider: string | null, action: "获取" | "
   return `该网盘已掉线，请重新扫码绑定同一个${label}后再${action}。`;
 }
 
-/** Marks a drive frozen — its cookie died. Called when a worker/probe hits a
- *  Pan115AuthError. Resolves the run/drive's owning connected_storage id. */
-async function freezeConnectedStorage(storageId: string, reason: string): Promise<void> {
-  try {
-    await getWorkflowRepository().setConnectedStorageStatus(
-      storageId,
-      "frozen",
-      reason,
-      new Date().toISOString(),
-    );
-    console.warn(`[media-track] froze connected_storage ${storageId}: ${reason}`);
-  } catch (error) {
-    console.error(`[media-track] failed to freeze ${storageId}: ${String(error)}`);
+/** Resolve the storage refusal first so a connector error never masks a drive issue. */
+export async function checkQueueDiscovery(
+  repo: DiscoveryEligibilityRepository,
+  accountId: string,
+  workspace: Awaited<ReturnType<typeof resolveQueueStorage>>,
+  pinnedStorageId?: string | null,
+  origin: "user" | "patrol" = "user",
+): Promise<{ status: "unsupported"; message: string; code?: DiscoveryEligibilityFailureCode } | null> {
+  if (workspace.unknown) return { status: "unsupported", message: "网盘工作区不可用（未找到或暂时无法访问），请刷新后重试。" };
+  if (workspace.frozen) return { status: "unsupported", code: "drive_unavailable", message: frozenDriveMessage(workspace.provider, "获取") };
+  if (isFakeWorkflowAdapter()) return null;
+  if (!workspace.id && (pinnedStorageId || !hasUsableLegacyEnv115(accountId, await repo.listConnectedStorages(accountId), process.env))) {
+    return { status: "unsupported", code: "drive_unavailable", message: NO_CONNECTED_DRIVE_MESSAGE };
   }
+  const eligibility = await resolveDiscoveryEligibility(repo, accountId, {
+    expectedStorageId: workspace.id,
+    ...(pinnedStorageId && workspace.provider ? { targetStorageProvider: workspace.provider } : {}),
+  });
+  if (eligibility.eligible || (origin === "user" && eligibility.code !== "drive_unavailable" && canUseExaMcp())) return null;
+  return { status: "unsupported", code: eligibility.code, message: eligibility.message };
+}
+
+type LocalReplaceResult = Awaited<ReturnType<typeof queueReplaceRequest<string>>>;
+
+function replacementAdmission(repo: WorkflowRepository): ReplacementAcquisitionGuard {
+  const discovery = buildReplacementDiscoveryGuard(repo);
+  return async work => {
+    const blocked = await discovery(work);
+    if (!blocked.allowed) return blocked;
+    const missing = await acquireLlmPreflightError({ settings: getAccountScopedSettings(work.accountId, repo) });
+    return missing ? { allowed: false, message: missing, code: "llm_not_configured" } : { allowed: true };
+  };
+}
+
+export async function queueReplaceForWork(repo: WorkflowRepository, work: UserMessageScope, options?: {
+  automatic?: boolean; messageId?: string; runLocal?: () => Promise<LocalReplaceResult>;
+  seasonNumber?: number; episodeTags?: readonly string[];
+}) {
+  const runLocal = options?.runLocal ?? (() => queueReplaceRequest({ repository: repo, work, origin: "user",
+    checkAcquisition: replacementAdmission(repo) }));
+  return routeMediarySyncAcquisition({ repo, accountId: work.accountId, storageId: work.drive || null, runLocal,
+    prepare: async () => {
+      const state = (await repo.listTrackedSeasonStates({ accountId: work.accountId, connectedStorageId: work.drive || null }))
+        .find(s => userMessageDrive(s.connectedStorageId) === work.drive && s.title.id === work.titleKey &&
+          (options?.seasonNumber === undefined || options.seasonNumber === s.season.seasonNumber));
+      if (!state) return null;
+      const { title, season } = state;
+      return { op: "replace", target: { mediaType: title.type, tmdbId: title.tmdbId, title: title.title, candidateId: title.id,
+        seasonNumber: season.seasonNumber, ...(options?.episodeTags ? { episodeTags: options.episodeTags } : {}),
+        ...(options?.messageId ? { replaceMessageId: options.messageId } : {}) },
+        ...(options?.automatic ? { automatic: true } : {}) };
+    } });
+}
+
+export async function enqueueMediaryUrgentReplaceRequests(repository: WorkflowRepository) {
+  const discovery = buildReplacementDiscoveryGuard(repository);
+  const checkAcquisition: ReplacementAcquisitionGuard = async work => {
+    const result = await discovery(work);
+    if (!result.allowed) return result;
+    const missing = await acquireLlmPreflightError({ settings: getAccountScopedSettings(work.accountId, repository) });
+    return missing ? { allowed: false, message: missing } : result;
+  };
+  // Wrap the discovery-guarded reservation so the ticket remains held until
+  // the resulting local run ID is durably associated with it.
+  const ticketGuard = async (work: UserMessageScope, runLocal: () => Promise<LocalReplaceResult>): Promise<LocalReplaceResult> => {
+    const heldByPeer = { status: "unsupported", code: "held_by_peer", message: "另一台设备正在处理", workflowRunId: null } as const;
+    if (await isSyncExecutionBlocked(work.accountId)) return heldByPeer;
+    const result = await queueReplaceForWork(repository, work, { automatic: true, runLocal });
+    if (isRemoteAcquisitionReceipt(result)) return heldByPeer;
+    return result.status === "unsupported" ? { ...result, workflowRunId: null } : result;
+  };
+  return enqueueUrgentReplaceRequests({ repository, checkAcquisition, queueWork: ticketGuard });
+}
+
+type RepairTarget = { tmdbId: number; mediaType: MediaType; seasonNumber?: number };
+async function queueRepairLocal(repo: WorkflowRepository, accountId: string, target: RepairTarget, requestId?: string) {
+  const blocked = await checkQueueDiscovery(repo, accountId, await resolveQueueStorage(accountId, undefined, repo));
+  if (blocked) return blocked;
+  const missing = await acquireLlmPreflightError({ settings: getAccountScopedSettings(accountId, repo) });
+  if (missing) return { status: "unsupported" as const, code: "llm_not_configured" as const, message: missing };
+  return queueCopyRepair({ repository: repo, accountId, tmdbId: target.tmdbId, mediaType: target.mediaType,
+    ...(target.seasonNumber !== undefined && { seasonNumber: target.seasonNumber }),
+    ...(requestId && { workflowRunId: "repair_" + requestId }) });
+}
+
+export async function repairTrackedTitle(accountId: string, target: RepairTarget) {
+  const repo = getWorkflowRepository();
+  const state = (await repo.listTrackedSeasonStates(accountId)).find(s => s.title.tmdbId === target.tmdbId &&
+    (s.title.type === "movie") === (target.mediaType === "movie") &&
+    (target.seasonNumber === undefined || s.season.seasonNumber === target.seasonNumber));
+  if (!state) return { status: "not_tracked" as const, workflowRunId: null };
+  const signal = managedFor(repo)?.signal;
+  return routeMediarySyncAcquisition({ accountId, repo,
+    prepare: () => signal?.aborted ? null : ({ op: "repair", targetMode: "auto",
+      target: { ...target, title: state.title.title, candidateId: state.title.id } }),
+    runLocal: async () => {
+      signal?.throwIfAborted();
+      return queueRepairLocal(repo, accountId, target);
+    },
+  });
+}
+
+export async function executeMediarySyncAcquisition(repo: WorkflowRepository, accountId: string,
+  ticket: AcquireTicketPayload,
+  refreshReplica: () => Promise<void | { ok: boolean; message?: string }> = () => runMediarySyncNow(accountId)): Promise<LocalAcquisitionResult> {
+  const isAutoTarget = ticket.op !== "replace" && ticket.targetMode === "auto";
+  const drive = (await repo.listConnectedStorages(accountId)).find(d => portableDriveKey(d.provider, d.providerUid) === ticket.driveKey);
+  const { op, target } = ticket;
+  if (!isAutoTarget && !drive) return { status: "unsupported", message: "影院主机未连接该网盘。" };
+  const scopedStorageId = isAutoTarget ? undefined : drive!.id;
+  const track = (run: () => Promise<LocalAcquisitionResult>) => withTitleIntent(repo, accountId, target, ticket.note, run);
+  switch (op) {
+    case "repair":
+      if (!isAutoTarget) return { status: "unsupported", message: "补齐请求的目标无效。" };
+      return queueRepairLocal(repo, accountId, target, ticket.requestId);
+    case "track_movie":
+    case "track_season": return track(() => queueCandidateTrackingLocal(target.candidateId, scopedStorageId, accountId));
+    case "track_series": return track(() => queueCandidateSeriesLocal(target.candidateId, scopedStorageId, accountId));
+    case "track_remaining": return track(async () => {
+      const { queueRemainingSeasonsLocal } = await import("./library-catalog");
+      return queueRemainingSeasonsLocal(target.tmdbId, scopedStorageId, accountId, target.seasonNumbers);
+    });
+    case "replace": {
+      if (!drive) return { status: "unsupported", message: "影院主机未连接该网盘。" };
+      const states = (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: drive.id })).filter(s =>
+        s.title.tmdbId === target.tmdbId && (s.title.type === "movie") === (target.mediaType === "movie"));
+      const requestedTags = normalizeEpisodeTags(target.episodeTags);
+      const scopedEpisode = target.mediaType !== "movie" && target.seasonNumber !== undefined && !!target.episodeTags?.length;
+      const state = scopedEpisode ? states.find(s => s.season.seasonNumber === target.seasonNumber) : states[0];
+      if (!state) return { status: "unsupported", message: "这部作品尚未在该网盘上追踪。" };
+      if ((target.episodeTags?.length && !requestedTags.length) ||
+          (scopedEpisode && (target.episodeTags!.length !== requestedTags.length ||
+            requestedTags.some(code => !state.episodes.some(e => e.episodeCode === code))))) {
+        return { status: "unsupported", message: "这次请求的季集与当前片库不符，没有派单。" };
+      }
+      const work = { accountId, drive: drive.id, titleKey: state.title.id };
+      const explicitId = target.replaceMessageId?.trim() || undefined;
+      if (explicitId || ticket.note !== undefined || scopedEpisode) {
+        const requestId = ticket.requestId?.trim();
+        const deterministicId = explicitId ?? (requestId ? `msg_order_${requestId}` : undefined);
+        let exact = deterministicId ? await repo.getUserMessage({ accountId, id: deterministicId }) : null;
+        const isDeletedSyncedMsg = async (id: string) => {
+          // The current projection uses a bare ID; also recognize a prefixed tombstone.
+          for (const logicalKey of [msgLogicalKey(id), `msg:${id}`]) {
+            const row = await repo.getSyncStateRecord?.({ accountId, coll: "msg", logicalKey });
+            if (!row) continue;
+            try { if (JSON.parse(row.envelopeJson)?.deleted === true) return true; }
+            catch { /* A malformed state row is not a tombstone. */ }
+          }
+          return false;
+        };
+        const withdrawn = { status: "unsupported", message: "换源说明已撤回。" } as const;
+        if (deterministicId && !exact && await isDeletedSyncedMsg(deterministicId)) return withdrawn;
+        if (explicitId && !exact) {
+          const refreshed = await refreshReplica();
+          if (refreshed?.ok === false) {
+            return { status: "unsupported", message: refreshed.message ?? "同步换源说明失败，请稍后重试。" };
+          }
+          exact = await repo.getUserMessage({ accountId, id: explicitId });
+        }
+        const settleExisting = async (row: NonNullable<typeof exact>): Promise<LocalAcquisitionResult | null> => {
+          if (row.status === "withdrawn") return withdrawn;
+          if (row.drive !== work.drive || row.titleKey !== work.titleKey) {
+            return { status: "unsupported", message: "换源说明不属于该作品或网盘。" };
+          }
+          if (requestedTags.length && target.mediaType !== "movie" &&
+              JSON.stringify(normalizeEpisodeTags(row.episodeTags).sort()) !== JSON.stringify([...requestedTags].sort())) {
+            return { status: "unsupported", message: "留言指定的集数与这次请求不一致，未执行。" };
+          }
+          if (row.status === "done") return { status: "already_completed", workflowRunId: row.runId ?? null };
+          if (row.status === "processing") {
+            const localSnap = row.runId ? await repo.getWorkflowRunSnapshot(row.runId, accountId) : null;
+            const status: string | undefined = localSnap?.workflowRun.status;
+            if (status === "completed" || status === "succeeded") return { status: "already_completed", workflowRunId: row.runId };
+            // A foreign claim is not completion and must not start another run.
+            return { status: "already_running", workflowRunId: row.runId ?? null };
+          }
+          return null;
+        };
+        if (deterministicId && await isDeletedSyncedMsg(deterministicId)) return withdrawn;
+        if (exact) {
+          const existingOutcome = await settleExisting(exact);
+          if (existingOutcome) return existingOutcome;
+        }
+        const now = new Date().toISOString();
+        if (!exact) {
+          const note = ticket.note?.trim().slice(0, 500);
+          if (explicitId && !note) return { status: "unsupported", message: "换源说明尚未同步到位，请稍后重试。" };
+          const body = note || `请为《${state.title.title}》更换更清晰的画质或更稳定的片源版本`;
+          const requestedTagsJson = JSON.stringify(requestedTags);
+          const messages = await repo.listUserMessages(work);
+          if (!messages.some(message => message.status === "pending" && message.body === body &&
+              JSON.stringify(normalizeEpisodeTags(message.episodeTags)) === requestedTagsJson)) {
+            const created = await repo.createUserMessage({ ...work, body, episodeTags: requestedTags, now, ...(deterministicId ? { id: deterministicId } : {}) });
+            const createdOutcome = await settleExisting(created);
+            if (createdOutcome) return createdOutcome;
+          }
+        }
+        await repo.markUserMessagesUrgent({ ...work, now });
+      }
+      return queueReplaceRequest({ repository: repo, work, origin: "user", checkAcquisition: replacementAdmission(repo) });
+    }
+    default: return { status: "unsupported", message: "不支持该获取操作。" };
+  }
+}
+
+export function buildReplacementDiscoveryGuard(repo: WorkflowRepository, origin: "user" | "patrol" = "user"): ReplacementAcquisitionGuard<DiscoveryEligibilityFailureCode> {
+  return async (work) => {
+    const workspace = await resolveQueueStorage(work.accountId, work.drive || null, repo);
+    const blocked = await checkQueueDiscovery(repo, work.accountId, workspace, work.drive, origin);
+    return blocked ? { allowed: false, message: blocked.message, ...(blocked.code ? { code: blocked.code } : {}) } : { allowed: true };
+  };
+}
+
+/** A viewer can manage an independent login, never the host's shared one. */
+export async function freezePlaybackDrive(repo: WorkflowRepository, drive: ConnectedStorage) {
+  const { accountId, id } = drive;
+  const signal = managedFor(repo)?.signal;
+  if (isDemoMode() || drive.status === "frozen" || !hasUsableStorageCredential(drive) || !await canRefreshCinemaDrive(accountId, id, repo)) return;
+  const epoch = credentialEpoch(drive.payload);
+  if (await tryRefreshDriveCredentialFromSyncBeforeFreeze(id, epoch, { repo, accountId }) || signal?.aborted) return;
+  return freezeConnectedStorage(id, "网盘登录已失效", epoch, accountId, repo);
+}
+
+async function freezeConnectedStorage(storageId: string, reason: string, failedEpoch?: number, accountId?: string,
+  repository = getWorkflowRepository()): Promise<boolean> {
+  try {
+    const signal = managedFor(repository)?.signal;
+    const accounts = accountId ? [accountId] : [...new Set([DEFAULT_ACCOUNT_ID, ...(await repository.listAccounts()).map(a => a.id)])];
+    for (const owner of accounts) {
+      const drive = (await repository.listConnectedStorages(owner)).find(row => row.id === storageId);
+      if (!drive) continue;
+      const epoch = failedEpoch ?? credentialEpoch(drive.payload);
+      // Background callers let the next run test a newly pulled credential.
+      // The explicit connection test already pulled and probed its candidate.
+      if (failedEpoch === undefined) await tryRefreshDriveCredentialFromSyncBeforeFreeze(storageId, epoch, { repo: repository, accountId: owner });
+      return await withMediarySyncAccountLock(owner, async () => {
+        const latest = (await repository.listConnectedStorages(owner)).find(row => row.id === storageId);
+        if (!latest || latest.status === "frozen" || credentialEpoch(latest.payload) !== epoch || signal?.aborted) return false;
+        await repository.setConnectedStorageStatus(storageId, "frozen", reason, new Date().toISOString());
+        wakeProgressSync(repository, owner);
+        console.warn("[media-track] 网盘认证失效，已暂停使用。");
+        return true;
+      });
+    }
+  } catch {
+    console.error("[media-track] 无法暂停已失效的网盘。");
+  }
+  return false;
 }
 
 /**
@@ -3072,26 +4989,45 @@ export async function testConnection(
     return { ok: false, status: "frozen", message: "找不到该网盘的凭证。" };
   }
   const brand = getStorageBrand(creds.provider);
-  try {
-    await probeStorageConnection(
-      creds.provider,
-      creds.cookie,
-      creds.rootCid,
-      creds.credential,
-      makeTokenPersister(accountId, creds.id, creds.provider),
-    );
-    await getWorkflowRepository().setConnectedStorageStatus(creds.id, "active", null, null);
-    await resolveCachedDriveSpace(accountId, creds.id, "active", { forceRefresh: true });
-    return { ok: true, status: "active", message: "连接正常。" };
-  } catch (error) {
-    // The brand's own dead-cookie signal → freeze; anything else (network/
-    // transient) is NOT a reason to freeze.
-    if (brand.isAuthError(error)) {
-      await freezeConnectedStorage(creds.id, error instanceof Error ? error.message : String(error));
-      return { ok: false, status: "frozen", message: `网盘登录已失效，请重新绑定同一个${brand.label}。` };
+  let failedEpoch = creds.epoch;
+  let waitingForHost = false;
+  const probe = async (candidate: AccountStorageCredentials, synced = false) => {
+    const attempted = { expectedEpoch: candidate.epoch };
+    try {
+      await probeStorageConnection(candidate.provider, candidate.cookie, candidate.rootCid, candidate.credential,
+        tokenHooks(accountId, candidate.id, candidate.provider, attempted));
+    } finally {
+      // A probe can rotate and test a fresh token itself. Compare the final
+      // attempted epoch, not the initial one, when deciding whether to freeze.
+      failedEpoch = attempted.expectedEpoch;
     }
-    return { ok: false, status: creds.status, message: `连接检测失败：${String(error)}` };
+    await getWorkflowRepository().setConnectedStorageStatus(candidate.id, "active", null, null);
+    await resolveCachedDriveSpace(accountId, candidate.id, "active", { forceRefresh: true });
+    return { ok: true, status: "active" as const, message: synced ? "已通过 Mediary Sync 更新网盘凭证并验证连接正常。" : "连接正常。" };
+  };
+  try { return await probe(creds); }
+  catch (error) {
+    waitingForHost = requiresHostRefresh(error);
+    if (!waitingForHost && !brand.isAuthError(error)) return { ok: false, status: creds.status, message: "连接检测失败，请检查网络后重试。" };
   }
+  // A pulled credential is a candidate, not proof it can authenticate.
+  if (await tryRefreshDriveCredentialFromSyncBeforeFreeze(creds.id, failedEpoch)) {
+    const retryCreds = await getAccountStorageCredentials(accountId, connectedStorageId, { strictId: true });
+    if (retryCreds) {
+      try { return await probe(retryCreds, true); }
+      catch (error) {
+        waitingForHost = requiresHostRefresh(error);
+        if (!waitingForHost && !brand.isAuthError(error)) return { ok: false, status: retryCreds.status, message: "连接检测失败，请检查网络后重试。" };
+      }
+    }
+  }
+  if (waitingForHost) return { ok: false, status: creds.status, message: "正在等待主机刷新光鸭登录，请稍后重试。" };
+  const frozen = await freezeConnectedStorage(creds.id, "网盘登录已失效", failedEpoch, accountId);
+  if (!frozen) {
+    const latest = (await getWorkflowRepository().listConnectedStorages(accountId)).find(row => row.id === creds.id);
+    return { ok: false, status: latest?.status ?? "frozen", message: "未能确认网盘连接，请重试。" };
+  }
+  return { ok: false, status: "frozen", message: `网盘登录已失效，请重新绑定同一个${brand.label}。` };
 }
 
 /** A cheap brand-specific read used to probe whether a drive's cookie is alive.
@@ -3103,8 +5039,9 @@ async function probeStorageConnection(
   credential: TokenCredential | null,
   // Persist a rotated credential if the probe refreshes it mid-flight. Wired by
   // testConnection (an existing drive). Omitted at first-connect (no row yet).
-  onCredentialRefresh?: ((creds: unknown) => Promise<void>) | undefined,
+  hooks?: ReturnType<typeof tokenHooks>,
 ): Promise<void> {
+  const onCredentialRefresh = hooks?.onCredentialRefresh;
   const { Pan115CookieClient, Pan123Client, QuarkCookieClient, TianyiClient } = await import(
     "@media-track/workflow"
   );
@@ -3122,7 +5059,7 @@ async function probeStorageConnection(
       // A 401 during the probe refreshes the token pair; persist it so the DB
       // doesn't keep a stale token that later wrongly freezes the drive. (The
       // client option keeps 光鸭's own onTokensRefreshed vocabulary.)
-      ...(onCredentialRefresh ? { onTokensRefreshed: onCredentialRefresh } : {}),
+      ...(hooks?.rotateGuangYa && { rotate: hooks.rotateGuangYa }),
     }).validateToken();
     return;
   }
@@ -3140,6 +5077,7 @@ async function probeStorageConnection(
     // a dead session that later wrongly freezes the drive. Both renewal steps
     // failing throws TianyiAuthError (caller freezes). rootCid unused.
     await new TianyiClient({
+      manualGet: guardedManualGet,
       sessionKey: blob.sessionKey ?? "",
       ...(blob.sessionSecret === undefined ? {} : { sessionSecret: blob.sessionSecret }),
       accessToken: blob.accessToken ?? "",
@@ -3155,17 +5093,13 @@ async function probeStorageConnection(
     // maxPages:1 守住 cheap-read 契约——验活只需第一页,不为存量大账号全量翻页。
     // 死 token → Pan123Client 抛 Pan123AuthError → registry isAuthError 冻结。
     // onCredentialRefresh 不接(client 无该 option),签名里的参数对 pan123 闲置。
-    await new Pan123Client({ token: blob.token ?? "" }).listFiles("0", { maxPages: 1 });
+    await new Pan123Client({ token: blob.token ?? "", manualGet: guardedManualGet }).listFiles("0", { maxPages: 1 });
     return;
   }
-  if (provider === "quark") {
-    await new QuarkCookieClient({ cookie }).listItems({ directoryId: rootCid ?? "0" });
-    return;
-  }
-  if (provider === "uc") {
-    // Same family client, UC profile. A dead cookie throws the family auth error
-    // (code 31001) → registry isAuthError freezes the drive.
-    await new QuarkCookieClient({ cookie, profile: UC_PROFILE }).listItems({ directoryId: rootCid ?? "0" });
+  if (provider === "quark" || provider === "uc") {
+    // An auth probe needs only the first page; don't crawl a user's entire root.
+    const client = new QuarkCookieClient({ cookie, ...(provider === "uc" ? { profile: UC_PROFILE } : {}) });
+    await client.listItems({ directoryId: rootCid ?? "0", page: 1 });
     return;
   }
   if (provider === "pan115") {
@@ -3187,10 +5121,12 @@ async function probeStorageConnection(
  * Cheap + non-throwing.
  */
 export async function workerHasConfiguredDrive(): Promise<boolean> {
+  const managed = managedFor(repository);
+  if (managed?.attached && !await managed.maySchedule()) return false;
   if ((process.env.MEDIA_TRACK_STORAGE_ADAPTER ?? "fake") !== "115") {
     return true; // fake/dev executor never needs a cookie
   }
-  if ((process.env.PAN115_COOKIE ?? "").trim().length > 0) {
+  if (!managed?.attached && (process.env.PAN115_COOKIE ?? "").trim().length > 0) {
     return true; // legacy env-cookie bootstrap path
   }
   try {
@@ -3202,7 +5138,7 @@ export async function workerHasConfiguredDrive(): Promise<boolean> {
 }
 
 const NO_CONNECTED_DRIVE_MESSAGE =
-  "尚未连接可用网盘，请先在「设置 → 网盘连接」中绑定网盘后再试。";
+  "尚未连接可用网盘，请先在「设置 → 网盘与片源」中绑定网盘后再试。";
 
 function createUnconfiguredStorageExecutor(): StorageExecutor {
   const fail = async (): Promise<never> => {
@@ -3228,12 +5164,31 @@ function createUnconfiguredStorageExecutor(): StorageExecutor {
 async function getWorkerStorageExecutor(
   accountId: string = DEFAULT_ACCOUNT_ID,
   connectedStorageId?: string | null,
+  options?: { strictId?: boolean },
+): Promise<StorageExecutor> {
+  const repo = getWorkflowRepository();
+  const signal = managedFor(repo)?.signal;
+  const storage = await buildWorkerStorageExecutor(accountId, connectedStorageId, options);
+  if (signal?.aborted) throw new Error(CINEMA_MANAGED_MESSAGE);
+  return guardedStorage(storage, repo);
+}
+
+async function buildWorkerStorageExecutor(
+  accountId: string = DEFAULT_ACCOUNT_ID,
+  connectedStorageId?: string | null,
+  options?: { strictId?: boolean },
 ): Promise<StorageExecutor> {
   const adapter = process.env.MEDIA_TRACK_STORAGE_ADAPTER ?? "fake";
   // "115" is the legacy name for "real storage mode"; the actual brand now comes
   // from the resolved drive's provider, so a quark drive works under the same gate.
   if (adapter === "115") {
-    const creds = await getAccountStorageCredentials(accountId, connectedStorageId);
+    if (options?.strictId && !connectedStorageId) {
+      throw new Error("该任务未绑定有效网盘，已拒绝回落到默认网盘");
+    }
+    const creds = await getAccountStorageCredentials(accountId, connectedStorageId, options);
+    if (options?.strictId && !creds) {
+      throw new Error("该任务所属网盘已解绑或不可用，无法执行跨盘操作");
+    }
     if (creds) {
       // Scope writes to THIS drive's own provisioned dirs — not the global env CIDs
       // (which belong to the default account's drive). Dispatch by the drive's
@@ -3251,7 +5206,7 @@ async function getWorkerStorageExecutor(
           credential: creds.credential ?? {},
           scopeCids,
           env: process.env,
-          onCredentialRefresh: makeTokenPersister(accountId, creds.id, creds.provider),
+          ...tokenHooks(accountId, creds.id, creds.provider, { expectedEpoch: creds.epoch }),
         });
       }
       return createExecutorForBrand({
@@ -3266,11 +5221,7 @@ async function getWorkerStorageExecutor(
     // placeholder so outer callers (runScheduledType3, runNextQueuedWorkflow) don't
     // crash on "PAN115_COOKIE is required" or "MEDIA_TRACK_115_WRITE_SCOPE_REQUIRED"
     // when a DB-hydrated pan115.cookie mirror exists without env write-scope CIDs.
-    const hasEnv115Cookie = (process.env.PAN115_COOKIE ?? "").trim().length > 0;
-    const hasEnv115WriteScope =
-      (process.env.MEDIA_TRACK_115_TEST_ROOT_CID ?? "").trim().length > 0 ||
-      (process.env.MEDIA_TRACK_115_WRITE_SCOPE_CIDS ?? "").trim().length > 0;
-    if (hasEnv115Cookie && hasEnv115WriteScope) {
+    if (!managedFor(repository)?.attached && !connectedStorageId && hasUsableLegacyEnv115(accountId, await getWorkflowRepository().listConnectedStorages(accountId), process.env)) {
       return createProtectedPan115CookieStorageExecutorFromEnv({ env: process.env });
     }
     return createUnconfiguredStorageExecutor();
@@ -3292,15 +5243,32 @@ async function getWorkerStorageExecutor(
 async function getWorkerStorageParents(
   accountId: string = DEFAULT_ACCOUNT_ID,
   connectedStorageId?: string | null,
+  options?: { strictId?: boolean },
 ): Promise<{
   tv: string;
   anime: string;
   movies: string;
 }> {
+  if (process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115" && options?.strictId && !connectedStorageId) {
+    throw new Error("该任务未绑定有效网盘，无法安全解析目标目录");
+  }
   const creds =
     process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115"
-      ? await getAccountStorageCredentials(accountId, connectedStorageId)
+      ? await getAccountStorageCredentials(accountId, connectedStorageId, options)
       : null;
+  if (process.env.MEDIA_TRACK_STORAGE_ADAPTER === "115" && options?.strictId) {
+    if (!creds) {
+      throw new Error("该任务所属网盘已解绑或不可用，无法解析目标目录");
+    }
+    if (!creds.moviesCid) {
+      throw new Error("该任务所属网盘尚未完成电影目录初始化，无法安全入库，请先在设置页重新检测网盘目录");
+    }
+    return {
+      tv: creds.tvCid ?? "",
+      anime: creds.animeCid ?? creds.tvCid ?? "",
+      movies: creds.moviesCid,
+    };
+  }
   return {
     tv: creds?.tvCid || storageParentDirectoryId(),
     anime: creds?.animeCid || creds?.tvCid || animeParentDirectoryId(),
@@ -3311,7 +5279,7 @@ async function getWorkerStorageParents(
 /**
  * The V2 acquisition agent is a bare LanguageModel driving the sandbox tool-loop
  * (not the old AgentNodes). The adapter policy forces vercel-ai whenever the live
- * PanSou provider or 115 storage is in use; the fake adapter gets a no-op stub so
+ * connector adapter or 115 storage is in use; the fake adapter gets a no-op stub so
  * dev/demo runs complete without a real model. The preferred subtitle language is
  * passed to each workflow as standing context, not baked into the model instance.
  */
@@ -3325,9 +5293,8 @@ async function getWorkerStorageParents(
  *  DB 只剩 blank-keep 的 key，正是这个形态，不能再让它阻断回落）；②回落分支返回
  *  FREE_LLM_PRESET 且不携带 apiKey —— 残留 key 属于用户自配服务（如 DeepSeek），
  *  绝不能作为 Authorization 头发给 Kilo 免费池第三方（免费池本就无 key 调用）；
- *  ③非回落分支同样防 —— 生效 baseURL/modelId 逐字等于免费预设（isFreeLlmPreset，
- *  「换回免费模型」按钮写库后的形态）时也不携带 apiKey，DB 里的 key 原样保留、
- *  供用户换回自带服务时复用（丢弃只发生在本函数的返回值，不动库）。
+ *  ③Kilo 只接收绑定到该 origin 的已存 key，或同源非免费 env 配置的 key。
+ *  旧模型 ID 迁移只作用于返回值，不动库。
  *  注意 env 层的 createAgentModelFromEnv 维持「三键全空」判定不动 —— env 是运维
  *  显式配置，语义不同。半截配置（baseURL/modelId 只有一边非空）照旧原样返回，
  *  由下游 llmConfigError fail-fast（用户错误不静默变免费池）。Shared by
@@ -3337,10 +5304,25 @@ async function getWorkerStorageParents(
  *  `source` 标记生效值来自哪一层（DB 层参与了任何一项就算 db）：设置页（Task 4）
  *  用它判定免费档（"free-preset"）与「来自环境变量」的呈现，不用再跑一次 predicate。 */
 export async function resolveAgentModelConfig(
-  repository: { getSetting(key: string): Promise<string | null> },
+  repository: ScopedSettingsReader,
+  roleOrEnv: ModelRole | NodeJS.ProcessEnv = "default",
   env: NodeJS.ProcessEnv = process.env,
-): Promise<{ apiKey?: string; baseURL?: string; modelId?: string; source: "db" | "env" | "free-preset" }> {
-  const llm = await getLlmConfig(repository);
+  includeFallback = true,
+): Promise<Readonly<ResolvedAgentModel>> {
+  const role = typeof roleOrEnv === "string" ? roleOrEnv : "default";
+  if (typeof roleOrEnv !== "string") env = roleOrEnv;
+  const cinema = await repository.getCinemaModel?.();
+  const shared = cinema?.shared;
+  const inherited = shared?.mode === "synced_primary" ? {
+    baseURL: shared.baseUrl, modelId: shared.model,
+    ...(shared.apiKey ? { apiKey: shared.apiKey } : {}),
+    ...(shared.headers ? { customHeaders: shared.headers } : {}),
+    source: "synced" as const, ssrfPolicy: Object.freeze({ requireHttps: true, blockPrivateAndLoopback: true }),
+  } : null;
+  if (cinema && !cinema.host) return Object.freeze(inherited ?? { ...FREE_LLM_PRESET, source: "free-preset" as const });
+  const route = await repository.getModelRoute?.(role, includeFallback);
+  if (route) return route;
+  const llm = await readLegacyLlmConfig(repository);
   // env 内部的 modern→legacy 兜底 blank-aware（Copilot r2 B）：出厂 .env.example
   // 带三个空串 AGENT_MODEL_* 键，与有值的 XIAOMI_MIMO_* 并存时空串不能遮蔽
   // legacy 值 —— 否则下面的免费预设回落会把用户的 legacy 服务静默换成 Kilo。
@@ -3348,33 +5330,86 @@ export async function resolveAgentModelConfig(
   // 自 @media-track/workflow 导入，单一谓词，无跨包复制体）。DB→env 的 ??
   // 不动：DB 值 undefined 才看 env 是既有语义（DB 空串已在 getLlmConfig 归一为
   // undefined）。
-  const pickEnvValue = (modern: string | undefined, legacy: string | undefined): string | undefined =>
-    isBlankEnvValue(modern) ? legacy : modern;
-  const apiKey = llm.apiKey ?? pickEnvValue(env.AGENT_MODEL_API_KEY, env.XIAOMI_MIMO_API_KEY);
-  const baseURL = llm.baseURL ?? pickEnvValue(env.AGENT_MODEL_BASE_URL, env.XIAOMI_MIMO_BASE_URL);
-  const modelId = llm.modelId ?? pickEnvValue(env.AGENT_MODEL_ID, env.XIAOMI_MIMO_MODEL_ID);
+  const pickEnvValue = (modern: string | undefined, legacy: string | undefined): string | undefined => {
+    const picked = isBlankEnvValue(modern) ? legacy : modern;
+    return isBlankEnvValue(picked) ? undefined : picked;
+  };
+  const envBaseURL = pickEnvValue(env.AGENT_MODEL_BASE_URL, env.XIAOMI_MIMO_BASE_URL);
+  const envApiKey = resolveAgentModelEnvApiKey(env);
+  const envModelId = pickEnvValue(env.AGENT_MODEL_ID, env.XIAOMI_MIMO_MODEL_ID)?.trim();
+
+  // Ownership-tier isolation: an account-owned `llm_base_url` NEVER borrows the operator's
+  // env key (`AGENT_MODEL_API_KEY` / `XIAOMI_MIMO_API_KEY`); even a global/unscoped DB
+  // `llm_base_url` only borrows an env key at the same normalized service path as `envBaseURL`.
+  const ownBaseURL = repository.getOwnSetting
+    ? (await repository.getOwnSetting(LLM_BASE_URL_SETTING_KEY))?.trim() || undefined
+    : undefined;
+  const canBorrowEnvKey =
+    !ownBaseURL &&
+    (!llm.baseURL || Boolean(envBaseURL && sameLlmEndpoint(llm.baseURL, envBaseURL)));
+
+  const baseURL = llm.baseURL ?? envBaseURL;
+  if ("invalidModel" in llm) return Object.freeze({ source: "db" as const, ...(baseURL ? { baseURL } : {}) });
+  const rawModelId = llm.modelId ?? envModelId;
+  const sourceKey = isBlankEnvValue(env.AGENT_MODEL_ID) ? env.XIAOMI_MIMO_API_KEY : env.AGENT_MODEL_API_KEY;
+  if (!llm.modelId && envModelId && (echoesCredential(envModelId, sourceKey?.trim() ?? "") ||
+      echoesCredential(envModelId, envApiKey?.trim() ?? ""))) {
+    return Object.freeze({ source: "env" as const, ...(baseURL ? { baseURL } : {}) });
+  }
+  const modelId = rawModelId === undefined ? undefined : normalizeKiloModelId(baseURL ?? "", rawModelId);
+  const useKiloEnvKey = !sameLlmOrigin(baseURL, FREE_LLM_PRESET.baseURL) ||
+    (sameLlmOrigin(baseURL, envBaseURL) && !isFreeLlmPreset({
+      baseURL: baseURL ?? "",
+      modelId: modelId ?? "",
+    }));
+  const apiKey = llm.apiKey ?? (canBorrowEnvKey && useKiloEnvKey ? envApiKey : undefined);
   // 出厂回落：只看 baseURL 与 modelId（都比 env 层的「三键全空」宽一档，理由见上）。
   if (isBlankEnvValue(baseURL) && isBlankEnvValue(modelId)) {
     // 不带 apiKey：FREE_LLM_PRESET 本就只有 baseURL/modelId，残留 key 就地丢弃（②）。
-    return { ...FREE_LLM_PRESET, source: "free-preset" };
+    return Object.freeze(inherited ?? { ...FREE_LLM_PRESET, source: "free-preset" as const });
   }
   const source =
     llm.apiKey !== undefined || llm.baseURL !== undefined || llm.modelId !== undefined ? "db" : "env";
-  // 生效配置逐字等于免费池预设（无论值来自 DB 还是 env —— 前者即「换回免费
-  // 模型」按钮写库后的形态：地址+模型名来自预设、key 是 blank-keep 留下的残留）
-  // → 与回落分支同样不携带 apiKey：残留 key 属于用户自带服务（如 DeepSeek），
-  // 不得作为 Authorization 头发给 Kilo 第三方免费池。丢弃只发生在返回值，
-  // DB 里的 key 原样保留，供用户换回自带服务时复用。
-  const presetValued = isFreeLlmPreset({
-    ...(baseURL === undefined ? {} : { baseURL }),
-    ...(modelId === undefined ? {} : { modelId }),
-  });
-  return {
-    ...(apiKey === undefined || presetValued ? {} : { apiKey }),
-    ...(baseURL === undefined ? {} : { baseURL }),
+  // The effective model and key may come from different ownership tiers.
+  // Reject an echo after normalization without changing the selected source.
+  if (modelId && apiKey && echoesCredential(modelId, apiKey)) {
+    return Object.freeze({ source, ...(baseURL ? { baseURL } : {}) });
+  }
+  return Object.freeze({
+    ...(apiKey === undefined ? {} : { apiKey }),
+    ...(baseURL === undefined ? {} : { baseURL: isKiloPresetGateway(baseURL) ? FREE_LLM_PRESET.baseURL : baseURL }),
     ...(modelId === undefined ? {} : { modelId }),
     source,
-  };
+  });
+}
+
+/** GET and successful edits return one consistent model-center projection.
+ * Never send an inherited endpoint or its credential to the browser. */
+export async function withInheritedModel(view: ModelCenterView, settings: ReturnType<typeof getAccountScopedSettings>): Promise<ModelCenterView> {
+  if (view.inheritedUnavailable) return view;
+  // With a saved default the account fields are its display aliases.
+  // Otherwise the account may still own an unmigrated legacy connection.
+  const { getModelRoute: _route, ...scoped } = settings;
+  const inherited = await readModelStatus(resolveAgentModelConfig(view.routing.defaultRef ? {
+    getSetting: settings.getGlobalSetting, ...(settings.getCinemaModel ? { getCinemaModel: settings.getCinemaModel } : {}),
+  } : scoped));
+  if (!inherited || inherited.source === "synced") {
+    return { ...view, inheritedUnavailable: true };
+  }
+  const preset = detectLlmProviderPreset(inherited.baseURL ?? "");
+  const free = preset.noApiKey && isFreeLlmPreset(inherited);
+  // Scope belongs to the effective Cue route even if its ID is unsafe to display.
+  if (inherited.baseURL && !free && view.cueEndpointScope !== "unavailable" && !activeModelRef(view.routing, "cue")) {
+    const scope = await cueEndpointScope(inherited.baseURL);
+    if (scope !== "public") view = { ...view, cueEndpointScope: scope };
+  }
+  if (!inherited.modelId || llmConfigError(inherited) ||
+      sensitiveModelId(inherited.modelId, inherited.baseURL, inherited.apiKey, inherited.customHeaders)) {
+    return { ...view, inheritedUnavailable: true };
+  }
+  return { ...view, inherited: {
+    modelId: inherited.modelId, source: inherited.source, presetId: preset.noApiKey && !free ? "custom" : preset.id,
+  } };
 }
 
 /** Acquire-time LLM pre-check (issue #52)，随出厂免费预设收窄：对**生效配置**
@@ -3400,15 +5435,13 @@ export async function acquireLlmPreflightError(
   if (env.MEDIA_TRACK_AGENT_ADAPTER !== "vercel-ai") {
     return null;
   }
-  const resolved = await resolveAgentModelConfig(settings, env);
+  const resolved = await resolveAgentModelConfig(settings, "acquire", env, false);
   return llmConfigError(resolved);
 }
 
-async function getAgentModel(repository: {
-  getSetting(key: string): Promise<string | null>;
-  getOwnSetting?: (key: string) => Promise<string | null>;
-}): Promise<{
+async function getAgentModel(repository: ScopedSettingsReader): Promise<{
   model: ReturnType<typeof createAgentModelFromEnv>;
+  titleResearch: ReturnType<typeof titleResearchOptions>;
   /** The config that built `model` (baseURL/modelId only — NEVER the apiKey: the
    *  worker only needs it to run isFreeLlmPreset for the free-tier failure copy).
    *  The stub (fake adapter) path carries the resolved values all the same. */
@@ -3422,13 +5455,19 @@ async function getAgentModel(repository: {
   const adapter = env.MEDIA_TRACK_AGENT_ADAPTER === "vercel-ai" ? "vercel-ai" : "fake";
   const preferredLanguage = await getPreferredLanguage(repository);
   const qualityPreference = await getQualityPreference(repository);
-  const selectionPreference = await getSelectionPreference(repository);
+  let selectionPreference = await getSelectionPreference(repository);
+  if (selectionPreference === undefined) {
+    const rawToolsBrain = repository.getOwnSetting
+      ? await repository.getOwnSetting(MUSE_BRAIN_TOOLS_SETTING_KEY)
+      : await repository.getSetting(MUSE_BRAIN_TOOLS_SETTING_KEY);
+    selectionPreference = deriveSelectionHintFromToolsBrain(rawToolsBrain, qualityPreference);
+  }
 
   // Resolve the live model config the SAME way the test action does (shared
   // resolver) — DB-first, then .env, then the shipped free preset
   // (baseURL+modelId 双空回落，key 不参与判定).
-  const resolved = await resolveAgentModelConfig(repository, env);
-  const { apiKey, baseURL, modelId } = resolved;
+  const resolved = await resolveAgentModelConfig(repository, "acquire", env);
+  const { baseURL, modelId } = resolved;
   // Fail-fast pre-check (issue #49): on the live (vercel-ai) path, if baseURL or
   // modelId is missing the run would die on its first model call. With the free
   // preset fallback this only trips on HALF-configured setups (e.g. a baseURL
@@ -3443,21 +5482,18 @@ async function getAgentModel(repository: {
       throw new Error(configError);
     }
   }
-  // Cache per resolved config signature (so a Settings edit takes effect without
-  // a restart AND different accounts' models coexist).
-  const signature = `${adapter}|${baseURL ?? ""}|${modelId ?? ""}|${apiKey ?? ""}`;
-  let model = agentModelCache.get(signature);
-  if (!model) {
-    model = adapter === "vercel-ai" ? createAgentModel(resolved) : createStubAcquisitionModel();
-    agentModelCache.set(signature, model);
-  }
+  const isOwner = resolved.source !== "synced";
+  // A task's first output and fallback budget cannot be cached across runs.
+  const model = adapter === "vercel-ai" ? createAgentModel({
+    ...resolved, ssrfPolicy: { blockPrivateAndLoopback: !isOwner, requireHttps: !isOwner },
+  }) : createStubAcquisitionModel();
   // Deliberately WITHOUT apiKey (see return type): the worker's llmConfig is a
   // display/copy hint (isFreeLlmPreset), not a credential carrier.
   const llmConfig = {
     ...(baseURL === undefined ? {} : { baseURL }),
     ...(modelId === undefined ? {} : { modelId }),
   };
-  return { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference };
+  return { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference, titleResearch: titleResearchOptions(resolved) };
 }
 
 function fakeTransferOutcomes() {
@@ -3523,6 +5559,7 @@ export interface ForeignWorkFinding {
 export interface ForeignWorkReview {
   workflowRunId: string;
   titleName: string;
+  connectedStorageId: string | null;
   findings: ForeignWorkFinding[];
 }
 
@@ -3537,10 +5574,16 @@ export async function getForeignWorkReview(workflowRunId: string): Promise<Forei
     .filter((event) => event.type === "foreign_work_detected")
     .map((event) => event.data as unknown as ForeignWorkFinding)
     .filter((finding) => Array.isArray(finding?.files) && finding.files.length > 0);
-  return { workflowRunId, titleName: snapshot.title.title, findings };
+  return {
+    workflowRunId,
+    titleName: snapshot.title.title,
+    connectedStorageId: snapshot.connectedStorageId ?? null,
+    findings,
+  };
 }
 
 export async function importForeignWorkFiles(input: {
+  workflowRunId: string;
   providerFileIds: string[];
   movieTitle: string;
   year: number;
@@ -3554,13 +5597,45 @@ export async function importForeignWorkFiles(input: {
     // inFlightCount() === 0 (busy:false), then swap mid-move. Ordering the increment before
     // this check closes that gap: if the hold is on here, the swap has not been cleared yet.
     if (isUpdateHoldActive(Date.now())) throw new UpdateInProgressError();
+    const runId = input.workflowRunId.trim();
+    if (!runId) {
+      throw new Error("缺少有效的工作流标识，无法验证待入库文件来源");
+    }
     // Foreign-work UI is free-text title/year only (no TMDB id). Folder stays the
     // legacy `Title (Year)` form on purpose — `importForeignWorkAsMovie` supports
     // `{tmdb-N}` only when a caller passes tmdbId.
     const accountId = await getCurrentAccountId();
-    const parents = await getWorkerStorageParents(accountId);
+    const repository = getWorkflowRepository();
+    const snapshot = await repository.getWorkflowRunSnapshot(runId, accountId);
+    if (!snapshot) {
+      throw new Error("未找到对应的工作流记录或无访问权限");
+    }
+    const allowedIds = new Set<string>();
+    for (const ev of snapshot.workflowRun.auditEvents) {
+      if (ev.type !== "foreign_work_detected") continue;
+      const finding = ev.data as unknown as ForeignWorkFinding;
+      if (!Array.isArray(finding?.files)) continue;
+      for (const f of finding.files) {
+        if (typeof f?.providerFileId === "string") allowedIds.add(f.providerFileId);
+      }
+    }
+    if (input.providerFileIds.some((id) => !allowedIds.has(id))) {
+      throw new Error("提交的文件不属于该任务记录的待确认隔离区");
+    }
+
+    // Strictly derive target drive from server-trusted run metadata (NEVER client-supplied storageId).
+    // In live storage mode, fail closed for ANY run without a recorded `connectedStorageId` instead
+    // of guessing ownership from the current default drive or env CIDs.
+    const targetStorageId = snapshot.connectedStorageId;
+    const isLiveStorage = (process.env.MEDIA_TRACK_STORAGE_ADAPTER ?? "fake") === "115";
+    if (!targetStorageId && isLiveStorage) {
+      throw new Error("该历史任务未记录所属网盘，实时网盘模式下为防跨盘误操作已拒绝入库");
+    }
+
+    const strictOpts = isLiveStorage ? { strictId: true } : undefined;
+    const parents = await getWorkerStorageParents(accountId, targetStorageId, strictOpts);
     return importForeignWorkAsMovie({
-      storage: await getWorkerStorageExecutor(accountId),
+      storage: await getWorkerStorageExecutor(accountId, targetStorageId, strictOpts),
       providerFileIds: input.providerFileIds,
       movieTitle: input.movieTitle,
       year: input.year,
@@ -3588,6 +5663,7 @@ let pan115CookieHydrated = false;
 
 /** DB cookie (newer truth from QR connect) wins over the .env bootstrap. */
 export async function hydratePan115CookieFromDb(): Promise<void> {
+  if (managedFor(repository)?.attached) return;
   if (pan115CookieHydrated) {
     return;
   }
@@ -3735,8 +5811,8 @@ export async function resolveCachedDriveSpace(
     let cached: DriveSpaceCacheEntry | null = null;
     try {
       cached = (await repository.getDriveSpaceCache?.(storageId)) ?? null;
-    } catch (error) {
-      console.warn(`[drive-space] cache read failed for ${storageId}: ${String(error)}`);
+    } catch {
+      console.warn("[drive-space] cache read failed");
     }
 
     const nowMs = Date.now();
@@ -3751,7 +5827,8 @@ export async function resolveCachedDriveSpace(
       return { totalBytes: cached.totalBytes, usedBytes: cached.usedBytes };
     }
 
-    if (status === "frozen" || process.env.MEDIA_TRACK_STORAGE_ADAPTER !== "115") {
+    if (status === "frozen" || process.env.MEDIA_TRACK_STORAGE_ADAPTER !== "115" ||
+        (!options?.forceRefresh && await isMediarySyncFollower(accountId))) {
       return cached ? { totalBytes: cached.totalBytes, usedBytes: cached.usedBytes } : null;
     }
 
@@ -3777,7 +5854,7 @@ export async function resolveCachedDriveSpace(
               credential: credential ?? {},
               scopeCids,
               env: process.env,
-              onCredentialRefresh: makeTokenPersister(accountId, drive.id, drive.provider),
+              ...tokenHooks(accountId, drive.id, drive.provider, { expectedEpoch: credentialEpoch(drive.payload) }),
             })
           : createExecutorForBrand({
               provider: drive.provider,
@@ -3798,8 +5875,8 @@ export async function resolveCachedDriveSpace(
         });
         return fresh;
       }
-    } catch (error) {
-      console.warn(`[drive-space] probe failed for ${storageId}, falling back to cached value: ${String(error)}`);
+    } catch {
+      console.warn("[drive-space] probe failed, falling back to cached value");
     }
 
     return cached ? { totalBytes: cached.totalBytes, usedBytes: cached.usedBytes } : null;
@@ -3823,15 +5900,46 @@ export class StorageOwnedByOtherAccountError extends Error {
 /** A same-account re-login is the re-bind a 掉线 card asks for (「重新绑定即恢复」): store the
  *  fresh credential and bring the drive back. The upsert deliberately keeps the status,
  *  so the unfreeze is explicit here; until it runs, patrol and acquisition skip the drive. */
+// Only a completed brand login reaches this path. Background token rotation
+// stays on the ordinary update API and can never create an independent login.
+async function storeDriveLogin(repo: WorkflowRepository, row: Parameters<WorkflowRepository["upsertConnectedStorage"]>[0]) {
+  const service = managedFor(repo);
+  if (service?.attached) return service.registerLogin(row);
+  return repo.upsertConnectedStorage(row);
+}
+
+// An explicit relogin is never an insert. Viewers must supply the exact
+// locally authorized drive even if they have another login of that brand.
+async function checkDriveLoginTarget(repo: WorkflowRepository, accountId: string,
+  existing: { id: string; providerUid: string } | null | undefined, expected: string | undefined) {
+  if (expected !== undefined && (!existing || expected !== settingsDriveId(existing.id, existing.providerUid))) {
+    throw new DriveLoginMismatch();
+  }
+  const allowed = expected === undefined
+    ? await canManageCinema(accountId, repo)
+    : await canRefreshCinemaDrive(accountId, existing!.id, repo);
+  if (!allowed) throw new Error(CINEMA_MANAGED_MESSAGE);
+}
+
 async function refreshConnectedStorage(
   repository: ReturnType<typeof getWorkflowRepository>,
   existing: { id: string; status: "active" | "frozen" },
   row: Parameters<ReturnType<typeof getWorkflowRepository>["upsertConnectedStorage"]>[0],
 ): Promise<void> {
-  await repository.upsertConnectedStorage(row);
-  if (existing.status === "frozen") {
-    await repository.setConnectedStorageStatus(existing.id, "active", null, null);
-  }
+  await withMediarySyncAccountLock(row.accountId, async () => {
+    const latest = await repository.findConnectedStorageByUid(row.provider, row.providerUid);
+    if (latest && latest.accountId !== row.accountId) throw new StorageOwnedByOtherAccountError();
+    if (!latest || latest.id !== existing.id) throw new DriveLoginMismatch();
+    if (!await canRefreshCinemaDrive(row.accountId, latest.id, repository)) throw new Error(CINEMA_MANAGED_MESSAGE);
+    const payload = objectValue(row.payload);
+    await storeDriveLogin(repository, { ...row, id: latest.id,
+      rootCid: latest.rootCid, moviesCid: latest.moviesCid, tvCid: latest.tvCid, animeCid: latest.animeCid,
+      payload: { ...payload, meta: { ...objectValue(payload.meta), credentialEpoch: credentialEpoch(latest?.payload, 0) + 1 } },
+    });
+    if (latest.status === "frozen") {
+      await repository.setConnectedStorageStatus(latest.id, "active", null, null);
+    }
+  });
 }
 
 /**
@@ -3855,6 +5963,7 @@ async function refreshConnectedStorage(
  *   cookie shape) and keep their own binds.
  */
 async function bindTokenConnectedStorage(input: {
+  expected?: string | undefined;
   provider: string;
   providerUid: string;
   credentialBlob: Record<string, unknown>;
@@ -3875,7 +5984,8 @@ async function bindTokenConnectedStorage(input: {
   if (decision.action === "reject") {
     throw new StorageOwnedByOtherAccountError();
   }
-  const payload = { ...credentialBlob, meta };
+  await checkDriveLoginTarget(repository, accountId, existing, input.expected);
+  const payload = { ...credentialBlob, meta: { ...meta, credentialEpoch: credentialEpoch(existing?.payload, 0) + 1 } };
   if (decision.action === "refresh" && existing) {
     // Same account re-login → refresh the credential blob, keep the resolved CIDs.
     await refreshConnectedStorage(repository, existing, {
@@ -3901,19 +6011,23 @@ async function bindTokenConnectedStorage(input: {
     tvCid: null,
     animeCid: null,
   };
+  let latestBlob: Record<string, unknown> = payload;
   try {
-    cids = await provisionDriveCategoryDirs(provider, "", credentialBlob);
-  } catch (error) {
-    console.error(`[media-track] ${provider} directory provision failed (will store without CIDs): ${String(error)}`);
+    cids = await provisionDriveCategoryDirs(provider, "", credentialBlob, async refreshed => {
+      const blob = objectValue(refreshed);
+      if (extractStorageCredential(provider, blob).credential) latestBlob = refreshedTokenPayload(provider, blob, latestBlob);
+    });
+  } catch {
+    console.error(`[media-track] ${provider} directory provision failed (will store without CIDs)`);
   }
   const idSuffix = providerUid.replace(/[^A-Za-z0-9]/g, "").slice(0, 48);
-  await repository.upsertConnectedStorage({
-    id: `cs_${provider}_${idSuffix}`,
+  await storeDriveLogin(repository, {
+    id: await driveStorageIdForBinding(repository, accountId, provider, providerUid, `cs_${provider}_${idSuffix}`),
     accountId,
     provider,
     providerUid,
     label: null,
-    payload,
+    payload: latestBlob,
     rootCid: cids.rootCid,
     moviesCid: cids.moviesCid,
     tvCid: cids.tvCid,
@@ -3932,6 +6046,7 @@ async function bindTokenConnectedStorage(input: {
  * - insert: new connection → provision Movies/TV/Anime (or honor env CIDs) + store.
  */
 async function bindPan115ConnectedStorage(input: {
+  expected?: string | undefined;
   accountId: string;
   cookie: string;
   userName: string;
@@ -3949,9 +6064,10 @@ async function bindPan115ConnectedStorage(input: {
   if (decision.action === "reject") {
     throw new StorageOwnedByOtherAccountError();
   }
+  await checkDriveLoginTarget(repository, input.accountId, existing, input.expected);
   const payload = {
     cookie: input.cookie,
-    meta: { userName: input.userName, app: input.app, connectedAt: new Date().toISOString() },
+    meta: { userName: input.userName, app: input.app, connectedAt: new Date().toISOString(), credentialEpoch: credentialEpoch(existing?.payload, 0) + 1 },
   };
   if (decision.action === "refresh" && existing) {
     // Keep the already-resolved directory CIDs; only refresh the cookie.
@@ -3993,7 +6109,7 @@ async function bindPan115ConnectedStorage(input: {
           // listChildDirectories = single-level, root-safe (find-or-create reads
           // the account root's children; recursive listSubdirectories is guarded).
           listChildDirs: (parentId: string) => executor.listChildDirectories(parentId),
-          createDirectory: (dir) => executor.createDirectory(dir),
+          createDirectory: (dir) => guardedStorage(executor, repository).createDirectory(dir),
         },
       });
       cids = {
@@ -4002,12 +6118,12 @@ async function bindPan115ConnectedStorage(input: {
         tvCid: provisioned.tvCid,
         animeCid: provisioned.animeCid,
       };
-    } catch (error) {
-      console.error(`[media-track] 115 directory provision failed (will use env fallback): ${String(error)}`);
+    } catch {
+      console.error("[media-track] 115 directory provision failed (will use env fallback)");
     }
   }
-  await repository.upsertConnectedStorage({
-    id: `cs_${providerUid}`,
+  await storeDriveLogin(repository, {
+    id: await driveStorageIdForBinding(repository, input.accountId, "pan115", providerUid, `cs_${providerUid}`),
     accountId: input.accountId,
     provider: "pan115",
     providerUid,
@@ -4022,20 +6138,21 @@ async function bindPan115ConnectedStorage(input: {
 }
 
 export async function completePan115QrLogin(input: {
+  expected?: string | undefined;
   session: { uid: string; time: number; sign: string; qrcodeContent: string };
   app?: string;
 }): Promise<{ userName: string; app: string }> {
+  const accountId = await requireAuthenticatedAccountId();
   const { Pan115QrLoginClient, PAN115_QR_LOGIN_APPS } = await import("@media-track/workflow");
   const app = (PAN115_QR_LOGIN_APPS as readonly string[]).includes(input.app ?? "")
     ? (input.app as (typeof PAN115_QR_LOGIN_APPS)[number])
     : "alipaymini";
   const client = new Pan115QrLoginClient();
   const result = await client.exchangeCookie(input.session, app);
-  const accountId = await requireAuthenticatedAccountId();
   // Bind to the current account's connected_storage first — this throws on an
   // ownership conflict BEFORE we touch any global state.
   await bindPan115ConnectedStorage({
-    accountId,
+    accountId, expected: input.expected,
     cookie: result.cookie,
     userName: result.userName,
     app: result.app,
@@ -4044,7 +6161,7 @@ export async function completePan115QrLogin(input: {
   // Back-compat: single-user (default account) still mirrors the cookie into the
   // global setting + env so the legacy env path keeps working. Multi-user accounts
   // do NOT pollute the shared global cookie.
-  if (accountId === DEFAULT_ACCOUNT_ID) {
+  if (accountId === DEFAULT_ACCOUNT_ID && !managedFor(repository)?.attached && await canManageCinema(accountId, repository)) {
     await repository.setSetting(PAN115_COOKIE_KEY, result.cookie);
     await repository.setSetting(
       PAN115_META_KEY,
@@ -4068,15 +6185,15 @@ export async function completePan115QrLogin(input: {
  * ownership (same uid can't belong to two accounts) and provisions the
  * media-track/{Movies,TV,Anime} tree on a genuinely new connection (best-effort).
  */
-export async function connectQuarkCookie(rawCookie: string): Promise<{ providerUid: string }> {
-  return connectCloudFamilyCookie(rawCookie, "quark");
+export async function connectQuarkCookie(rawCookie: string, expected?: string): Promise<{ providerUid: string }> {
+  return connectCloudFamilyCookie(rawCookie, "quark", expected);
 }
 
 /** Settings "添加网盘 → UC网盘". Same family protocol as 夸克 — one implementation,
  *  driven by the brand registry (label + provisioning root), so a future family
  *  member needs no new connect path. */
-export async function connectUcCookie(rawCookie: string): Promise<{ providerUid: string }> {
-  return connectCloudFamilyCookie(rawCookie, "uc");
+export async function connectUcCookie(rawCookie: string, expected?: string): Promise<{ providerUid: string }> {
+  return connectCloudFamilyCookie(rawCookie, "uc", expected);
 }
 
 /** Bind a pasted cookie for a 阿里云盘族 brand (夸克 / UC). Enforces instance-wide
@@ -4085,7 +6202,9 @@ export async function connectUcCookie(rawCookie: string): Promise<{ providerUid:
 async function connectCloudFamilyCookie(
   rawCookie: string,
   provider: "quark" | "uc",
+  expected?: string,
 ): Promise<{ providerUid: string }> {
+  const accountId = await requireAuthenticatedAccountId();
   const label = getStorageBrand(provider).label;
   const cookie = rawCookie.trim();
   if (!cookie) {
@@ -4098,13 +6217,13 @@ async function connectCloudFamilyCookie(
       `无法从该 cookie 解析${label}账号（需包含 __uid 或 __kps）；请从浏览器 Network 请求头复制完整 Cookie（Copy as cURL 最省事）。`,
     );
   }
-  const accountId = await requireAuthenticatedAccountId();
   const repository = getWorkflowRepository();
   const existing = await repository.findConnectedStorageByUid(provider, providerUid);
   const decision = resolveStorageBinding({ provider, providerUid, accountId, existing });
   if (decision.action === "reject") {
     throw new StorageOwnedByOtherAccountError();
   }
+  await checkDriveLoginTarget(repository, accountId, existing, expected);
   // Live-check BEFORE bind (parity with 123/天翼/光鸭): dead/revoked cookie must
   // not land in connected_storages. Always probe the account root ("0"), not
   // existing.rootCid (that is the mediary category tree — user may have deleted
@@ -4117,7 +6236,7 @@ async function connectCloudFamilyCookie(
       { cause: error },
     );
   }
-  const payload = { cookie, meta: { connectedAt: new Date().toISOString() } };
+  const payload = { cookie, meta: { connectedAt: new Date().toISOString(), credentialEpoch: credentialEpoch(existing?.payload, 0) + 1 } };
   if (decision.action === "refresh" && existing) {
     // Same account re-bind → refresh the cookie, keep the resolved CIDs.
     await refreshConnectedStorage(repository, existing, {
@@ -4151,15 +6270,15 @@ async function connectCloudFamilyCookie(
       ...customDirNamesFromEnv(process.env),
       storage: {
         listChildDirs: (parentId: string) => executor.listChildDirectories(parentId),
-        createDirectory: (dir) => executor.createDirectory(dir),
+        createDirectory: (dir) => guardedStorage(executor, repository).createDirectory(dir),
       },
     });
-  } catch (error) {
-    console.error(`[media-track] ${label} directory provision failed (will store without CIDs): ${String(error)}`);
+  } catch {
+    console.error(`[media-track] ${label} directory provision failed (will store without CIDs)`);
   }
   const idSuffix = providerUid.replace(/[^A-Za-z0-9]/g, "").slice(0, 48);
-  await repository.upsertConnectedStorage({
-    id: `cs_${provider}_${idSuffix}`,
+  await storeDriveLogin(repository, {
+    id: await driveStorageIdForBinding(repository, accountId, provider, providerUid, `cs_${provider}_${idSuffix}`),
     accountId,
     provider,
     providerUid,
@@ -4179,14 +6298,14 @@ async function connectCloudFamilyCookie(
  * 相同**的绑定/provision(connectQuarkCookie 即那条核心,接收 cookie 串)。最终凭证
  * 有效性由用户真机扫码确认;兑换失败时设置页折叠的 cookie 粘贴是回退。
  */
-export async function completeQuarkQrLogin(serviceTicket: string): Promise<{ providerUid: string }> {
-  return completeCloudFamilyQrLogin(serviceTicket, "quark");
+export async function completeQuarkQrLogin(serviceTicket: string, expected?: string): Promise<{ providerUid: string }> {
+  return completeCloudFamilyQrLogin(serviceTicket, "quark", expected);
 }
 
 /** Settings "添加网盘 → UC网盘": finish a UC QR scan. Same family CAS flow as 夸克 —
  *  only the QR profile differs, so the whole exchange+bind path is shared. */
-export async function completeUcQrLogin(serviceTicket: string): Promise<{ providerUid: string }> {
-  return completeCloudFamilyQrLogin(serviceTicket, "uc");
+export async function completeUcQrLogin(serviceTicket: string, expected?: string): Promise<{ providerUid: string }> {
+  return completeCloudFamilyQrLogin(serviceTicket, "uc", expected);
 }
 
 /** Redeem a CAS service_ticket into a drive cookie and bind it, for a 阿里云盘族
@@ -4195,11 +6314,13 @@ export async function completeUcQrLogin(serviceTicket: string): Promise<{ provid
 async function completeCloudFamilyQrLogin(
   serviceTicket: string,
   provider: "quark" | "uc",
+  expected?: string,
 ): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
   const { QuarkQrLoginClient, QUARK_QR_PROFILE, UC_QR_PROFILE } = await import("@media-track/workflow");
   const profile = provider === "uc" ? UC_QR_PROFILE : QUARK_QR_PROFILE;
   const { cookie } = await new QuarkQrLoginClient({ profile }).exchangeCookie(serviceTicket);
-  return provider === "uc" ? connectUcCookie(cookie) : connectQuarkCookie(cookie);
+  return connectCloudFamilyCookie(cookie, provider, expected);
 }
 
 /**
@@ -4208,7 +6329,8 @@ async function completeCloudFamilyQrLogin(
  * 而非 listItems。validateToken() 返回 sub 作为 providerUid(键 UNIQUE(provider,uid));
  * token 失效会抛 GuangYaAuthError → 报错返回。绑定/provision/refresh 全镜像夸克路径。
  */
-export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: string): Promise<{ providerUid: string }> {
+export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: string, expected?: string): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
   const accessToken = rawAccessToken.trim();
   const refreshToken = rawRefreshToken.trim();
   if (!accessToken || !refreshToken) {
@@ -4219,7 +6341,12 @@ export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: st
   // constant across runs, so 光鸭's risk control sees one device, not many.
   const deviceId = generateGuangYaDeviceId();
   // validateToken() confirms the pair is live AND yields the authoritative sub.
-  const client = new GuangYaClient({ accessToken, refreshToken, deviceId });
+  let currentAccessToken = accessToken;
+  let currentRefreshToken = refreshToken;
+  const client = new GuangYaClient({ accessToken, refreshToken, deviceId, onTokensRefreshed: (tokens) => {
+    currentAccessToken = tokens.accessToken;
+    currentRefreshToken = tokens.refreshToken;
+  } });
   let providerUid: string;
   try {
     providerUid = await client.validateToken();
@@ -4235,9 +6362,10 @@ export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: st
   const existing = await getWorkflowRepository().findConnectedStorageByUid("guangya", providerUid);
   const pinnedDeviceId = (existing?.payload as { deviceId?: string } | null)?.deviceId ?? deviceId;
   return bindTokenConnectedStorage({
+    expected,
     provider: "guangya",
     providerUid,
-    credentialBlob: { accessToken, refreshToken, deviceId: pinnedDeviceId },
+    credentialBlob: { accessToken: currentAccessToken, refreshToken: currentRefreshToken, deviceId: pinnedDeviceId },
     meta: { connectedAt: new Date().toISOString() },
     existing, // reuse the row we just fetched for deviceId-pinning (no double lookup)
   });
@@ -4250,27 +6378,29 @@ export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: st
  * - providerUid = session.loginName(键 UNIQUE(provider, provider_uid))。空 loginName
  *   = 换 session 没拿到账号标识,直接报错(否则空串当 uid 绑定,后续无法区分账号)。
  * ⚠️ 持久身份 loginName 落在 payload.meta.loginName(不放顶层):会话续期时
- *   makeTokenPersister 用 client 回传的凭证 blob + 保留的 meta 覆盖 payload,顶层
- *   loginName 会被冲掉,只有 meta 里的才持久(见 T6 契约注释 makeTokenPersister)。
- *   顶层只放会轮换的凭证(sessionKey/accessToken/refreshToken/familySessionKey)。
+ *   tokenHooks 用 client 回传的凭证 blob + 保留的 meta 覆盖 payload,顶层
+ *   loginName 会被冲掉,只有 meta 里的才持久(见 T6 契约注释 tokenHooks)。
+ *   顶层放会轮换的凭证(sessionKey/accessToken/refreshToken/familySessionKey)和可选的 SSON。
  */
-async function bindTianyiConnectedStorage(session: TianyiSession): Promise<{ providerUid: string }> {
+async function bindTianyiConnectedStorage(session: TianyiSession, sson?: string, expected?: string): Promise<{ providerUid: string }> {
   const providerUid = parseTianyiUid(session.loginName);
   if (!providerUid) {
     throw new Error("无法确定天翼云盘账号(登录返回的 loginName 为空);请重新扫码或粘贴 SSON 后重试。");
   }
   // The rotating credential blob (what the client/provision consume + what session
   // renewal replaces). loginName is durable identity → it lives ONLY under
-  // payload.meta, never top-level (T6 contract: makeTokenPersister overwrites the
+  // payload.meta, never top-level (T6 contract: tokenHooks overwrites the
   // top-level blob on every renewal). familySessionKey rides along only when present.
   const credentialBlob: Record<string, unknown> = {
     sessionKey: session.sessionKey,
     ...(session.sessionSecret ? { sessionSecret: session.sessionSecret } : {}),
     accessToken: session.accessToken,
     refreshToken: session.refreshToken,
+    ...(sson ? { sson } : {}),
     ...(session.familySessionKey ? { familySessionKey: session.familySessionKey } : {}),
   };
   return bindTokenConnectedStorage({
+    expected,
     provider: "tianyi",
     providerUid,
     credentialBlob,
@@ -4288,7 +6418,9 @@ async function bindTianyiConnectedStorage(session: TianyiSession): Promise<{ pro
 export async function completeTianyiQrLogin(
   session: TianyiQrSession,
   redirectUrl: string,
+  expected?: string,
 ): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
   const { TianyiQrLoginClient } = await import("@media-track/workflow");
   // Wrap ONLY the exchange: a raw transport error (TIANYI_QR_HTTP_FAILED / timeout)
   // becomes an actionable branded message. bind() stays OUTSIDE the try so its
@@ -4299,14 +6431,15 @@ export async function completeTianyiQrLogin(
   } catch (error) {
     throw new Error(`无法完成天翼扫码登录（请重新扫码）：${error instanceof Error ? error.message : String(error)}`);
   }
-  return bindTianyiConnectedStorage(tianyiSession);
+  return bindTianyiConnectedStorage(tianyiSession, undefined, expected);
 }
 
 /**
  * 天翼 SSON 兜底:粘贴 SSON cookie(扫码不便时的回退),loginBySson 走
  * unifyLoginForPC 重定向换全套 session,再绑定。SSON 为空直接报错(不触网)。
  */
-export async function connectTianyiSson(sson: string): Promise<{ providerUid: string }> {
+export async function connectTianyiSson(sson: string, expected?: string): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
   const trimmed = sson.trim();
   if (!trimmed) {
     throw new Error("请粘贴天翼 SSON cookie。");
@@ -4323,7 +6456,7 @@ export async function connectTianyiSson(sson: string): Promise<{ providerUid: st
       `无法用该 SSON 登录天翼云盘（请确认 cookie 完整且未过期）：${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  return bindTianyiConnectedStorage(session);
+  return bindTianyiConnectedStorage(session, trimmed, expected);
 }
 
 /**
@@ -4334,10 +6467,11 @@ export async function connectTianyiSson(sson: string): Promise<{ providerUid: st
  * - 纯 token 模型:v1 无凭证轮换(makeTokenPersister 对 pan123 永不触发),credential
  *   blob 只有 {token};durable 元数据照约定放 payload.meta。
  */
-async function bindPan123ConnectedStorage(rawToken: string): Promise<{ providerUid: string }> {
+async function bindPan123ConnectedStorage(rawToken: string, expected?: string): Promise<{ providerUid: string }> {
   const token = rawToken.trim();
   const providerUid = parsePan123UidOrThrow(token);
   return bindTokenConnectedStorage({
+    expected,
     provider: "pan123",
     providerUid,
     credentialBlob: { token },
@@ -4362,7 +6496,8 @@ function parsePan123UidOrThrow(token: string): string {
  * 垃圾 token,再 probe 一次验活,防扫码流程异常拿到坏 token 入库。导出供 QR confirm
  * API 路由(T8)调用。
  */
-export async function completePan123QrLogin(token: string): Promise<{ providerUid: string }> {
+export async function completePan123QrLogin(token: string, expected?: string): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
   const trimmed = token.trim();
   if (!trimmed) {
     throw new Error("扫码登录未返回 token，请重新扫码。");
@@ -4377,14 +6512,15 @@ export async function completePan123QrLogin(token: string): Promise<{ providerUi
       `无法用该扫码 token 连接 123网盘（请重新扫码）：${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  return bindPan123ConnectedStorage(trimmed);
+  return bindPan123ConnectedStorage(trimmed, expected);
 }
 
 /**
  * 123 粘 token 兜底:用户从浏览器 localStorage/抓包粘贴 90 天 token(扫码不便时的回退)。
  * 空/解不出 uid 直接报错(不触网);probe 验活后绑定。
  */
-export async function connectPan123Token(rawToken: string): Promise<{ providerUid: string }> {
+export async function connectPan123Token(rawToken: string, expected?: string): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
   const trimmed = rawToken.trim();
   if (!trimmed) {
     throw new Error("请粘贴 123网盘登录 token。");
@@ -4397,5 +6533,5 @@ export async function connectPan123Token(rawToken: string): Promise<{ providerUi
       `无法用该 token 连接 123网盘（请确认 token 完整且未过期）：${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  return bindPan123ConnectedStorage(trimmed);
+  return bindPan123ConnectedStorage(trimmed, expected);
 }

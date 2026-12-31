@@ -1,7 +1,8 @@
 import type { AgentMemoryStore } from "../agent-memory.js";
 import type { LanguageModel } from "ai";
 import type { MediaTitle } from "../domain.js";
-import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "../ports.js";
+import type { AcquisitionDriveContext, MetadataProvider, ResourceProvider, StorageExecutor } from "../ports.js";
+import type { VerifiedMediaContext } from "../connector-protocol.js";
 import {
   bridgeV2WorkflowToResult,
   type BridgedV2Result,
@@ -11,6 +12,7 @@ import {
 import type { DeadLinkStore } from "./dead-links.js";
 import type { JevJudge } from "../jev-judge.js";
 import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
+import type { SubtitleProviderConfig } from "../multi-subtitle-provider.js";
 import { runAcquisitionV2Workflow, type RunAcquisitionV2WorkflowRequest } from "./workflow-v2.js";
 import { getQualityGuidance, getSearchRecipe, searchProfile } from "./search-profile.js";
 import { cleanSelectionPreferenceForPrompt } from "../selection-preference.js";
@@ -34,6 +36,8 @@ export interface RunTvAcquisitionV2Request {
   /** Library category parent (Movies/TV/Anime), chosen by title.type upstream. */
   categoryParentId: string;
   resourceProvider: ResourceProvider;
+  mediaContext?: VerifiedMediaContext;
+  metadataProvider?: MetadataProvider;
   storage: StorageExecutor;
   model: LanguageModel;
   workflowRunId: string;
@@ -51,11 +55,14 @@ export interface RunTvAcquisitionV2Request {
   storageProvider?: string;
   /** assrt token (Settings → 字幕来源). Undefined = 字幕流程不触发。 */
   assrtToken?: string;
+  /** Multi-source subtitle config (assrt.net + SubDL). */
+  subtitleConfig?: SubtitleProviderConfig;
   /** Local persistent-volume subtitle landing port (shared across all 6 drives). */
   localSubtitlePort?: LocalSubtitleLandingPort;
   /** Optional Jev candidate prefilter (Settings); resolved per account by the worker. */
   jevJudge?: JevJudge;
   deadLinkStore?: DeadLinkStore;
+  repairBlocked?: ReadonlySet<string>;
   /** Agent memory (see orchestrator.memory). */
   memory?: { store: AgentMemoryStore; accountId: string; drive?: string };
   /** A replace_request run (see orchestrator.userRequest). */
@@ -95,6 +102,9 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
   const qualityGuidance = getQualityGuidance(profile, request.qualityPreference);
   const v2 = await runAcquisitionV2Workflow({
     provider: request.resourceProvider,
+    mediaType: request.title.type === "anime" ? "anime" : "tv",
+    ...(request.mediaContext ? { mediaContext: request.mediaContext } : {}),
+    ...(request.metadataProvider ? { metadataProvider: request.metadataProvider } : {}),
     executor: request.storage,
     model: request.model,
     workflowRunId: request.workflowRunId,
@@ -105,10 +115,7 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
       tmdbId: request.title.tmdbId,
     },
     categoryParentId: request.categoryParentId,
-    seasons: request.seasons.map((season) => ({
-      seasonNumber: season.seasonNumber,
-      latestAiredEpisode: season.latestAiredEpisode,
-    })),
+    seasons: request.seasons,
     qualityPreference: request.seasons[0]!.qualityPreference,
     searchHints: getSearchRecipe(profile),
     searchProfile: profile,
@@ -121,9 +128,11 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
     ...(request.title.originCountries === undefined ? {} : { originCountries: request.title.originCountries }),
     ...(request.storageProvider === undefined ? {} : { storageProvider: request.storageProvider }),
     ...(request.assrtToken === undefined ? {} : { assrtToken: request.assrtToken }),
+    ...(request.subtitleConfig === undefined ? {} : { subtitleConfig: request.subtitleConfig }),
     ...(request.localSubtitlePort === undefined ? {} : { localSubtitlePort: request.localSubtitlePort }),
     ...(request.jevJudge === undefined ? {} : { jevJudge: request.jevJudge }),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
+    ...(request.repairBlocked && { repairBlocked: request.repairBlocked }),
     ...(request.memory ? { memory: request.memory } : {}),
     ...(request.userRequest ? { userRequest: request.userRequest } : {}),
     ...(request.protectExisting ? { protectExisting: request.protectExisting } : {}),
@@ -137,6 +146,7 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
 
   const bridged = bridgeV2WorkflowToResult({
     title: request.title,
+    onDemandOnly: request.resourceProvider.web?.only === true,
     mode: request.stagingRecovery ? "staging_recovery" : request.mode,
     seasons: request.seasons,
     v2,

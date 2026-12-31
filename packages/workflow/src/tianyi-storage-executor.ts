@@ -104,9 +104,13 @@ export class TianyiStorageExecutor implements StorageExecutor {
     return this.client.getSpace();
   }
 
-  async getDownloadUrl(input: { fileId: string; userAgent?: string }): Promise<DriveDownloadLink> {
+  async getDownloadUrl(input: { fileId: string; userAgent?: string; signal?: AbortSignal }): Promise<DriveDownloadLink> {
     // Tianyi CDN links are UA-agnostic (supportsRedirect=true); PC HMAC API requires Tianyi's fixed UA.
-    return this.client.getDownloadUrl({ fileId: input.fileId });
+    return this.client.getDownloadUrl({ fileId: input.fileId, ...(input.signal ? { signal: input.signal } : {}) });
+  }
+
+  async probeInventoryFile(input: { fileId: string; signal?: AbortSignal; requireDeletionEvidence?: boolean }): Promise<"present" | "missing" | "unknown"> {
+    return this.client.probeInventoryFile?.(input) ?? "unknown";
   }
 
   async createDirectory(input: { name: string; parentId: string }): Promise<string> {
@@ -531,15 +535,11 @@ interface ParsedTianyiShare {
  *  capture; here the split does it). */
 export function parseTianyiShareUrl(url: string): ParsedTianyiShare | null {
   const noFragment = url.split("#")[0] ?? url;
-  const t = /cloud\.189\.cn\/t\/([0-9a-zA-Z]+)/.exec(noFragment);
-  if (t?.[1]) {
-    const params = new URLSearchParams(noFragment.split("?")[1] ?? "");
-    return { shareCode: t[1], accessCode: params.get("accessCode") ?? params.get("pwd") ?? "" };
-  }
-  const w = /cloud\.189\.cn\/web\/share\?[^#]*\bcode=([0-9a-zA-Z]+)/.exec(noFragment);
-  if (w?.[1]) {
-    const params = new URLSearchParams(noFragment.split("?")[1] ?? "");
-    return { shareCode: w[1], accessCode: params.get("accessCode") ?? params.get("pwd") ?? "" };
+  const params = new URLSearchParams(noFragment.split("?")[1] ?? "");
+  const t = /^(?:https?:\/\/)?cloud\.189\.cn\/t\/([0-9a-zA-Z]+)\/?(?:\?|$)/i.exec(noFragment);
+  const shareCode = t?.[1] ?? (/^(?:https?:\/\/)?cloud\.189\.cn\/web\/share\?/i.test(noFragment) ? params.get("code") : null);
+  if (shareCode && /^[0-9a-zA-Z]+$/.test(shareCode)) {
+    return { shareCode, accessCode: params.get("accessCode") ?? params.get("pwd") ?? "" };
   }
   return null;
 }
