@@ -11,6 +11,7 @@ import {
 import type { Account } from "../src/account-credentials.js";
 import { createEpisodeStates, type TransferAttempt } from "../src/domain.js";
 import { getTrackedSeasonStatusView } from "../src/queries.js";
+import { writePlaybackReport } from "../src/playback-report.js";
 import { workflowPersistenceFixture } from "./workflow-fixtures.js";
 import { queueReplaceRequest } from "../src/replace-request.js";
 import { handleWorkflowRunFailure } from "../src/worker.js";
@@ -21,6 +22,31 @@ import { createStubAcquisitionModel, FakeResourceProvider, FakeStorageExecutor, 
 export interface RepoHarness {
   make: () => Promise<WorkflowRepository> | WorkflowRepository;
   teardown?: (repo: WorkflowRepository) => Promise<void> | void;
+}
+
+/** Count real statements after schema setup and seeding, including reads for each drive. */
+export async function checkSeasonQueries(repo: WorkflowRepository, count: () => number) {
+  const base = workflowPersistenceFixture();
+  for (const drive of ["a", "b", "c"]) {
+    await repo.saveWorkflowRunSnapshot({
+      ...base, connectedStorageId: drive, workflowRun: { ...base.workflowRun, id: "run_" + drive },
+      episodes: [{ ...base.episodes[0]!, episodeCode: "S01E100" }, base.episodes[1]!], transferAttempts: [], notifications: [],
+    });
+  }
+  const beforeArtwork = count();
+  expect(await repo.getTrackedArtwork!("tv", base.title.tmdbId)).toEqual({ posterPath: null, backdropPath: null });
+  expect(count() - beforeArtwork).toBe(1);
+  for (const read of [
+    () => repo.listTrackedSeasonStates(),
+    () => repo.listAllTrackedSeasonStates(),
+    () => repo.listPlaybackSeasons!({ accountId: "acct_default", mediaType: "tv", tmdbId: base.title.tmdbId }),
+  ]) {
+    const before = count();
+    const rows = await read();
+    expect(count() - before).toBe(1);
+    expect(rows).toHaveLength(3);
+    for (const row of rows) expect(row.episodes.map(ep => ep.episodeCode)).toEqual(["S01E02", "S01E100"]);
+  }
 }
 
 export function runRepositoryContract(name: string, harness: RepoHarness): void {
@@ -38,6 +64,204 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       opened.push(repo);
       return repo;
     }
+
+    it("saves a confirmed legacy ending once without a new run, file changes or notification", async () => {
+      const repository = await fresh();
+      const seed = workflowPersistenceFixture({ notifications: [] });
+      seed.season.status = "completed";
+      seed.season.latestAiredEpisode = 2;
+      seed.episodes[1] = { ...seed.episodes[1]!, airStatus: "aired", obtained: true, verifiedFileIds: ["file_2"] };
+      await repository.saveWorkflowRunSnapshot(seed);
+      const before = (await repository.listAllTrackedSeasonStates())[0]!;
+      let calls = 0;
+      const patrol = (day: number) => runScheduledType3Monitoring({
+        repository, storage: new FakeStorageExecutor(), storageParentDirectoryId: "root",
+        model: createStubAcquisitionModel(), resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
+        now: () => `2026-06-${day}T00:00:00Z`,
+        createWorkflowRunId: () => { throw new Error("a metadata-only probe must not start a run"); },
+        syncSeasonMetadata: async () => { calls++; return { latestAiredEpisode: 2, totalEpisodes: 2, broadcastStatus: "ended" }; },
+      });
+      expect(await patrol(12)).toEqual([]);
+      expect(await repository.listAllTrackedSeasonStates()).toEqual([
+        { ...before, season: { ...before.season, broadcastStatus: "ended" } },
+      ]);
+      expect(await patrol(25)).toEqual([]);
+      expect(calls).toBe(1);
+      expect(await repository.listNotifications()).toEqual([]);
+    });
+
+    it("discards a late ending after a drive's season changed or was untracked", async () => {
+      const repository = await fresh();
+      const seed = workflowPersistenceFixture({ notifications: [] });
+      seed.season.status = "completed";
+      const scope = { accountId: "acct_default", connectedStorageId: "drive_a" };
+      await repository.saveWorkflowRunSnapshot({ ...seed, ...scope });
+      const prior = (await repository.getTrackedSeasonState(seed.season.id, scope))!;
+      const expanded = { ...seed.season, totalEpisodes: 3 };
+      await repository.saveWorkflowRunSnapshot({ ...seed, ...scope, season: expanded });
+      await repository.confirmCompletedSeasonEnd(prior);
+      const current = (await repository.getTrackedSeasonState(seed.season.id, scope))!;
+      expect(current.season).toEqual(expanded);
+      await repository.untrackTitle(seed.title.tmdbId, scope, "tv");
+      await repository.confirmCompletedSeasonEnd(current);
+      expect(await repository.getTrackedSeasonState(seed.season.id, scope)).toBeNull();
+    });
+
+    it("recovers old completion, retains broadcast evidence and closes only after the actual finale", async () => {
+      const repository = await fresh();
+      const { title, season, workflowRun } = workflowPersistenceFixture();
+      const trackedSeasonId = title.id + "_s1";
+      const initial = { ...season, id: trackedSeasonId, status: "completed" as const, latestAiredEpisode: 2 };
+      await repository.saveWorkflowRunSnapshot({
+        title, season: initial, workflowRun: { ...workflowRun, trackedSeasonId },
+        episodes: createEpisodeStates({ ...initial, trackedSeasonId }).map(ep => ({ ...ep, obtained: true })),
+        notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [],
+      });
+      let calls = 0;
+      const patrol = (day: number, broadcastStatus: "ongoing" | "ended") => runScheduledType3Monitoring({
+        repository, storage: new FakeStorageExecutor(), storageParentDirectoryId: "root",
+        model: createStubAcquisitionModel(), resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
+        now: () => `2026-06-${day}T00:00:00Z`,
+        syncSeasonMetadata: async () => { calls++; return { latestAiredEpisode: 2, totalEpisodes: 2, broadcastStatus }; },
+      });
+      expect(await patrol(12, "ongoing")).toMatchObject([{ status: "ran" }]);
+      expect((await repository.listAllTrackedSeasonStates())[0]?.season).toMatchObject({ status: "active", broadcastStatus: "ongoing" });
+      expect((await repository.listNotifications())[0]?.kind).toBe("already_current");
+      expect(await patrol(13, "ended")).toMatchObject([{ status: "ran" }]);
+      expect((await repository.listAllTrackedSeasonStates())[0]?.season).toMatchObject({ status: "completed", broadcastStatus: "ended" });
+      expect((await repository.listNotifications())[0]?.kind).toBe("tracking_completed");
+      expect(await patrol(25, "ended")).toEqual([]);
+      expect(calls).toBe(2);
+    });
+
+    it("rejects an aborted episode mark before changing progress or retiring the writer", async () => {
+      const repo = await fresh();
+      const title = { accountId: "acct_default", tmdbId: 1403, mediaType: "tv" as const };
+      const target = { seasonNumber: 1, episodeNumber: 1 };
+      const now = "2026-11-22T00:00:00.000Z";
+      const heartbeat = (positionSeconds: number) => writePlaybackReport(repo, {
+        item: { ...title, ...target }, source: "emby", event: "timeupdate", session: "live", positionSeconds, durationSeconds: 1800, now,
+      });
+      await heartbeat(120);
+      await expect(repo.markPlaybackEpisodes!({
+        ...title, targets: [target], played: true, source: "emby", now, signal: AbortSignal.abort(),
+      })).rejects.toMatchObject({ name: "AbortError" });
+      expect(await repo.getPlaybackProgress!({ ...title, ...target })).toMatchObject({ played: false, positionTicks: 1_200_000_000 });
+      expect(await heartbeat(240)).toMatchObject({ row: { positionTicks: 2_400_000_000 } });
+    });
+
+    it("does not manufacture recent plays when clearing unseen episodes, but retires their probes", async () => {
+      const repo = await fresh();
+      const title = { accountId: "acct_default", tmdbId: 1400, mediaType: "anime" as const };
+      const unseen = { seasonNumber: 1, episodeNumber: 1 };
+      const runtimeOnly = { seasonNumber: 1, episodeNumber: 2 };
+      const resumed = { seasonNumber: 1, episodeNumber: 3 };
+      const now = "2026-11-22T00:00:00.000Z";
+      const heartbeat = (target: typeof unseen, positionSeconds: number, durationSeconds: number) =>
+        writePlaybackReport(repo, { item: { ...title, ...target }, source: "emby", event: "timeupdate",
+          session: "probe", positionSeconds, durationSeconds, now });
+      const read = (target: typeof unseen) => repo.getPlaybackProgress!({ ...title, ...target });
+      await heartbeat(unseen, 1, 0);
+      await heartbeat(runtimeOnly, 1, 1800);
+      await heartbeat(resumed, 120, 1800);
+      const before = await read(runtimeOnly);
+      expect(before).toMatchObject({ played: false, positionTicks: 0, durationTicks: 18_000_000_000, lastPlayedAt: "" });
+      expect(await read(unseen)).toBeNull();
+      const markedAt = "2026-11-23T00:00:00.000Z";
+      await repo.markPlaybackEpisodes!({ ...title, targets: [unseen, runtimeOnly, resumed], played: false, now: markedAt, source: "emby" });
+      expect(await read(unseen)).toBeNull();
+      expect(await read(runtimeOnly)).toEqual(before);
+      expect(await read(resumed)).toMatchObject({ played: false, positionTicks: 0, lastPlayedAt: markedAt });
+      for (const target of [unseen, runtimeOnly, resumed]) {
+        expect(await heartbeat(target, 240, 1800)).toMatchObject({ ignored: "stale" });
+      }
+    });
+
+    it.each([true, false])("allows anonymous Emby replay from a new clock after marking played=%s", async played => {
+      const repo = await fresh();
+      const title = { accountId: "acct_default", tmdbId: played ? 1401 : 1402, mediaType: "tv" as const };
+      const active = { seasonNumber: 1, episodeNumber: 1 };
+      const probe = { seasonNumber: 1, episodeNumber: 2 };
+      const now = "2026-11-22T00:00:00.000Z";
+      const progress = (target: typeof active, positionSeconds: number) =>
+        writePlaybackReport(repo, { item: { ...title, ...target }, source: "emby", event: "timeupdate",
+          positionSeconds, durationSeconds: 1800, now });
+      expect(await progress(active, 120)).toMatchObject({ row: { positionTicks: 1_200_000_000 } });
+      expect(await progress(probe, 1)).toMatchObject({ ignored: "below_floor" });
+      await repo.markPlaybackEpisodes!({ ...title, targets: [active, probe], played, now, source: "emby" });
+      expect(await progress(active, 240)).toMatchObject({ ignored: "stale", row: { played, positionTicks: 0 } });
+      expect(await progress(probe, 2)).toMatchObject({ ignored: "stale" });
+      expect(await progress(active, 1)).toMatchObject({ ignored: "below_floor" });
+      expect(await progress(active, 60)).toMatchObject({ row: { played: false, positionTicks: 600_000_000 } });
+    });
+
+    it("loads playback seasons only for the requested account, type, title and optional season", async () => {
+      const repo = await fresh();
+      const base = workflowPersistenceFixture();
+      const scope = { accountId: "owner", mediaType: "tv" as const, tmdbId: base.title.tmdbId };
+      for (const [drive, accountId, type, tmdbId, seasonNumber] of [
+        ["a", "owner", "tv", 100, 1], ["b", "owner", "tv", 100, 1], ["c", "owner", "tv", 100, 2],
+        ["d", "guest", "tv", 100, 1], ["e", "owner", "anime", 100, 1], ["f", "owner", "tv", 101, 1],
+      ] as const) {
+        const title = { ...base.title, id: `title_${type}_${tmdbId}`, tmdbId, type };
+        const trackedSeasonId = `${title.id}_${seasonNumber}`;
+        const season = { ...base.season, id: trackedSeasonId, seasonNumber, mediaTitleId: title.id };
+        const episodes = createEpisodeStates({ ...season, trackedSeasonId });
+        Object.assign(episodes[0]!, { obtained: true, verifiedFileIds: [drive] });
+        await repo.saveWorkflowRunSnapshot({
+          title, season, episodes, accountId, connectedStorageId: drive,
+          workflowRun: { ...base.workflowRun, id: "run_" + drive, trackedSeasonId },
+          resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+        });
+      }
+      const rows = await repo.listPlaybackSeasons!(scope);
+      expect(rows.map(row => row.connectedStorageId).sort()).toEqual(["a", "b", "c"]);
+      for (const row of rows) {
+        expect(row.episodes).toHaveLength(2);
+        expect(row.episodes.find(ep => ep.obtained)?.verifiedFileIds).toEqual([row.connectedStorageId]);
+      }
+      expect(await repo.listPlaybackSeasons!({ ...scope, seasonNumber: 2 })).toMatchObject([
+        { connectedStorageId: "c", season: { seasonNumber: 2 } },
+      ]);
+      expect(await repo.listPlaybackSeasons!({ ...scope, seasonNumber: 3 })).toEqual([]);
+    });
+
+    it("marks exact episodes atomically, retaining history and retiring only selected playback sessions", async () => {
+      const repo = await fresh();
+      const title = { accountId: "acct_default", tmdbId: 1399, mediaType: "tv" as const };
+      const first = { seasonNumber: 1, episodeNumber: 1 };
+      const second = { seasonNumber: 2, episodeNumber: 2 };
+      const hidden = { seasonNumber: 1, episodeNumber: 2 };
+      const now = "2026-11-22T00:00:00.000Z";
+      const heartbeat = (target: typeof first, session: string, order: number, positionSeconds: number) =>
+        writePlaybackReport(repo, { item: { ...title, ...target }, source: "emby", event: "timeupdate",
+          session, order, positionSeconds, durationSeconds: 1800, now });
+      const read = (target: typeof first) => repo.getPlaybackProgress!({ ...title, ...target });
+      const mark = (played: boolean) => repo.markPlaybackEpisodes!({
+        ...title, targets: [first, second, first], played, now, source: "emby",
+      });
+      await heartbeat(first, "active", 1, 120);
+      await heartbeat(second, "probe", 1, 1);
+      await heartbeat(hidden, "untouched", 1, 120);
+      const other = { ...title, ...first, mediaType: "anime" as const };
+      await repo.upsertPlaybackProgress!({ ...other, played: false, positionTicks: 10, durationTicks: 50, playCount: 8, lastPlayedAt: now });
+      await mark(true);
+      await mark(true);
+      expect(await heartbeat(first, "active", 2, 240)).toMatchObject({ ignored: "stale" });
+      expect(await heartbeat(second, "probe", 2, 240)).toMatchObject({ ignored: "stale" });
+      for (const target of [first, second]) {
+        expect(await read(target)).toMatchObject({ played: true, playCount: 1, positionTicks: 0, durationTicks: 18_000_000_000 });
+      }
+      await heartbeat(first, "rewatch", 1, 180);
+      await mark(false);
+      expect(await heartbeat(first, "rewatch", 2, 360)).toMatchObject({ ignored: "stale" });
+      for (const target of [first, second]) {
+        expect(await read(target)).toMatchObject({ played: false, playCount: 1, positionTicks: 0, durationTicks: 18_000_000_000 });
+      }
+      expect(await repo.getPlaybackProgress!(other)).toMatchObject({ played: false, positionTicks: 10, playCount: 8 });
+      expect(await read(hidden)).toMatchObject({ played: false, positionTicks: 1_200_000_000 });
+      expect(await heartbeat(hidden, "untouched", 2, 300)).toMatchObject({ row: { positionTicks: 3_000_000_000 } });
+    });
 
     it("P4.5 refreshes one schedule across three drives without copying ownership, even on a no-coverage patrol", async () => {
       const repository = await fresh();
@@ -62,7 +286,7 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         model: createStubAcquisitionModel(), resourceProvider: new FakeResourceProvider({ keywordResults: {} }),
         storageParentDirectoryId: "root", now: () => "2026-12-30T00:00:00Z",
         isPatrolPaused: async ({ accountId }) => accountId !== "acct_default",
-        syncSeasonMetadata: async () => ({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31,
+        syncSeasonMetadata: async () => ({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31, broadcastStatus: "ongoing",
           airDates: new Map([[32, "2026-12-30"], [33, "2026-12-31"]]), episodeTitles: new Map([[32, "重逢"]]) }),
       });
       expect(results).toMatchObject([{ status: "ran", workflowStatus: "no_coverage" }]);
@@ -72,7 +296,7 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       expect(rows.filter(r => r.accountId === "acct_default").map(r => r.season.latestAiredEpisode)).toEqual([32, 32, 32]);
       for (const { season, episodes, connectedStorageId: drive } of rows) {
         if (drive === "other") { expect(season.latestAiredEpisode).toBe(28); continue; }
-        expect(season).toMatchObject({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31 });
+        expect(season).toMatchObject({ totalEpisodes: 33, latestAiredEpisode: 32, summaryAiredEpisode: 31, broadcastStatus: "ongoing" });
         if (drive !== "115") expect(season.storageDirectoryId).toBe("dir_" + drive);
         expect(episodes[31]).toMatchObject({ airDate: "2026-12-30", airStatus: "aired", title: "重逢", obtained: false });
         expect(episodes[32]).toMatchObject({ airDate: "2026-12-31", airStatus: "unaired", verifiedFileIds: [] });
@@ -1343,6 +1567,34 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         expect(await repo.getSession("here")).toBeNull();
       });
 
+      it("changes LAN access only for the verified password and replaces just the intended browsers", async () => {
+        const repo = await fresh();
+        await ensureDefaultAccount(repo);
+        const accountId = "acct_default";
+        const lan = { id: "local", accountId, createdAt: "2026-01-01", expiresAt: "2026-01-03",
+          remoteDevice: "Safari", remoteEntry: "lan" as const, remoteOrigin: "http://192.168.1.2:3000" };
+        await repo.setAccountPassword(accountId, "one");
+        await repo.createSession({ ...lan, id: "public", remoteEntry: "proxy", remoteOrigin: "https://cinema.example" });
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "one", requireLanAuth: true, replacement: lan })).toBe(true);
+        expect(await repo.getSession(lan.id)).toEqual(lan);
+        expect(await repo.getSession("public")).toBeTruthy();
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "old", requireLanAuth: false })).toBe(false);
+        expect(await repo.getSetting("require_lan_auth")).toBe("1");
+        expect(await repo.getSession(lan.id)).toEqual(lan);
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "one", requireLanAuth: false })).toBe(true);
+        expect(await repo.getSession(lan.id)).toBeNull();
+        expect(await repo.getSession("public")).toBeTruthy();
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "one", requireLanAuth: true })).toBe(true);
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "one", passwordHash: "two", replacement: lan })).toBe(true);
+        expect(await repo.getSession("public")).toBeNull();
+        expect(await repo.getSession(lan.id)).toEqual(lan);
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "one", passwordHash: "" })).toBe(false);
+        expect(await repo.getSetting("require_lan_auth")).toBe("1");
+        expect(await repo.updateBrowserAccess(accountId, { expectedHash: "two", passwordHash: "" })).toBe(true);
+        expect(await repo.getSetting("require_lan_auth")).toBeNull();
+        expect(await repo.getSession(lan.id)).toBeNull();
+      });
+
       it("lists only live remote browsers for this account, keeping legacy sessions separate", async () => {
         const repo = await fresh();
         const base = { accountId: "acct_x", createdAt: "2026-01-01", expiresAt: "2026-01-03" };
@@ -2180,6 +2432,36 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         };
       };
 
+      it("gets tracked artwork by media type and numeric TMDB id, preferring complete rows then stable title ids", async () => {
+        const repo = await fresh();
+        const empty = trackedSnapshot({ key: "a_empty" });
+        await repo.saveWorkflowRunSnapshot(empty);
+        const id = empty.title.tmdbId;
+        expect(await repo.getTrackedArtwork!("tv", id)).toEqual({ posterPath: null, backdropPath: null });
+        expect(await repo.getTrackedArtwork!("movie", id)).toBeNull();
+        expect(await repo.getTrackedArtwork!("tv", id + 1)).toBeNull();
+
+        const partial = trackedSnapshot({ key: "b_partial" });
+        partial.title.posterPath = "";
+        partial.title.backdropPath = "/only-bg.jpg";
+        await repo.saveWorkflowRunSnapshot(partial);
+        expect(await repo.getTrackedArtwork!("tv", id)).toEqual({ posterPath: null, backdropPath: "/only-bg.jpg" });
+        const poster = trackedSnapshot({ key: "b_poster" });
+        poster.title.posterPath = "/only-poster.jpg";
+        await repo.saveWorkflowRunSnapshot(poster);
+        expect(await repo.getTrackedArtwork!("tv", id)).toEqual({ posterPath: "/only-poster.jpg", backdropPath: null });
+        for (const key of ["z", "c"]) {
+          const full = trackedSnapshot({ key, accountId: "other" });
+          full.title.posterPath = `/${key}.jpg`;
+          full.title.backdropPath = "/bg.jpg";
+          await repo.saveWorkflowRunSnapshot(full);
+        }
+        expect(await repo.getTrackedArtwork!("tv", id)).toEqual({ posterPath: "/c.jpg", backdropPath: "/bg.jpg" });
+        await repo.untrackTitle(id, { accountId: "other", connectedStorageId: "cs_default" }, "tv");
+        await repo.untrackTitle(id, { accountId: "acct_default", connectedStorageId: "cs_default" }, "tv");
+        expect(await repo.getTrackedArtwork!("tv", id)).toBeNull();
+      });
+
       it("getTrackedSeasonState returns the LATEST run's state for the season", async () => {
         const repo = await fresh();
         const seasonKey = "latest";
@@ -2237,7 +2519,7 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         const legacySeasonId = "staging-janitor-season:drive1";
         await repo.saveWorkflowRunSnapshot({
           ...legacyBase,
-          title: { ...legacyBase.title, id: legacyTitleId, title: "暂存残留" },
+          title: { ...legacyBase.title, id: legacyTitleId, title: "暂存残留", tmdbId: 999, posterPath: "/hidden.jpg" },
           season: { ...legacyBase.season, id: legacySeasonId, mediaTitleId: legacyTitleId },
           workflowRun: {
             ...legacyBase.workflowRun,
@@ -2249,6 +2531,7 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
           episodes: legacyBase.episodes.map((episode) => ({ ...episode, trackedSeasonId: legacySeasonId })),
         });
 
+        expect(await repo.getTrackedArtwork!("tv", 999)).toBeNull();
         const listed = await repo.listTrackedSeasonStates(scope);
         expect(listed.map((state) => state.season.id)).toContain("season_show");
         expect(listed.map((state) => state.season.id)).not.toContain(legacySeasonId);
@@ -2273,6 +2556,26 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
           connectedStorageId: "cs_default",
         });
         expect(states.map((state) => state.title.title)).toEqual(["Alpha", "Zulu"]);
+      });
+
+      it("keeps empty seasons and isolates mutable titles and episode buckets across drives and reads", async () => {
+        const repo = await fresh();
+        for (const drive of ["b", "a"]) {
+          const snap = trackedSnapshot({ key: "same", connectedStorageId: drive, runId: "run_" + drive });
+          if (drive === "b") snap.episodes = [];
+          await repo.saveWorkflowRunSnapshot(snap);
+        }
+        for (const rows of [await repo.listTrackedSeasonStates(), await repo.listAllTrackedSeasonStates()]) {
+          expect(rows.map(row => [row.connectedStorageId, row.episodes.map(ep => ep.episodeCode)])).toEqual([
+            ["a", ["S01E01", "S01E02"]], ["b", []],
+          ]);
+          rows[0]!.title.aliases.push("edited");
+          rows[0]!.episodes[0]!.verifiedFileIds.push("edited");
+          expect(rows[1]!.title.aliases).toEqual([]);
+        }
+        const [again] = await repo.listAllTrackedSeasonStates();
+        expect(again!.title.aliases).toEqual([]);
+        expect(again!.episodes[0]!.verifiedFileIds).toEqual(["file_1"]);
       });
 
       it("listTrackedSeasonStates isolates by drive scope", async () => {

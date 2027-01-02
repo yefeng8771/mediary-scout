@@ -19,6 +19,9 @@ const ALLOWED_SETTINGS_ORIGINS = new Set([
   "https://pan.quark.cn",
   "https://drive.uc.cn",
   "https://www.guangyapan.com",
+  "https://mypikpak.com",
+  "https://user.mypikpak.com",
+  "https://pikpak.ai",
   "https://www.themoviedb.org",
   "https://prowlarr.com",
   "https://assrt.net",
@@ -132,6 +135,20 @@ export function mayOpenExternal(url: string, allowPlayer: boolean) {
     return parsed.origin === "https://github.com" && !parsed.username && !parsed.password &&
       /^\/fancydirty\/mediary-scout(?:\/|$)/.test(parsed.pathname);
   } catch { return false; }
+}
+
+export async function openAllowedExternal(
+  target: string,
+  allowPlayer: boolean,
+  open: (url: string) => Promise<void>,
+  checkoutFailed: () => void,
+) {
+  if (!mayOpenExternal(target, allowPlayer)) return;
+  try { await open(target); }
+  catch {
+    // The OS error can contain the entire one-time handoff URL.
+    if (isCheckoutUrl(target)) checkoutFailed();
+  }
 }
 
 /** Where a URL the app window wants to open belongs: the app's own server ("app"), the outside

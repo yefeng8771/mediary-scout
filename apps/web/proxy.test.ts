@@ -1,6 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { proxy } from "./proxy";
 import type { NextRequest } from "next/server";
+
+beforeAll(() => {
+  vi.stubEnv("MEDIA_TRACK_SQLITE_PATH", ":memory:");
+  vi.stubEnv("MEDIA_TRACK_DATA_DIR", "");
+});
+afterAll(() => vi.unstubAllEnvs());
 
 const makeRequest = (opts: {
   path?: string;
@@ -52,7 +58,7 @@ const rewriteTarget = async (req: NextRequest): Promise<string | null> => {
 
 describe("proxy gate — single-user mode (multi-user off)", () => {
   it("局域网（无 CF 头）→ 直通，零摩擦（任何 cookie 状态下都一样）", async () => {
-    expect(await redirectsToLogin(makeRequest({}))).toBe(false);
+    expect((await proxy(makeRequest({}))).status).toBe(200);
     // 局域网直通与 cookie 无关：带一个残留 cookie 也不得凭空多出一道门。
     expect(await redirectsToLogin(makeRequest({ staleAuthCookie: true }))).toBe(false);
   });
@@ -185,5 +191,10 @@ describe("proxy gate — single-user mode (multi-user off)", () => {
       expect((await proxy(makeRequest({ path: traversal }))).status).toBe(400);
       expect((await proxy(makeRequest({ cf: true, session: true, path: traversal }))).status).toBe(400);
     }
+
+    // Loopback PikPak PKCE callback GET reaches its handler without stripping query parameters to /login,
+    // while POST on the same path stays session-gated.
+    expect(await redirectsToLogin(makeRequest({ cf: true, path: "/api/auth/pikpak/callback?code=abc&state=xyz" }))).toBe(false);
+    expect((await proxy(makeRequest({ cf: true, method: "POST", path: "/api/auth/pikpak/callback" }))).status).toBe(401);
   });
 });

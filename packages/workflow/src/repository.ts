@@ -40,9 +40,12 @@ import {
 } from "./domain.js";
 import { MAGNET_DEAD_LINK_TTL_MS } from "./acquisition-v2/dead-links.js";
 import {
+  distinctPlaybackEpisodes,
   evaluatePlaybackReportDecision,
   normalizePlaybackWriterKey,
   playbackReportSessionId,
+  playbackWriterKeyString,
+  type PlaybackEpisodeMark,
   type PlaybackReportResult,
   type PlaybackReportWriteInput,
   type PlaybackWriterRecord,
@@ -71,6 +74,7 @@ import {
   readTransferFate,
   userMessageDrive,
 } from "./user-requests.js";
+import { LAN_AUTH_SETTING_KEY, type BrowserAccessChange } from "./account-credentials.js";
 import type {
   Account,
   ConnectedStorage,
@@ -275,6 +279,11 @@ export interface TrackedSeasonState {
   season: TrackedSeason;
   episodes: EpisodeState[];
 }
+
+export type PlaybackSeasonScope = Pick<PlaybackProgress, "accountId" | "mediaType" | "tmdbId"> & {
+  seasonNumber?: number;
+};
+export type PlaybackSeason = Pick<TrackedSeasonState, "connectedStorageId" | "season" | "episodes">;
 
 export interface ReserveWorkflowRunInput extends PersistWorkflowRunSnapshotInput {
   /** Commit a fresh patrol schedule to existing sibling drives in the same transaction. */
@@ -515,7 +524,46 @@ export function assertPatrolRevisionGuard(revisionKey: string | null, guard: Set
   if (!revisionKey || guard.revision === guard.expected) throw new Error("setting_conflict");
 }
 
+/** Only credential-bearing fields participate in startup rewrapping. SQL
+ * compares their original representation, including SQLite's exact JSON text. */
+export interface CredentialRow {
+  scope: "app" | "account" | "drive" | "state";
+  accountId: string | null;
+  name: string;
+  uid: string | null;
+  value: string;
+}
+export function credentialRowsSql(count: number, sqlite: boolean) {
+  const args = Array.from({ length: count }, (_, i) => (sqlite ? "?" : "$") + (i + 1));
+  const filter = `key IN (${args.join(",")}) OR key LIKE 'discovery:v1:secret:%'`;
+  return `SELECT 'app' AS scope, NULL AS "accountId", key AS name, NULL AS uid, value FROM app_settings WHERE ${filter}
+    UNION ALL SELECT 'account', account_id, key, NULL, value FROM account_settings WHERE ${filter}
+    UNION ALL SELECT 'drive', account_id, provider, provider_uid, CAST(payload AS TEXT) FROM connected_storages
+    UNION ALL SELECT 'state', account_id, coll, logical_key, envelope_json FROM sync_state
+      WHERE coll IN ('drive', 'connector_secret', 'setting')`;
+}
+
+export function credentialUpdate(row: CredentialRow, next: string, sqlite: boolean) {
+  const { scope, accountId, name, uid, value } = row;
+  const [table, column, identity] = {
+    app: ["app_settings", "value", { key: name }],
+    account: ["account_settings", "value", { account_id: accountId, key: name }],
+    drive: ["connected_storages", "payload", { account_id: accountId, provider: name, provider_uid: uid }],
+    state: ["sync_state", "envelope_json", { account_id: accountId, coll: name, logical_key: uid }],
+  }[scope] as [string, string, Record<string, string | null>];
+  const param = (i: number) => sqlite ? "?" : "$" + i;
+  const match = Object.keys(identity).map((key, i) => key + " = " + param(i + 3)).join(" AND ");
+  return { sql: `UPDATE ${table} SET ${column} = ${param(1)} WHERE ${column} = ${param(2)} AND ${match}`,
+    values: [next, value, ...Object.values(identity)] };
+}
+
 export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, UserRequestStore {
+  /** Raw SQL repositories only. A null result leaves the row untouched. */
+  migrateCredentials?(
+    names: readonly string[],
+    transform: (row: CredentialRow) => string | null,
+    options?: { dryRun?: boolean },
+  ): Promise<void>;
   getSyncStateRecord?(input: SyncStateKey): Promise<SyncStateRow | null>;
   listSyncStateRecords?(accountId: string): Promise<SyncStateRow[]>;
   listSyncAcquisitionTickets?(accountId: string): Promise<SyncStateRow[]>;
@@ -632,6 +680,9 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     scope?: ScopeArg,
   ): Promise<{ status: "retried" | "not_retriable" }>;
   getTrackedSeasonState(trackedSeasonId: string, scope?: ScopeArg): Promise<TrackedSeasonState | null>;
+  /** Mark only the unchanged, still-tracked row read before a legacy probe.
+   * Never create a season, run, notification or episode binding. */
+  confirmCompletedSeasonEnd(state: TrackedSeasonState): Promise<void>;
   /** Bounded artwork preview, without episode or drive payloads. */
   listCuePosterPaths(accountId: string): Promise<string[]>;
   listAgentMemoryWorks(accountId: string): Promise<Array<{ key: string; title: string | null; count: number }>>;
@@ -640,6 +691,8 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
    *  accountId — drives the daily sweep, which patrols all users' shows and runs
    *  each under its owner's credentials. */
   listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]>;
+  /** 只取仍有有效追踪记录的作品图片，不读取分集和网盘数据。 */
+  getTrackedArtwork?(type: MediaType, tmdbId: number): Promise<Pick<MediaTitle, "posterPath" | "backdropPath"> | null>;
   listEpisodeStates(trackedSeasonId: string, scope?: ScopeArg): Promise<EpisodeState[]>;
   /**
    * Whether this account has ever published 追完 for the season, on any drive.
@@ -768,6 +821,8 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   adoptDefaultAccount(input: { username: string; passwordHash: string }): Promise<void>;
   /** Change the password and revoke all web sessions atomically. */
   setAccountPassword(accountId: string, passwordHash: string): Promise<void>;
+  /** Check the verified hash, revoke old sessions and issue the replacement in one transaction. */
+  updateBrowserAccess(accountId: string, change: BrowserAccessChange): Promise<boolean>;
   /** Revoke an account's sessions (after reset/change); optionally keep one. */
   deleteSessionsForAccount(accountId: string, exceptSessionId?: string): Promise<void>;
   /** Cache a drive's probed space numbers (`drive_space_cache`). */
@@ -778,8 +833,8 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   setSettingIfAbsent?(key: string, value: string): Promise<string>;
   /** Atomically set an account-scoped setting only if absent, returning the winning stored value. */
   setAccountSettingIfAbsent?(accountId: string, key: string, value: string): Promise<string>;
-  /** Look up an account by exact `(key, value)` in `account_settings` via a single indexed query. */
-  findAccountBySetting?(key: string, value: string): Promise<Account | null>;
+  /** Indexed exact lookup, optionally including a 64-character blind index in the same duplicate check. */
+  findAccountBySetting?(key: string, value: string, blindIndex?: string): Promise<Account | null>;
   /** Record or update physical episode copies landed on a drive (`episode_copies`, C8). */
   upsertEpisodeCopies?(copies: readonly EpisodeCopy[]): Promise<void>;
   /** Insert missing copies or heal only present rows whose file_ids are empty. */
@@ -821,6 +876,10 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   upsertPlaybackProgress?(entry: PlaybackProgress): Promise<void>;
   /** Atomically lock/validate the durable local playback writer and persist progress + session state. */
   commitPlaybackReport?(report: PlaybackReportWriteInput): Promise<PlaybackReportResult>;
+  /** Per-drive inventory for a movie, series or season, without library metadata or progress. */
+  listPlaybackSeasons?(scope: PlaybackSeasonScope): Promise<PlaybackSeason[]>;
+  /** Atomically mark and retire writers for exactly these episodes, for either played state. */
+  markPlaybackEpisodes?(input: PlaybackEpisodeMark): Promise<void>;
   /** Retire active local playback writer sessions for one item (or entire TV/anime title) after external sync/manual bulk updates. */
   invalidatePlaybackWriters?(input: {
     accountId: string;
@@ -1693,10 +1752,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   }
 
   async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
-    const account = this.accounts.get(accountId);
-    if (!account || account.passwordHash || !hash) return false;
-    await this.setAccountPassword(accountId, hash);
-    return true;
+    return !!hash && this.updateBrowserAccess(accountId, { expectedHash: "", passwordHash: hash });
   }
 
   async createSession(session: Session, expectedHash?: string): Promise<boolean> {
@@ -1732,11 +1788,22 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   }
 
   async setAccountPassword(accountId: string, passwordHash: string): Promise<void> {
+    await this.updateBrowserAccess(accountId, { passwordHash });
+  }
+
+  async updateBrowserAccess(accountId: string, change: BrowserAccessChange): Promise<boolean> {
     const acct = this.accounts.get(accountId);
-    if (acct) {
-      this.accounts.set(accountId, { ...acct, passwordHash });
-      await this.deleteSessionsForAccount(accountId);
+    if (!acct || (change.expectedHash !== undefined && acct.passwordHash !== change.expectedHash)) return false;
+    const toggle = "requireLanAuth" in change;
+    if (toggle && (accountId !== DEFAULT_ACCOUNT_ID || !acct.passwordHash)) return false;
+    if (!toggle) this.accounts.set(accountId, { ...acct, passwordHash: change.passwordHash });
+    if (toggle && change.requireLanAuth) this.settings.set(LAN_AUTH_SETTING_KEY, "1");
+    else if (accountId === DEFAULT_ACCOUNT_ID && (toggle || !change.passwordHash)) this.settings.delete(LAN_AUTH_SETTING_KEY);
+    for (const [id, row] of this.sessions) {
+      if (row.accountId === accountId && (!toggle || row.remoteEntry === "lan")) this.sessions.delete(id);
     }
+    if (change.replacement) this.sessions.set(change.replacement.id, { ...change.replacement, accountId });
+    return true;
   }
 
   async deleteSessionsForAccount(accountId: string, exceptSessionId?: string): Promise<void> {
@@ -2085,6 +2152,43 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
         });
       }
     }
+  }
+
+  async markPlaybackEpisodes(input: PlaybackEpisodeMark): Promise<void> {
+    input.signal?.throwIfAborted();
+    const { accountId, mediaType, tmdbId, played, source, now } = input;
+    // Stage all changes before publishing any of them, without yielding to another writer.
+    const rows = new Map<string, PlaybackProgress>();
+    const writers = new Map<string, PlaybackWriterRecord>();
+    for (const target of distinctPlaybackEpisodes(input.targets)) {
+      const item = { accountId, mediaType, tmdbId, ...target };
+      const key = playbackProgressKey(item);
+      const existing = this.playbackProgress.get(key);
+      const wkey = normalizePlaybackWriterKey(item);
+      const writerKey = playbackWriterKeyString(wkey);
+      const writer = this.playbackWriters.get(writerKey);
+      // Clearing an unseen episode still fences its writers but must not create viewing history.
+      if (played || (existing && (existing.played || existing.positionTicks !== 0 || existing.lastPlayedAt))) {
+        rows.set(key, {
+          ...item, positionTicks: 0, durationTicks: existing?.durationTicks ?? 0, played,
+          playCount: (existing?.playCount ?? 0) + Number(played && !existing?.played),
+          lastPlayedAt: now, ...(existing?.resetAt == null ? {} : { resetAt: existing.resetAt }),
+        });
+      }
+      writers.set(writerKey, {
+        ...wkey, source, sessionId: "", generation: (writer?.generation ?? 0) + 1, lastOrder: null,
+        terminal: true, resumed: false, lastReceiptJson: null, updatedAt: now,
+      });
+    }
+    for (const [key, session] of this.playbackWriterSessions) {
+      // An established anonymous stream can restart from a new clock after the generation changes.
+      if (!session.retired && (session.sessionId !== "" || session.generation === 0) &&
+          writers.has(playbackWriterKeyString(session))) {
+        this.playbackWriterSessions.set(key, { ...session, retired: true, updatedAt: now });
+      }
+    }
+    for (const [key, row] of rows) this.playbackProgress.set(key, row);
+    for (const [key, writer] of writers) this.playbackWriters.set(key, writer);
   }
 
   async markTitlePlaybackProgress(input: {
@@ -3566,6 +3670,13 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     });
   }
 
+  async confirmCompletedSeasonEnd({ season, accountId, connectedStorageId }: TrackedSeasonState): Promise<void> {
+    const current = this.latestSeasonRecordSync(season.id, connectedStorageId);
+    if (season.status !== "completed" || !current || (current.accountId ?? DEFAULT_ACCOUNT_ID) !== accountId ||
+        JSON.stringify(current.season) !== JSON.stringify(season)) return;
+    current.season = { ...current.season, broadcastStatus: "ended" };
+  }
+
   async getTrackedSeasonState(
     trackedSeasonId: string,
     scopeArg: ScopeArg = undefined,
@@ -3590,58 +3701,56 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     });
   }
 
+  private latestTrackedSnapshots(scope?: WorkflowScope) {
+    const latestBySeason = new Map<string, PersistWorkflowRunSnapshotInput>();
+    for (const snapshot of this.workflowRuns.values()) {
+      if (!isVisibleTrackedSnapshot(snapshot) ||
+          (scope && !scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId))) continue;
+      // Key by (season, drive): season.id is drive-independent, so the same season on
+      // two drives is two distinct tracked entities — collapsing by season id alone
+      // would drop a drive (mirrors the tracked_seasons (id, connected_storage_id) PK).
+      const key = seasonScopeKey(snapshot.season.id, snapshot.connectedStorageId);
+      const previous = latestBySeason.get(key);
+      if (!previous || snapshot.workflowRun.startedAt.localeCompare(previous.workflowRun.startedAt) > 0) {
+        latestBySeason.set(key, snapshot);
+      }
+    }
+
+    return Array.from(latestBySeason.values());
+  }
+
+  async getTrackedArtwork(type: MediaType, tmdbId: number) {
+    const [best] = this.latestTrackedSnapshots()
+      .map(snapshot => snapshot.title)
+      .filter(title => title.type === type && title.tmdbId === tmdbId)
+      .sort((a, b) => Number(!!b.posterPath) - Number(!!a.posterPath) ||
+        Number(!!b.backdropPath) - Number(!!a.backdropPath) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return best ? { posterPath: best.posterPath || null, backdropPath: best.backdropPath || null } : null;
+  }
+
+  async listPlaybackSeasons(scope: PlaybackSeasonScope): Promise<PlaybackSeason[]> {
+    return this.latestTrackedSnapshots(normalizeScope(scope.accountId))
+      .filter(({ title, season }) => title.tmdbId === scope.tmdbId && title.type === scope.mediaType &&
+        (scope.seasonNumber == null || season.seasonNumber === scope.seasonNumber))
+      .map(({ season, connectedStorageId, episodes }) => cloneWorkflowValue({
+        connectedStorageId: connectedStorageId ?? null, season,
+        episodes: this.episodesBySeason.get(seasonScopeKey(season.id, connectedStorageId)) ?? episodes,
+      }));
+  }
+
   async listTrackedSeasonStates(
     scopeArg: ScopeArg = undefined,
   ): Promise<TrackedSeasonState[]> {
-    const scope = normalizeScope(scopeArg);
-    const latestBySeason = new Map<string, PersistWorkflowRunSnapshotInput>();
-    const snapshots = Array.from(this.workflowRuns.values())
-      .filter(
-        (snapshot) =>
-          isVisibleTrackedSnapshot(snapshot) &&
-          scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId),
-      )
-      .sort((a, b) => b.workflowRun.startedAt.localeCompare(a.workflowRun.startedAt));
-    for (const snapshot of snapshots) {
-      // Key by (season, drive): season.id is drive-independent, so the same season on
-      // two drives is two distinct tracked entities — collapsing by season id alone
-      // would drop a drive (mirrors the tracked_seasons (id, connected_storage_id) PK).
-      const key = seasonScopeKey(snapshot.season.id, snapshot.connectedStorageId);
-      if (!latestBySeason.has(key)) {
-        latestBySeason.set(key, snapshot);
-      }
-    }
-
-    return Array.from(latestBySeason.values())
-      .map((snapshot) =>
-        cloneWorkflowValue({
-          accountId: snapshot.accountId ?? DEFAULT_ACCOUNT_ID,
-          connectedStorageId: snapshot.connectedStorageId ?? null,
-          title: snapshot.title,
-          season: snapshot.season,
-          episodes:
-            this.episodesBySeason.get(seasonScopeKey(snapshot.season.id, snapshot.connectedStorageId)) ??
-            snapshot.episodes,
-        }),
-      )
-      .sort(compareTrackedSeasonStates);
+    return this.trackedSeasonStates(normalizeScope(scopeArg));
   }
 
   async listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]> {
-    const latestBySeason = new Map<string, PersistWorkflowRunSnapshotInput>();
-    const snapshots = Array.from(this.workflowRuns.values())
-      .filter((snapshot) => isVisibleTrackedSnapshot(snapshot))
-      .sort((a, b) => b.workflowRun.startedAt.localeCompare(a.workflowRun.startedAt));
-    for (const snapshot of snapshots) {
-      // Key by (season, drive): season.id is drive-independent, so the same season on
-      // two drives is two distinct tracked entities — collapsing by season id alone
-      // would drop a drive (mirrors the tracked_seasons (id, connected_storage_id) PK).
-      const key = seasonScopeKey(snapshot.season.id, snapshot.connectedStorageId);
-      if (!latestBySeason.has(key)) {
-        latestBySeason.set(key, snapshot);
-      }
-    }
-    return Array.from(latestBySeason.values())
+    return this.trackedSeasonStates();
+  }
+
+  private trackedSeasonStates(scope?: WorkflowScope): TrackedSeasonState[] {
+    return this.latestTrackedSnapshots(scope)
       .map((snapshot) =>
         cloneWorkflowValue({
           accountId: snapshot.accountId ?? DEFAULT_ACCOUNT_ID,

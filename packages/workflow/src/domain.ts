@@ -18,6 +18,8 @@ export function isStagingJanitorId(id: string): boolean {
 
 export type MediaType = "movie" | "tv" | "anime";
 export type SeasonStatus = "active" | "completed";
+/** The broadcast boundary, independent of which files the account owns. */
+export type SeasonBroadcastStatus = "ongoing" | "ended";
 export type LatestAiredSource = "metadata" | "manual" | "unknown";
 export type AirStatus = "aired" | "unaired" | "unknown";
 export type MetadataStatus = "confirmed" | "provider_ahead" | "storage_only";
@@ -56,7 +58,7 @@ export type WorkflowStatus =
    *  releases, but NOT queued/running — the worker never claims it and it is not an
    *  "active" run (see isActiveWorkflowStatus). The air-time gate runs the agent. */
   | "reserved";
-export type ResourceType = "115" | "magnet" | "manual" | "quark" | "uc" | "tianyi" | "123" | "guangya";
+export type ResourceType = "115" | "magnet" | "manual" | "quark" | "uc" | "tianyi" | "123" | "guangya" | "pikpak";
 export type TransferStatus = "succeeded" | "failed" | "no_target_change";
 export type Confidence = "low" | "medium" | "high";
 
@@ -90,6 +92,8 @@ export interface TrackedSeason {
   mediaTitleId: string;
   seasonNumber: number;
   status: SeasonStatus;
+  /** Absent on older rows and providers without season boundary evidence. */
+  broadcastStatus?: SeasonBroadcastStatus;
   qualityPreference: string;
   storageDirectoryId: string;
   /** Last calibrated directory assignment. An empty ID in this epoch is intentional. */
@@ -299,6 +303,8 @@ export interface TransferAttempt {
 
 export interface VerifiedFile {
   id: string;
+  /** Provider content hash, e.g. PikPak GCID, not a whole-file SHA-1. */
+  hash?: string;
   storageDirectoryId: string;
   name: string;
   sizeBytes: number;
@@ -548,6 +554,7 @@ export function reconcileVerifiedFiles(input: {
  */
 export interface AcquisitionSeasonScope {
   seasonNumber: number;
+  broadcastStatus?: SeasonBroadcastStatus;
   totalEpisodes: number;
   latestAiredEpisode: number;
 }
@@ -555,6 +562,7 @@ export interface AcquisitionSeasonScope {
 /** A file in a (recursively listed) provider package tree: path + handle + size. */
 export interface PackageTreeFile {
   path: string;
+  hash?: string;
   providerFileId: string;
   sizeBytes: number;
 }
@@ -799,7 +807,7 @@ export interface TmdbPersonDetail {
 
 export interface TmdbTitleEnrichment {
   /** Public season list from the same TV details response as the credits. */
-  seasonSummaries?: Array<{ seasonNumber: number; totalEpisodes: number; latestAiredEpisode: number }>;
+  seasonSummaries?: AcquisitionSeasonScope[];
   /** Exact last broadcast from the title endpoint, independent of a season's schedule. */
   lastEpisodeToAir?: { seasonNumber: number; episodeNumber: number; airDate: string } | null;
   overview?: string;
@@ -907,7 +915,8 @@ function isValidTitleEnrichmentPayload(value: unknown): value is TmdbTitleEnrich
   if (value.seasonSummaries !== undefined && (!Array.isArray(value.seasonSummaries) ||
       !value.seasonSummaries.every(s => isPlainObject(s) && Number.isSafeInteger(s.seasonNumber) &&
         Number(s.seasonNumber) > 0 && Number.isSafeInteger(s.totalEpisodes) && Number(s.totalEpisodes) > 0 &&
-        Number.isSafeInteger(s.latestAiredEpisode) && Number(s.latestAiredEpisode) >= 0))) return false;
+        Number.isSafeInteger(s.latestAiredEpisode) && Number(s.latestAiredEpisode) >= 0 &&
+        (s.broadcastStatus === undefined || s.broadcastStatus === "ongoing" || s.broadcastStatus === "ended")))) return false;
   const last = value["lastEpisodeToAir"];
   if (last != null && (!isPlainObject(last) || !Number.isSafeInteger(last.seasonNumber) ||
       !Number.isSafeInteger(last.episodeNumber) || typeof last.airDate !== "string")) return false;
@@ -1116,6 +1125,10 @@ export function formatDriveSpaceSummary(
   badgeText: string;
   agentText: string;
 } {
+  if (space?.totalBytes === -1 && Number.isFinite(space.usedBytes) && space.usedBytes >= 0) {
+    const text = `已用 ${formatByteSize(space.usedBytes)}（不限容量）`;
+    return { remainingBytes: null, overQuota: false, badgeText: text, agentText: text };
+  }
   if (!space || !Number.isFinite(space.totalBytes) || !Number.isFinite(space.usedBytes) || space.totalBytes <= 0) {
     return {
       remainingBytes: null,

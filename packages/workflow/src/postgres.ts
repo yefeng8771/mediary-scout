@@ -5,9 +5,11 @@ export { MigrationSnapshotError } from "./postgres-v1-snapshot.js";
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
 import { assertPatrolRevisionGuard, CUE_POSTER_PREVIEW_LIMIT, patrolRevisionKey, type SettingRevision } from "./repository.js";
 import {
+  distinctPlaybackEpisodes,
   evaluatePlaybackReportDecision,
   normalizePlaybackWriterKey,
   playbackReportSessionId,
+  type PlaybackEpisodeMark,
   type PlaybackReportResult,
   type PlaybackReportWriteInput,
   type PlaybackWriterRecord,
@@ -104,6 +106,7 @@ import {
   MUSE_TOOL_CALL_SETTING_PREFIX,
   MUSE_VALID_SQL_PREDICATE,
   SYNC_LOCAL_PRESENCE_SQL,
+  credentialRowsSql, credentialUpdate, type CredentialRow,
   readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, SYNC_STATE_SELECT, syncStateWriteStatement, syncPortableDriveKey, type SyncStateResetGuard,
   type SyncProjection, type SyncProjectionCommit, type SyncStateKey, type SyncStateRow, type SyncStateWrite, type SyncStateReceipt,
   buildMuseMessageSearchSnippet,
@@ -122,6 +125,8 @@ import {
   type QueuedRunDriveFilter,
   type ReserveWorkflowRunInput,
   type SaveWorkflowRunSnapshotInput,
+  type PlaybackSeason,
+  type PlaybackSeasonScope,
   type TrackedSeasonState,
   validateWorkflowRunSnapshot,
   findStagingRecoveryIn,
@@ -136,6 +141,7 @@ import {
   type WorkflowRunReservationResult,
   type WorkflowRepository,
 } from "./repository.js";
+import { LAN_AUTH_SETTING_KEY, type BrowserAccessChange } from "./account-credentials.js";
 import type {
   Account,
   ConnectedStorage,
@@ -179,6 +185,11 @@ import {
 } from "./user-requests.js";
 
 type Queryable = Pool | PoolClient;
+
+// The episode primary key starts with (season, drive). Aggregate that slice once
+// per result row so neither the season nor its title is repeated per episode.
+const SEASON_EPISODES_SQL = `COALESCE((SELECT json_agg(e.payload) FROM episode_states e
+  WHERE e.tracked_season_id = s.id AND e.connected_storage_id = s.connected_storage_id), '[]'::json)`;
 
 // Same coherent model as the SQLite repo: each table is id (+ scope cols) plus a
 // jsonb `payload` holding the domain object. node-postgres returns jsonb columns
@@ -267,7 +278,7 @@ const SCHEMA = `
   ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remote_device text;
   ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remote_entry text;
   ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remote_origin text;
-  DELETE FROM sessions WHERE remote_entry IS NULL OR remote_origin IS NULL;
+  DELETE FROM sessions WHERE remote_entry IS NULL OR remote_entry NOT IN ('opentunnel', 'proxy', 'lan') OR remote_origin IS NULL;
   CREATE TABLE IF NOT EXISTS connected_storages (
     id text PRIMARY KEY,
     account_id text NOT NULL,
@@ -356,7 +367,9 @@ const SCHEMA = `
     value text NOT NULL,
     PRIMARY KEY (account_id, key)
   );
-  CREATE INDEX IF NOT EXISTS account_settings_key_value ON account_settings (key, value);
+  -- Long encrypted values are incompressible and exceed the btree item limit.
+  CREATE INDEX IF NOT EXISTS account_settings_key_prefix ON account_settings (key, substr(value, 1, 64));
+  DROP INDEX IF EXISTS account_settings_key_value;
   CREATE TABLE IF NOT EXISTS drive_space_cache (
     storage_id text PRIMARY KEY,
     total_bytes bigint NOT NULL,
@@ -510,6 +523,8 @@ const SCHEMA = `
     UNIQUE (account_id, key)
   );
   ALTER TABLE tracked_seasons ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
+  CREATE INDEX IF NOT EXISTS media_titles_tmdb_type ON media_titles ((payload->>'tmdbId'), (payload->>'type'));
+  CREATE INDEX IF NOT EXISTS tracked_seasons_title_account ON tracked_seasons (media_title_id, account_id);
   ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
   CREATE INDEX IF NOT EXISTS workflow_runs_season_account ON workflow_runs (tracked_season_id, account_id);
   CREATE INDEX IF NOT EXISTS notifications_workflow_run ON notifications (workflow_run_id);
@@ -1356,6 +1371,14 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     });
   }
 
+  async confirmCompletedSeasonEnd({ season, accountId, connectedStorageId }: TrackedSeasonState): Promise<void> {
+    if (season.status !== "completed") return;
+    await this.ensureSchema();
+    await this.pool.query(`UPDATE tracked_seasons SET payload = payload || '{"broadcastStatus":"ended"}'::jsonb
+      WHERE id = $1 AND account_id = $2 AND connected_storage_id = $3 AND payload = $4::jsonb`,
+      [season.id, accountId, connectedStorageId ?? UNSCOPED_STORAGE, json(season)]);
+  }
+
   async getTrackedSeasonState(
     trackedSeasonId: string,
     scopeArg: ScopeArg = undefined,
@@ -1389,56 +1412,70 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     };
   }
 
-  async listTrackedSeasonStates(
-    scopeArg: ScopeArg = undefined,
-  ): Promise<TrackedSeasonState[]> {
-    const scope = normalizeScope(scopeArg);
+  async listPlaybackSeasons(scope: PlaybackSeasonScope): Promise<PlaybackSeason[]> {
     await this.ensureSchema();
-    const result = await this.pool.query(
-      "SELECT payload, connected_storage_id FROM tracked_seasons " +
-        "WHERE account_id = $1 AND ($2::text IS NULL OR connected_storage_id = $2)",
-      [scope.accountId, scope.connectedStorageId],
-    );
-    const states: TrackedSeasonState[] = [];
-    for (const row of result.rows) {
-      const season = row.payload as TrackedSeason;
-      // Hides rows the previous janitor wrote.
-      if (isStagingJanitorId(season.id)) {
-        continue;
-      }
-      states.push({
-        accountId: scope.accountId,
-        connectedStorageId: storageFromColumn(row.connected_storage_id),
-        title: await this.requireTitle(this.pool, season),
-        season,
-        episodes: await this.selectEpisodeStates(this.pool, season.id, (row.connected_storage_id as string | null) ?? UNSCOPED_STORAGE),
-      });
-    }
-    return states.sort(compareTrackedSeasonStates);
+    const result = await this.pool.query<{ season: TrackedSeason; connected_storage_id: string; episodes: EpisodeState[] }>(`
+      SELECT s.payload AS season, s.connected_storage_id, ${SEASON_EPISODES_SQL} AS episodes
+      FROM tracked_seasons s JOIN media_titles t ON t.id = s.media_title_id
+      WHERE s.account_id = $1 AND t.payload->>'tmdbId' = $2 AND t.payload->>'type' = $3
+        AND s.id NOT LIKE 'staging-janitor%'
+        AND ($4::text IS NULL OR s.payload->>'seasonNumber' = $4)`,
+      [scope.accountId, scope.tmdbId, scope.mediaType, scope.seasonNumber ?? null]);
+    return result.rows.filter(row => !isStagingJanitorId(row.season.id)).map(row => ({
+      connectedStorageId: storageFromColumn(row.connected_storage_id),
+      season: row.season,
+      episodes: row.episodes.sort((a, b) => compareEpisodeCodes(a.episodeCode, b.episodeCode)),
+    }));
+  }
+
+  async getTrackedArtwork(type: MediaType, tmdbId: number) {
+    await this.ensureSchema();
+    // 与原图片路径保持相同的作品类型和追踪范围，排除清理任务的临时记录。
+    const { rows } = await this.pool.query<{ posterPath: string | null; backdropPath: string | null }>(`
+      SELECT NULLIF(t.payload->>'posterPath', '') AS "posterPath", NULLIF(t.payload->>'backdropPath', '') AS "backdropPath"
+      FROM media_titles t
+      WHERE t.payload->>'type' = $1 AND t.payload->>'tmdbId' = $2
+        AND EXISTS (
+          SELECT 1 FROM tracked_seasons s
+          WHERE s.media_title_id = t.id AND s.id NOT LIKE 'staging-janitor%'
+        )
+      ORDER BY NULLIF(t.payload->>'posterPath', '') IS NULL, NULLIF(t.payload->>'backdropPath', '') IS NULL, t.id COLLATE "C"
+      LIMIT 1`, [type, String(tmdbId)]);
+    return rows[0] ?? null;
+  }
+
+  async listTrackedSeasonStates(scopeArg?: ScopeArg): Promise<TrackedSeasonState[]> {
+    return this.selectTrackedSeasonStates(normalizeScope(scopeArg));
   }
 
   async listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]> {
+    return this.selectTrackedSeasonStates();
+  }
+
+  private async selectTrackedSeasonStates(scope?: WorkflowScope): Promise<TrackedSeasonState[]> {
     await this.ensureSchema();
-    const result = await this.pool.query(
-      "SELECT payload, account_id, connected_storage_id FROM tracked_seasons",
-    );
-    const states: TrackedSeasonState[] = [];
-    for (const row of result.rows) {
-      const season = row.payload as TrackedSeason;
-      // Hides rows the previous janitor wrote.
-      if (isStagingJanitorId(season.id)) {
-        continue;
+    // LEFT JOIN preserves requireTitle's error for a dangling season. Each row
+    // is decoded independently, even when several drives share the same title.
+    const { rows } = await this.pool.query<{
+      account_id: string; connected_storage_id: string; title: MediaTitle | null; season: TrackedSeason; episodes: EpisodeState[];
+    }>(`
+      SELECT s.account_id, s.connected_storage_id, t.payload AS title, s.payload AS season, ${SEASON_EPISODES_SQL} AS episodes
+      FROM tracked_seasons s LEFT JOIN media_titles t ON t.id = s.media_title_id
+      WHERE s.id NOT LIKE 'staging-janitor%'
+        ${scope ? "AND s.account_id = $1 AND ($2::text IS NULL OR s.connected_storage_id = $2)" : ""}`,
+      scope ? [scope.accountId, scope.connectedStorageId] : []);
+    return rows.filter(row => !isStagingJanitorId(row.season.id)).map(row => {
+      const { title, season, episodes } = row;
+      if (!title) {
+        throw new Error(`Missing media title ${season.mediaTitleId} for tracked season ${season.id}`);
       }
-      const accountId = (row.account_id as string | undefined) ?? DEFAULT_ACCOUNT_ID;
-      states.push({
-        accountId,
+      return {
+        accountId: row.account_id ?? DEFAULT_ACCOUNT_ID,
         connectedStorageId: storageFromColumn(row.connected_storage_id),
-        title: await this.requireTitle(this.pool, season),
-        season,
-        episodes: await this.selectEpisodeStates(this.pool, season.id, (row.connected_storage_id as string | null) ?? UNSCOPED_STORAGE),
-      });
-    }
-    return states.sort(compareTrackedSeasonStates);
+        title, season,
+        episodes: episodes.sort((a, b) => episodeNumberFromCode(a.episodeCode) - episodeNumberFromCode(b.episodeCode)),
+      };
+    }).sort(compareTrackedSeasonStates);
   }
 
   async listEpisodeStates(
@@ -1699,6 +1736,21 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       throw error;
     } finally {
       client.release();
+    }
+  }
+
+  async migrateCredentials(
+    names: readonly string[],
+    transform: (row: CredentialRow) => string | null,
+    options?: { dryRun?: boolean },
+  ) {
+    await this.ensureSchema();
+    const { rows } = await this.pool.query<CredentialRow>(credentialRowsSql(names.length, false), [...names]);
+    for (const row of rows) {
+      const next = transform(row);
+      if (next === null || options?.dryRun) continue;
+      const { sql, values } = credentialUpdate(row, next, false);
+      await this.pool.query(sql, values);
     }
   }
 
@@ -2020,7 +2072,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     });
   }
 
-  async findAccountBySetting(key: string, value: string): Promise<Account | null> {
+  async findAccountBySetting(key: string, value: string, blindIndex?: string): Promise<Account | null> {
     await this.ensureSchema();
     const result = await this.pool.query<{
       id: string;
@@ -2032,8 +2084,9 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     }>(
       "SELECT a.id, a.username, a.password_hash, a.group_id, a.is_owner, a.created_at " +
         "FROM accounts a JOIN account_settings s ON s.account_id = a.id " +
-        "WHERE s.key = $1 AND s.value = $2 LIMIT 2",
-      [key, value],
+        "WHERE s.key = $1 AND substr(s.value, 1, 64) IN (substr($2, 1, 64), $3) " +
+        "AND (s.value = $2 OR substr(s.value, 1, 64) = $3) LIMIT 2",
+      [key, value, blindIndex ?? null],
     );
     // Fail closed if duplicate setting values match multiple accounts.
     if (result.rows.length !== 1) return null;
@@ -2245,21 +2298,14 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   }
 
   async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
-    if (!hash) return false;
-    return this.withTransaction(async client => {
-      const updated = await client.query(
-        "UPDATE accounts SET password_hash = $1 WHERE id = $2 AND password_hash = ''", [hash, accountId]);
-      if (!updated.rowCount) return false;
-      await client.query("DELETE FROM sessions WHERE account_id = $1", [accountId]);
-      return true;
-    });
+    return !!hash && this.updateBrowserAccess(accountId, { expectedHash: "", passwordHash: hash });
   }
 
   private sessionFromRow(row: Record<string, unknown>): Session {
     return {
       ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
       ...(row.remote_origin ? { remoteOrigin: String(row.remote_origin) } : {}),
-      ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" ? { remoteEntry: row.remote_entry } : {}),
+      ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" || row.remote_entry === "lan" ? { remoteEntry: row.remote_entry } : {}),
       id: String(row.id),
       accountId: String(row.account_id),
       expiresAt: String(row.expires_at),
@@ -2323,9 +2369,28 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   }
 
   async setAccountPassword(accountId: string, passwordHash: string): Promise<void> {
-    await this.withTransaction(async client => {
-      await client.query("UPDATE accounts SET password_hash = $1 WHERE id = $2", [passwordHash, accountId]);
-      await client.query("DELETE FROM sessions WHERE account_id = $1", [accountId]);
+    await this.updateBrowserAccess(accountId, { passwordHash });
+  }
+
+  async updateBrowserAccess(accountId: string, change: BrowserAccessChange): Promise<boolean> {
+    const toggle = "requireLanAuth" in change;
+    if (toggle && (accountId !== DEFAULT_ACCOUNT_ID || !change.expectedHash)) return false;
+    return this.withTransaction(async client => {
+      const updated = await client.query(
+        "UPDATE accounts SET password_hash = COALESCE($1, password_hash) WHERE id = $2 AND ($3::text IS NULL OR password_hash = $3)",
+        [toggle ? null : change.passwordHash, accountId, change.expectedHash ?? null]);
+      if (!updated.rowCount) return false;
+      if (toggle && change.requireLanAuth) {
+        await client.query("INSERT INTO app_settings (key, value) VALUES ($1, '1') ON CONFLICT (key) DO UPDATE SET value = '1'", [LAN_AUTH_SETTING_KEY]);
+      } else if (accountId === DEFAULT_ACCOUNT_ID && (toggle || !change.passwordHash)) {
+        await client.query("DELETE FROM app_settings WHERE key = $1", [LAN_AUTH_SETTING_KEY]);
+      }
+      await client.query("DELETE FROM sessions WHERE account_id = $1 AND (NOT $2::boolean OR remote_entry = 'lan')", [accountId, toggle]);
+      const s = change.replacement;
+      if (s) await client.query(
+        "INSERT INTO sessions (id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        [s.id, accountId, s.expiresAt, s.createdAt, s.remoteDevice, s.remoteOrigin, s.remoteEntry]);
+      return true;
     });
   }
 
@@ -2780,6 +2845,51 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
           [...filterParams, input.now],
         );
       }
+    });
+  }
+
+  async markPlaybackEpisodes(input: PlaybackEpisodeMark): Promise<void> {
+    input.signal?.throwIfAborted();
+    const targets = distinctPlaybackEpisodes(input.targets);
+    const { accountId, tmdbId, mediaType, source, played, now } = input;
+    if (!targets.length) return;
+    await this.ensureSchema();
+    await this.withTransaction(async (client) => {
+      const titleKey = playbackTitleLockKey(accountId, "tv", tmdbId);
+      await acquirePlaybackLocks(client, new Map([[titleKey, "exclusive"]]), []);
+      input.signal?.throwIfAborted();
+      // Zip the arrays so a sparse selection cannot turn into a season × episode cross product.
+      const params = [accountId, tmdbId, targets.map(t => t.seasonNumber), targets.map(t => t.episodeNumber), now];
+      const selected = "unnest($3::int[], $4::int[]) AS selected(season, episode)";
+      if (played) {
+        await client.query(`
+          INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number,
+            position_ticks, duration_ticks, played, play_count, last_played_at)
+          SELECT $1, $2, $6, season, episode, 0, 0, true, 1, $5 FROM ${selected}
+          ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET
+            position_ticks = 0, played = true, last_played_at = excluded.last_played_at,
+            play_count = playback_progress.play_count + CASE WHEN playback_progress.played THEN 0 ELSE 1 END`,
+          [...params, mediaType]);
+      } else {
+        await client.query(`
+          UPDATE playback_progress SET position_ticks = 0, played = false, last_played_at = $5 FROM ${selected}
+          WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $6 AND season_number = season AND episode_number = episode
+            AND (played OR position_ticks <> 0 OR last_played_at <> '')`, [...params, mediaType]);
+      }
+      await client.query(`
+        UPDATE playback_writer_sessions SET retired = true, updated_at = $5 FROM ${selected}
+        WHERE account_id = $1 AND media_namespace = 'tv' AND tmdb_id = $2
+          AND season_number = season AND episode_number = episode AND NOT retired
+          AND (session_id <> '' OR generation = 0)`, params);
+      await client.query(`
+        INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number,
+          source, session_id, generation, terminal, resumed, updated_at)
+        SELECT $1, 'tv', $2, season, episode, $6, '', 1, true, false, $5 FROM ${selected}
+        ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET
+          source = excluded.source, session_id = '', generation = playback_writers.generation + 1, last_order = NULL,
+          terminal = true, resumed = false, last_receipt_json = NULL, updated_at = excluded.updated_at`,
+        [...params, source]);
+      input.signal?.throwIfAborted();
     });
   }
 

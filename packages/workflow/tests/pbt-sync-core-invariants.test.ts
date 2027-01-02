@@ -353,6 +353,7 @@ describe("typed joins", () => {
     verifiedAt: fc.constantFrom(null, "0010", "0020"), recordedAt: fc.constantFrom(null, "0000", "0015") });
   assertLaws("title", fc.record({ title: text, poster: text, aliases: fc.array(fc.string({ maxLength: 3 }), { maxLength: 3 }) }));
   assertLaws("season", fc.record({ latestAiredEpisode: fc.oneof(fc.nat(6), fc.constant(null)), totalEpisodes: fc.nat(10), status: text,
+    broadcastStatus: fc.constantFrom("ongoing" as const, "ended" as const),
     qualityPreference: text, latestAiredSource: text, storageDirectoryId: text, directoryEpoch: fc.constantFrom("001", "002") }, { requiredKeys: ["totalEpisodes"] }));
   assertLaws("episode", fc.dictionary(fc.constantFrom("E01", "E02", "E03"), fc.record({
     status: fc.constantFrom("obtained" as const, "pending" as const, "missing" as const, "failed" as const), verifiedFileIds: files,
@@ -381,6 +382,16 @@ describe("typed joins", () => {
       const later = env<SeasonPayload>({storageDirectoryId:"real",directoryEpoch:"002"}, 18);
       expect(mergeSyncEnvelope("season",merged,later).payload?.storageDirectoryId).toBe("real");
     }), options);
+  });
+
+  it("preserves a growing season across legacy peer edits until a newer confirmed end or untrack", () => {
+    const ongoing = env<SeasonPayload>({ totalEpisodes: 5, broadcastStatus: "ongoing", status: "active" }, 1);
+    const legacy = env<SeasonPayload>({ totalEpisodes: 5, status: "completed", storageDirectoryId: "drive" }, 2);
+    const result = mergeSyncEnvelope("season", ongoing, legacy);
+    expect(result.payload).toMatchObject({ broadcastStatus: "ongoing", status: "active", storageDirectoryId: "drive" });
+    const ended = env<SeasonPayload>({ totalEpisodes: 6, broadcastStatus: "ended", status: "completed" }, 3);
+    expect(mergeSyncEnvelope("season", result, ended).payload).toMatchObject({ broadcastStatus: "ended", status: "completed" });
+    expect(mergeSyncEnvelope("season", result, { ...ended, deleted: true, payload: null }).deleted).toBe(true);
   });
 
   it("keeps title facets and season maxima while resolving independently stamped scalars", () => {
@@ -495,7 +506,7 @@ describe("typed joins", () => {
     expect(appendWorkspaceAncestor(next, next.content, next.contentHash)).toEqual(next);
   });
 
-  it("joins drive credential epochs separately from CIDs, and sanitizes all six providers", () => {
+  it("joins drive credential epochs separately from CIDs, and sanitizes all seven providers", () => {
     const a = env(drive({ credentialEpoch: 9, credential: '{"accessToken":"durable"}', rootCid: "900719925474099313" }), 1);
     const b = env(drive({ credentialEpoch: 8, credential: null, rootCid: "", tvCid: "900719925474099312" }), 2);
     expect(mergeSyncEnvelope("drive", a, b).payload).toMatchObject({ credentialEpoch: 9, credential: a.payload?.credential,
@@ -516,6 +527,9 @@ describe("typed joins", () => {
     expect(() => sanitizeCredentialForSync("tianyi", "sessionKey=unstructured")).toThrow();
     const tuple = '{ "accessToken": "a", "refreshToken": "b", "deviceId": "did" }';
     expect(sanitizeCredentialForSync("guangya", tuple)).toBe(tuple);
+    expect(JSON.parse(sanitizeCredentialForSync("pikpak",
+      '{"accessToken":"a","refreshToken":"r","id_token":"private","deviceCode":"private","meta":{"credentialEpoch":2,"private":"value"}}')))
+      .toEqual({ accessToken: "a", refreshToken: "r", meta: { credentialEpoch: 2 } });
     expect(sanitizeCredentialForSync("115", "UID=1_A; CID=xyz")).toBe("UID=1_A; CID=xyz");
     expect(sanitizeCredentialForSync("123", '{"token":"b"}')).toBe('{"token":"b"}');
   });

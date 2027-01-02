@@ -34,12 +34,15 @@ import { CinemaWelcome } from "./cinema-welcome";
 import { SyncPanel } from "./sync-panel";
 import { SyncSection } from "./sync-section";
 import { SyncShowcase } from "./sync-showcase";
+import { needsHostSetup } from "./sync-payment";
+import { CinemaDevices } from "../cinema-devices";
 import { QuickLoginCode } from "./quick-login";
-import { DriveSharing } from "./sync-management";
+import { DriveSharing, ManageCinema } from "./sync-management";
 import { SyncConfirm } from "./sync-ui";
 import { Dialog } from "../ui/dialog";
 
 const f = vi.hoisted(() => ({ demo: vi.fn(), owner: vi.fn(), accountView: vi.fn(), repo: vi.fn() }));
+vi.mock("server-only", () => ({}));
 vi.mock("react", async load => ({ ...await load<typeof import("react")>() }));
 vi.mock("next/server", () => ({ connection: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
@@ -47,14 +50,16 @@ vi.mock("../../app/actions", () => ({ beginStandaloneCinemaAction: vi.fn() }));
 vi.mock("../../lib/use-router", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 vi.mock("../../lib/demo-mode", () => ({ isDemoMode: f.demo }));
 vi.mock("../../lib/settings-attention-server", () => ({ resolveCurrentIsOwner: f.owner }));
-vi.mock("../../lib/workflow-runtime", () => ({ getWorkflowRepository: f.repo }));
+vi.mock("../../lib/workflow-runtime", async load => ({
+  ...await load<typeof import("../../lib/workflow-runtime")>(), getWorkflowRepository: f.repo,
+}));
 // Keep the real dialog and its controls inline during server rendering.
 vi.mock("@radix-ui/react-dialog", async original => ({
   ...await original<typeof import("@radix-ui/react-dialog")>(), Portal: ({ children }: { children: ReactNode }) => children,
 }));
 
 const now = 1_800_000_000_000;
-const drives: AccountView["drives"] = ["pan115", "quark", "uc", "guangya", "pan123", "tianyi"].map((provider, i) =>
+const drives: AccountView["drives"] = ["pan115", "quark", "uc", "guangya", "pan123", "tianyi", "pikpak"].map((provider, i) =>
   ({ storageId: "drive-" + i, provider, label: "", mode: i === 4 ? "local_override" : "synced" }));
 const solo: AccountView = { enabled: false, role: "standalone", phase: "standalone", surface: "desktop", online: false,
   serverNow: now, passEnd: null, observedAt: null, lastSuccessAt: null, scope: "scope-hidden", revision: 1, localLabel: "书房电脑",
@@ -69,6 +74,10 @@ const active: AccountView = { ...solo, enabled: true, phase: "mounted", role: "h
   })) };
 const guest: AccountView = { ...active, role: "viewer", mayRequestOwnDeletion: false, mayBill: false,
   devices: active.devices!.map((d, i) => ({ ...d, self: i === 2 })) };
+const unjoinedHost: AccountView = { ...solo, phase: "account", accountState: "inactive", hasCinema: false, drives,
+  online: true, mayBill: true, mayRequestOwnDeletion: true, email: active.email! };
+const paidHost: AccountView = { ...unjoinedHost, accountState: "needs_host", passEnd: now + 365 * 86_400_000 };
+const checkout = "https://sync.mediaryscout.app/checkout?plan=year#t=" + "d".repeat(43);
 const render = (s: AccountView, child?: ReactNode) => renderToStaticMarkup(createElement(CinemaAccountProvider,
   { initial: deviceSummary(s), children: child ?? createElement(SyncPanel, { initialStatus: s }) }));
 
@@ -352,18 +361,23 @@ describe("v2 account and device controls", () => {
     vi.stubGlobal("fetch", fetch);
     const html = render(solo);
     expect(html.match(/用邮箱开通或登录/g)).toHaveLength(1);
-    expect(html).toContain(">连接已有影院</button>");
+    expect(html).toContain(">用邮箱开通或登录</button>");
     expect(html).not.toContain("扫码加入家里的影院");
     expect(html).not.toMatch(/MS1-|邀请码|自建|恢复密钥|同步服务地址|m2-device-warning|登录已有账号|开通多端同步|夸克、UC 仅/);
     expect(html.match(/role="tab"/g)).toHaveLength(4);
     for (const text of [
       "接着看", "片库与追更", "Cue 记得你", "客厅电视", "iPhone", "最多 5 台设备", "¥68", "¥10", "180 天",
-      "115", "夸克", "UC", "光鸭", "123", "天翼", "六大网盘组内共用后", "外网也能直接播放", "巡影不做公网中转", "客厅电视用短码连接",
+      "115", "夸克", "UC", "光鸭", "123", "天翼", "PikPak", "七大网盘组内共用后", "外网也能直接播放", "巡影不做公网中转", "客厅电视用短码连接",
     ]) {
       expect(html).toContain(text);
     }
     const nas = render({ ...solo, surface: "nas" });
     for (const showcase of [html, nas]) {
+      const intro = showcase.slice(0, showcase.indexOf("用邮箱开通或登录"));
+      expect(intro).toContain("¥10/月 · ¥68/年");
+      expect(intro).toContain("1 台主机（电脑或 NAS）");
+      expect(intro).toContain("最多 4 台观影设备");
+      expect(showcase).not.toMatch(/自动开通|连接已有影院/);
       expect(showcase.replace(/<[^>]+>/g, "")).toContain("手机或平板可扫描主机「影院设备」里的二维码，或用同一邮箱登录；另一台电脑用邮箱登录；客厅电视用短码连接。");
     }
     expect(nas.match(/用邮箱开通或登录/g)).toHaveLength(1);
@@ -371,6 +385,26 @@ describe("v2 account and device controls", () => {
     const mobile = render({ ...solo, surface: "mobile" });
     expect(mobile).toContain("扫码加入家里的影院");
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(["desktop", "nas", "mobile"] as const)("explains requirements before OTP on %s", surface => {
+    const state = { ...solo, surface };
+    const email = renderScreen(state, "email");
+    const { draw } = dialogSession(state, "email");
+    const menu = draw(() => CinemaDevices({ visible: true, toggle: vi.fn() }));
+    const intro = findControl(menu, p => p.className === "m2-devices-intro");
+    const copy = renderToStaticMarkup(intro.children as ReactNode);
+    for (const text of [email, copy]) {
+      expect(text).not.toContain("自动开通");
+      expect(text).toContain("电脑或 NAS");
+      if (surface === "mobile") {
+        expect(text).not.toMatch(/¥|通行证|开通|支付/);
+      } else {
+        expect(text).toContain("¥10/月 · ¥68/年");
+        expect(text).toContain("1 台主机");
+        expect(text).toContain("最多 4 台观影设备");
+      }
+    }
   });
 
   it("derives showcase capacity copy from the supplied device limit", () => {
@@ -433,16 +467,24 @@ describe("v2 account and device controls", () => {
       expect(html).not.toMatch(/开通|通行证|月卡|年卡|套餐|续费|购买|付款|支付|结账|checkout|¥|￥|收银|外部浏览器/);
     }
   });
-  it("keeps all six choices distinct, including an existing local-only 123 login", () => {
+  it("directs a verified phone without a cinema to the host, even when the pass is active", () => {
+    const phone = { ...paidHost, surface: "mobile" as const };
+    for (const view of [render(phone), renderConsent(phone)]) {
+      expect(view).toContain("电脑或 NAS");
+      expect(view).toContain("同一邮箱");
+      expect(view).not.toMatch(/通行证|付款|开通|续费|¥|设为影院主机/);
+    }
+  });
+  it("keeps all seven choices distinct, including an existing local-only 123 login", () => {
     const html = renderToStaticMarkup(createElement(DriveChoices, { drives, modes: {}, disabled: false, choose: vi.fn() }));
     expect(html).not.toContain("<select");
     for (const d of drives) {
       expect(html).toContain('src="/brands/' + d.provider + '.svg"');
     }
-    expect(html.match(/aria-checked="true"/g)).toHaveLength(5);
+    expect(html.match(/aria-checked="true"/g)).toHaveLength(6);
     expect(html.match(/aria-checked="false"/g)).toHaveLength(1);
     expect(html).toMatch(/pan123\.svg.*?仅本机登录.*?aria-checked="false"/);
-    for (const brand of ["115", "夸克", "UC", "光鸭", "123", "天翼", "多地同时登录", "凭证不会离开这台设备", "其他设备可以播放这里的内容"]) expect(html).toContain(brand);
+    for (const brand of ["115", "夸克", "UC", "光鸭", "123", "天翼", "PikPak", "多地同时登录", "凭证不会离开这台设备", "其他设备可以播放这里的内容"]) expect(html).toContain(brand);
   });
   it.each(drives)("R1 F4 never labels a pending $provider credential local-only or shared", drive => {
     const pending: AccountView = { ...active, drives: [{ ...drive, mode: "local_override", sharePending: true }] };
@@ -577,7 +619,7 @@ describe("v2 account and device controls", () => {
     expect(previewPrompt).toContain("本机已有的片库会先让你预览。");
     expect(renderSwitch({ ...solo, surface: "nas", hasCinema: true, hasLocalLibrary: true })).toContain("请先退出当前步骤并完成合并预览确认。");
   });
-  it("keeps four real seats first with six drives and a ten-day pass, without the order queue row", () => {
+  it("keeps four real seats first with seven drives and a ten-day pass, without the order queue row", () => {
     const state = { ...active, devices: active.devices!.slice(0, 4), orders: [{
       state: "running" as const, key: "job", title: "订单详情", op: "track" as const, since: now, requestedByLabel: null, executorLabel: null,
     }] };
@@ -731,6 +773,261 @@ describe("v2 account and device controls", () => {
     await submitSyncRequest({ op: "revoke-quick" });
     expect(fetch).toHaveBeenCalledWith("/api/sync/v2", expect.objectContaining({ method: "DELETE", keepalive: true }));
     expect(syncError("hidden@example.org")).not.toContain("@");
+  });
+});
+
+describe("first host payment", () => {
+  it("recovers an annual pass paid while closed and creates exactly one vault 29 hours later", async () => {
+    const { managedFixture } = await import("../../lib/sync/test-worker");
+    const test = await managedFixture();
+    try {
+      const app = test.device();
+      await app.login();
+      const before = await app.s.action({ op: "checkout", plan: "year" });
+      expect(before.checkoutPassEnd).toBe(0);
+      await app.s.close();
+      test.f.advance(51_000);
+      test.f.state.passEnd = test.f.clock.now + 365 * 86_400_000;
+      test.f.advance(29 * 3_600_000);
+      const restored = app.open();
+      const cached = await restored.accountView();
+      expect(cached).toMatchObject({ scope: before.scope, hasCinema: false, passEnd: 0 });
+      const checked = await restored.accountView(await restored.action({ op: "check" }, cached.scope));
+      expect(needsHostSetup(deviceSummary(checked))).toBe(true);
+      expect(test.f.hasCinema).toBe(false);
+      const { run, draw, update, api } = dialogSession(checked, "resume-host");
+      vi.stubGlobal("window", { location: { pathname: "/" } });
+      run.mockImplementation(async action => update(await restored.accountView(action.op === "read" ? undefined :
+        await restored.action(action, api.summary.scope))));
+      await fireControl(findControl(draw(), p => p.children === "同意以上网盘范围并设为影院主机"), "onClick");
+      expect(api.account.phase).toBe("mounted");
+      expect(test.f.routes.filter(r => r.startsWith("POST /v2/cinema/"))).toEqual(["POST /v2/cinema/start", "POST /v2/cinema/ready"]);
+      expect(test.f.hasCinema).toBe(true);
+      expect(api.account).toMatchObject({ enabled: true, hasCinema: true, role: "host" });
+    } finally { await test.close(); }
+  });
+
+  function recovery(state: AccountView, step?: "waiting") {
+    vi.useFakeTimers();
+    vi.stubGlobal("window", new EventTarget());
+    vi.stubGlobal("document", Object.assign(new EventTarget(), { visibilityState: "visible" }));
+    const effects: React.EffectCallback[] = [];
+    const { api, draw, run } = dialogSession(state, "consent");
+    api.screen = null;
+    if (step) vi.mocked(React.useState).mockImplementationOnce(() => [step, vi.fn()]);
+    vi.mocked(React.useEffect).mockImplementation(fn => { effects.push(fn); });
+    draw(() => SyncDialogs());
+    const cleanups = effects.map(fn => fn());
+    return { api, run, close: () => cleanups.reverse().forEach(fn => fn?.()) };
+  }
+
+  it("rechecks the cached unpaid account on restart and return from the browser without starting or billing", async () => {
+    const { api, run, close } = recovery(unjoinedHost);
+    run.mockResolvedValue(unjoinedHost);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run).toHaveBeenCalledWith({ op: "check" }, { silent: true, signal: expect.any(AbortSignal) });
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(run).toHaveBeenCalledTimes(1);
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run.mock.calls.map(([a]) => a.op)).toEqual(["check", "check"]);
+    expect(api.open).not.toHaveBeenCalled();
+    close();
+    window.dispatchEvent(new Event("focus"));
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("checks for delayed settlement briefly after dismissal and stops without an indefinite poll", async () => {
+    const { run, close } = recovery(unjoinedHost, "waiting");
+    run.mockResolvedValue(unjoinedHost);
+    await vi.advanceTimersByTimeAsync(120_000);
+    const count = run.mock.calls.length;
+    expect(count).toBeGreaterThan(1);
+    expect(run.mock.calls.every(([a]) => a.op === "check")).toBe(true);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(run).toHaveBeenCalledTimes(count);
+    close();
+  });
+
+  it.each(["desktop", "nas"] as const)("offers fresh approval for a paid %s on restart without silently creating a host", surface => {
+    const { api, run, close } = recovery({ ...paidHost, surface });
+    expect(api.open).toHaveBeenCalledExactlyOnceWith("resume-host");
+    expect(run).not.toHaveBeenCalled();
+    close();
+  });
+
+  it.each([{ surface: "mobile" as const }, { hasCinema: true }, { accountState: "wiping" },
+    { accountState: "preparing" }, { mayRequestOwnDeletion: false }, { upgradeRequired: true }])(
+    "never prompts for host setup or polls in an ineligible state %o", async patch => {
+      const { api, run, close } = recovery({ ...paidHost, ...patch });
+      window.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(api.open).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      close();
+    });
+
+  async function approve(surface: "desktop" | "nas" = "desktop") {
+    const session = dialogSession({ ...unjoinedHost, surface }, "consent");
+    const { draw } = session;
+    const choices = findControl(draw(), p => typeof p.choose === "function");
+    (choices.choose as (id: string, mode: string) => void)("drive-0", "local_override");
+    await fireControl(findControl(draw(), p => p.type === "checkbox"), "onChange", { currentTarget: { checked: true } });
+    await fireControl(findControl(draw(), p => p.children === "去开通通行证"), "onClick");
+    return session;
+  }
+
+  it("automatically continues on browser return with a null initial pass and keeps upload progress visible", async () => {
+    vi.useFakeTimers();
+    const tab = { location: { replace: vi.fn() }, opener: {}, closed: false };
+    vi.stubGlobal("window", Object.assign(new EventTarget(), { open: vi.fn(() => tab) }));
+    vi.stubGlobal("document", new EventTarget());
+    const { run, draw, update } = await approve("nas");
+    const nas = { ...unjoinedHost, surface: "nas" as const };
+    run.mockResolvedValueOnce({ ...nas, checkout, passEnd: null });
+    await fireControl(findControl(draw(), p => p.children === "前往浏览器支付 ¥68"), "onClick");
+    expect(tab.opener).toBeNull();
+    expect(tab.location.replace).toHaveBeenCalledExactlyOnceWith(checkout);
+    const effects: React.EffectCallback[] = [];
+    vi.mocked(React.useEffect).mockImplementation(fn => { effects.push(fn); });
+    draw();
+    const cleanups = effects.map(fn => fn());
+    try {
+      run.mockImplementationOnce(async () => update({ ...paidHost, surface: "nas" }))
+        .mockImplementationOnce(async () => update({ ...active, surface: "nas", phase: "preparing", preparingActive: true }));
+      window.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(run.mock.calls.map(([a]) => a.op)).toEqual(["checkout", "check", "start"]);
+      expect(findControl(draw(), p => !!p.title).title).toBe("正在加密上传片库");
+    } finally { cleanups.reverse().forEach(fn => fn?.()); }
+  });
+
+  it.each(["account-A", "account-B"])("keeps host consent on account-A when check queues %s", async scope => {
+    const approved = { ...paidHost, scope: "account-A" };
+    const observed = { ...paidHost, scope, revision: 3 };
+    let provider!: ReturnType<typeof syncClient.useCinemaAccount>;
+    function Probe() {
+      provider = syncClient.useCinemaAccount();
+      return null;
+    }
+    render(approved, createElement(Probe));
+    const { run, draw } = dialogSession(approved, "resume-host");
+    run.mockImplementation(provider.run);
+    const sent: { op: string; scope: string | null }[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      const op = init.method === "GET" ? "read" : JSON.parse(String(init.body)).op;
+      sent.push({ op, scope: new Headers(init.headers).get("X-Mediary-View") });
+      if (op === "check") {
+        provider.observe(deviceSummary(observed));
+        return Response.json({ ok: true, status: { ...approved, revision: 2 } });
+      }
+      return Response.json({ ok: true, status: observed });
+    });
+    await fireControl(findControl(draw(), p => p.children === "同意以上网盘范围并设为影院主机"), "onClick");
+    await provider.run({ op: "read" });
+    expect(sent).toEqual([
+      { op: "check", scope: approved.scope },
+      ...(scope === approved.scope ? [{ op: "start", scope: approved.scope }] : []),
+      { op: "read", scope },
+    ]);
+  });
+
+  it("requires fresh consent if drives change during a one-click resume", async () => {
+    const { run, draw, update } = dialogSession(paidHost, "resume-host");
+    run.mockImplementationOnce(async () => update({ ...paidHost, drives: drives.slice(1) }));
+    await fireControl(findControl(draw(), p => p.children === "同意以上网盘范围并设为影院主机"), "onClick");
+    expect(run.mock.calls.map(([a]) => a.op)).toEqual(["check"]);
+    expect(findControl(draw(), p => p.type === "checkbox").checked).toBe(false);
+    expect(findControl(draw(), p => p.children === "开始同步").disabled).toBe(true);
+  });
+
+  it("waits for account details instead of showing empty drives while restoring a paid setup", () => {
+    const loading = renderScreen(paidHost, "resume-host", "read");
+    expect(loading).toContain("正在读取本机网盘");
+    expect(loading).not.toMatch(/本机暂未登录网盘|同意以上网盘范围/);
+  });
+
+  it("checks the updated lease instead of reopening checkout when a renewal has settled", async () => {
+    const open = vi.fn(() => null);
+    vi.stubGlobal("window", { open, mediaryDesktop: { isDesktop: true } });
+    const { run, draw, update } = dialogSession(active, "checkout");
+    const extended = active.passEnd! + 365 * 86_400_000;
+    run.mockResolvedValueOnce({ ...active, checkout, checkoutPassEnd: active.passEnd! })
+      .mockResolvedValueOnce({ ...active, checkout, checkoutPassEnd: extended })
+      .mockImplementationOnce(async () => update({ ...active, passEnd: extended }));
+    await fireControl(findControl(draw(), p => p.children === "前往浏览器支付 ¥68"), "onClick");
+    await fireControl(findControl(draw(), p => p.children === "重新打开结账页"), "onClick");
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls.map(([a]) => a.op)).toEqual(["checkout", "checkout", "check"]);
+    expect(findControl(draw(), p => !!p.title).title).toBe("同步已续费");
+  });
+
+  it.each(["desktop", "nas"] as const)("starts the approved %s host after a first payment with a zero baseline", async surface => {
+    const open = vi.fn(() => null);
+    vi.stubGlobal("window", { open, mediaryDesktop: { isDesktop: surface === "desktop" } });
+    const { run, draw, update } = await approve(surface);
+    run.mockResolvedValueOnce({ ...unjoinedHost, surface, checkout, checkoutPassEnd: 0 });
+    await fireControl(findControl(draw(), p => p.children === "前往浏览器支付 ¥68"), "onClick");
+    if (surface === "desktop") {
+      expect(open).toHaveBeenCalledExactlyOnceWith(checkout, "_blank", "noopener,noreferrer");
+      expect(() => findControl(draw(), p => p.href === checkout)).toThrow();
+    } else {
+      expect(findControl(draw(), p => p.href === checkout).rel).toBe("noopener noreferrer");
+    }
+    run.mockImplementationOnce(async () => update({ ...paidHost, surface, drives: [...drives].reverse() }))
+      .mockImplementationOnce(async () => update({ ...active, surface }));
+    await fireControl(findControl(draw(), p => p.children === "我已付款，检查状态"), "onClick");
+    expect(run.mock.calls.map(([a]) => a.op)).toEqual(["checkout", "check", "start"]);
+    expect(run).toHaveBeenLastCalledWith({ op: "start", driveModes: {
+      ...Object.fromEntries(drives.map(d => [d.storageId, d.mode])), "drive-0": "local_override",
+    } }, { expectedScope: unjoinedHost.scope });
+    expect(findControl(draw(), p => !!p.title).title).toBe("同步已开通");
+  });
+
+  it("uses a pass confirmed by checkout itself without reopening the browser or asking again", async () => {
+    const open = vi.fn();
+    vi.stubGlobal("window", { open, mediaryDesktop: { isDesktop: true }, location: { pathname: "/" } });
+    const { run, draw, update } = await approve();
+    run.mockImplementationOnce(async () => update({ ...paidHost, checkout }))
+      .mockImplementationOnce(async () => update(active));
+    await fireControl(findControl(draw(), p => p.children === "前往浏览器支付 ¥68"), "onClick");
+    expect(run.mock.calls.map(([a]) => a.op)).toEqual(["checkout", "start"]);
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it.each([{ drives: drives.slice(1) }, { hasCinema: true }, { scope: "other-login" }, { mayRequestOwnDeletion: false }])(
+    "does not reuse payment approval when the account or drives change %o", async patch => {
+      vi.stubGlobal("window", { open: vi.fn(() => null), mediaryDesktop: { isDesktop: true } });
+      const { run, draw, update } = await approve();
+      run.mockResolvedValueOnce({ ...unjoinedHost, checkout, passEnd: null });
+      await fireControl(findControl(draw(), p => p.children === "前往浏览器支付 ¥68"), "onClick");
+      run.mockImplementationOnce(async () => update({ ...paidHost, ...patch }));
+      await fireControl(findControl(draw(), p => p.children === "我已付款，检查状态"), "onClick");
+      expect(run.mock.calls.map(([a]) => a.op)).toEqual(["checkout", "check"]);
+    });
+
+  it("takes unjoined owners through approval before checkout, including the account menu", async () => {
+    const { api, draw } = dialogSession(unjoinedHost, "account");
+    const menu = draw(() => ManageCinema({ s: api.summary }));
+    await fireControl(findControl(menu, p => p.id === "sync-account-checkout"), "onClick");
+    expect(api.open).toHaveBeenCalledWith("consent");
+  });
+
+  it.each(["desktop", "nas"] as const)("guides paid %s accounts to explicit host setup instead of renewal", async surface => {
+    const state = { ...paidHost, surface };
+    expect(render(state)).toMatch(/通行证已生效.*设为影院主机/);
+    expect(renderScreen(state, "account")).not.toContain("续费");
+    expect(render(state, createElement(CinemaWelcome, { desktop: surface === "desktop" }))).toContain("设为影院主机");
+    const { run, draw, update } = dialogSession(state, "resume-host");
+    const page = draw();
+    expect(findControl(page, p => typeof p.choose === "function").drives).toEqual(drives);
+    expect(run).not.toHaveBeenCalled();
+    run.mockResolvedValueOnce(state).mockImplementationOnce(async () => update(active));
+    vi.stubGlobal("window", { location: { pathname: "/" } });
+    await fireControl(findControl(page, p => p.children === "同意以上网盘范围并设为影院主机"), "onClick");
+    expect(run.mock.calls.map(([a]) => a.op)).toEqual(["check", "start"]);
+    expect(run).toHaveBeenLastCalledWith({ op: "start", driveModes: Object.fromEntries(drives.map(d => [d.storageId, d.mode])) },
+      { expectedScope: state.scope });
   });
 });
 
@@ -1066,7 +1363,7 @@ it("preserves explicit replace intent for an unjoined desktop with local data ev
     op: "preview",
     driveModes: { [drives[0]!.storageId]: drives[0]!.mode },
     replaceHost: true,
-  });
+  }, { expectedScope: unjoined.scope });
 });
 
 it("invalidates dialog silent refresh settled state when the account changes across non-monotonic detailsRevision hashes", () => {

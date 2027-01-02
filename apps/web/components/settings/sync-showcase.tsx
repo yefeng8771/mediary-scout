@@ -16,7 +16,7 @@ import {
 import { CueFace, MediaryWordmark } from "../mediary-brand";
 import { Button } from "../ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
-import { PASS_PLANS } from "./sync-payment";
+import { hostRequirement, PASS_PLANS, PASS_PRICING } from "./sync-payment";
 import type { DeviceSummary } from "../../lib/sync/device-summary";
 
 function asset(file: string) {
@@ -31,6 +31,7 @@ const drives = [
   ["光鸭", asset("guangya.svg")],
   ["123", asset("pan123.svg")],
   ["天翼", asset("tianyi.svg")],
+  ["PikPak", asset("pikpak.svg")],
 ] as const;
 const prints = [
   ["人生切割术", asset("severance.avif")],
@@ -300,7 +301,7 @@ function Comparison({ viewers }: { viewers: number }) {
     [
       "网盘播放",
       <>
-        六大网盘接入与播放，<span>支持私人影院直连</span>
+        七大网盘接入与播放，<span>支持私人影院直连</span>
       </>,
       <>
         每个网盘可选<span>「组内共用」</span>
@@ -366,9 +367,7 @@ function Joining() {
           <div>
             <b>用邮箱验证</b>
             <p>
-              不用先注册。<span>输入邮箱验证码，</span>
-              <span>新账号自动开通，</span>
-              <span>已有账号直接登录。</span>确认主机和每个网盘的共享范围。
+              在电脑或 NAS 上用邮箱注册或登录。确认主机和每个网盘的共享范围。
             </p>
           </div>
         </li>
@@ -377,7 +376,7 @@ function Joining() {
           <div>
             <b>选时长开通</b>
             <p>
-              月卡或首发年卡，<span>核实付款后生效。</span>
+              月卡或首发年卡，<span>付款后回到巡影，完成主机设置。</span>
               <span>已有通行证可直接使用。</span>
             </p>
           </div>
@@ -433,9 +432,9 @@ export function SyncShowcase({
     <section className="sx" aria-label="多端同步" id="sync-pass">
       <header className="sx-intro">
         <h2>一座影院，不止一块屏幕。</h2>
-        <p className="sx-lede">同一份片库，换个地方接着看。</p>
-        <Button ref={cta} size="sm" className="sx-email" aria-label="连接已有影院，用邮箱开通或登录" disabled={disabled} onClick={onEmail}>
-          连接已有影院
+        <p className="sx-lede">同步通行证 {PASS_PRICING}，不自动续费。<br />{hostRequirement(limit)}</p>
+        <Button ref={cta} size="sm" className="sx-email" disabled={disabled} onClick={onEmail}>
+          用邮箱开通或登录
         </Button>
       </header>
       <SyncStage />
@@ -446,7 +445,7 @@ export function SyncShowcase({
         <section className="sx-stream" aria-labelledby="stream-title">
           <h3 id="stream-title">在家或出门，都直连原盘。</h3>
           <p>
-            六大网盘组内共用后，<span>手机、平板、电脑和客厅电视</span>在外网也能直接播放。<wbr />
+            七大网盘组内共用后，<span>手机、平板、电脑和客厅电视</span>在外网也能直接播放。<wbr />
             <strong>巡影不做公网中转。</strong>
           </p>
           <ul>

@@ -1,4 +1,4 @@
-import { isRemoteRequest, publicScope, singleCookie, REMOTE_INGRESS_HEADER, REMEMBER_SECONDS, TEMPORARY_SESSION_SECONDS, type BrowserScope } from "./request-boundary";
+import { isRemoteRequest, browserScope, singleCookie, REMOTE_INGRESS_HEADER, REMEMBER_SECONDS, TEMPORARY_SESSION_SECONDS, type BrowserScope } from "./request-boundary";
 import { DAILY_SWEEP_TIMES_SETTING_KEY, PATROL_CONCURRENCY_SETTING_KEY } from "@media-track/workflow";
 export { DAILY_SWEEP_TIMES_SETTING_KEY, PATROL_CONCURRENCY_SETTING_KEY };
 import { DEFAULT_DAILY_SWEEP_TIME, HHMM_RE } from "./daily-sweep";
@@ -122,7 +122,10 @@ import {
   generateGuangYaDeviceId,
   GuangYaClient,
   type GuangYaRotation,
-  type GuangYaTokens,
+  PikPakClient,
+  type PikPakRotation,
+  type PikPakTokens,
+  parsePikPakUid,
   isRunOrItsSeasonRecord,
   type QueueClaimOptions,
   type ResolveAccountWorkerContext,
@@ -132,6 +135,8 @@ import {
   verifySession,
   isSessionExpired,
   generateSessionId,
+  LAN_AUTH_SETTING_KEY,
+  type BrowserAccessChange,
   DEFAULT_ACCOUNT_ID,
   pickWorkspaceStorageId,
   resolveQueueStorageChoice,
@@ -177,6 +182,7 @@ import { findDemoCandidateById, findDemoCandidateByTmdbId } from "./demo-candida
 import { seedDemoWorkflowRepository } from "./demo-workflow";
 import { isDemoMode } from "./demo-mode";
 import { isUpdateHoldActive, whileInFlight } from "./update-hold";
+import { classifyDiagnosticErrorCode, recordDiagnosticError } from "./diagnostics/pulse-state";
 import { getCinemaSchedule, completeCinemaSchedule, type CinemaSchedule, canCurrentDeviceRunScheduledPatrol, canStartMediarySyncWorkflowRun, canStartMediarySyncWorkflowRunUnderLock,
   isMediarySyncAcquisitionHeldByPeer, isMediarySyncFollower, isMediarySyncQuarantined,
   PATROL_LEASE_TTL_MS, routeMediarySyncAcquisition, runMediarySyncNow, tryRefreshDriveCredentialFromSyncBeforeFreeze,
@@ -187,6 +193,7 @@ import { DriveLoginMismatch, settingsDriveId } from "./settings-drive";
 import { canManageCinema, canRefreshCinemaDrive, CINEMA_MANAGED_MESSAGE, readCinemaModel } from "./sync/access";
 import { managedFor, subtitleRoot, wakeProgressSync } from "./sync/v2-access";
 import { createProfile, guardedStorage } from "./sync/v2-runtime";
+import { LEGACY_DISCOVERY_CONFIG_KEYS, PrimaryVaultError } from "./sync/primary-vault";
 import { credentialEpoch, credentialMode, DRIVE_MODES_KEY, driveStorageIdForBinding, hasUsableCredential, objectValue, portableDriveKey, type DriveModes } from "./sync/drive-policy";
 import { DEFAULT_AUTO_UPDATE_TIME, isAutoUpdateTime, shouldAutoUpdate } from "./auto-update-schedule";
 
@@ -251,6 +258,18 @@ export async function loginAccount(
   throttleKey?: string,
   browser?: BrowserLogin,
 ): Promise<{ ok: true; accountId: string; signedCookie: string; expiresAt: string } | { ok: false; error: string }> {
+  const verified = await verifyLoginPassword(password, throttleKey);
+  if (!verified.ok) return verified;
+  const { session, signedCookie } = await prepareBrowserSession(browser);
+  const issued = await getWorkflowRepository().createSession(session, verified.hash);
+  if (!issued) return { ok: false, error: "访问密码已改变，请重新登录。" };
+  // A failed insert must never reset the login backoff.
+  recordLoginSuccess(verified.key);
+  return { ok: true, accountId: session.accountId, signedCookie, expiresAt: session.expiresAt };
+}
+
+/** Password management and login share the same failure counter. */
+export async function verifyLoginPassword(password: string, throttleKey?: string) {
   // 无显式 throttleKey 时（库级调用，无请求上下文）退化为仅按身份。
   // 单用户模式忽略用户名（永远是 acct_default），故身份用常量——否则换个
   // 用户名就换一个桶，限流可被直接绕过。
@@ -261,7 +280,7 @@ export async function loginAccount(
   const now = Date.now();
   const verdict = checkLoginAllowed(key, now);
   if (!verdict.allowed) {
-    return { ok: false, error: `尝试过于频繁，请 ${verdict.retryAfterSec} 秒后再试。` };
+    return { ok: false, error: `尝试过于频繁，请 ${verdict.retryAfterSec} 秒后再试。` } as const;
   }
   // 账号缺失时也要走完整验密，否则耗时差异会泄露账号是否存在
   // （空 hash 会在 verifyPassword 的格式校验处提前 return，所以必须给一个真格式的 hash）。
@@ -277,24 +296,23 @@ export async function loginAccount(
   if (!account || !valid || account.passwordHash.length === 0) {
     recordLoginFailure(key, now);
     return {
-      ok: false,
+      ok: false as const,
       error: "密码不正确。",
     };
   }
-  // 先建 session 再清限流桶：建 session 可能抛（DB 故障、取密钥失败），
-  // 那种情况下这次登录并未成功，桶必须保留，否则服务端间歇故障期间
-  // 反复尝试就能一直重置退避。
+  return { ok: true, hash, key } as const;
+}
+
+async function prepareBrowserSession(browser?: BrowserLogin) {
   const id = generateSessionId();
   const signedCookie = signSession(id, await getSessionSecret());
   const createdAt = Date.now();
   const expiresAt = new Date(createdAt + (browser?.remember ? REMEMBER_SECONDS : TEMPORARY_SESSION_SECONDS) * 1000).toISOString();
-  const issued = await repo.createSession({
-    id, accountId: account.id, createdAt: new Date(createdAt).toISOString(), expiresAt,
+  const session = {
+    id, accountId: DEFAULT_ACCOUNT_ID, createdAt: new Date(createdAt).toISOString(), expiresAt,
     ...(browser && { remoteDevice: browser.remoteDevice, remoteEntry: browser.remoteEntry, remoteOrigin: browser.remoteOrigin }),
-  }, hash);
-  if (!issued) return { ok: false, error: "访问密码已改变，请重新登录。" };
-  recordLoginSuccess(key);
-  return { ok: true, accountId: account.id, signedCookie, expiresAt };
+  };
+  return { session, signedCookie };
 }
 
 export async function logoutSession(
@@ -320,8 +338,7 @@ export async function logoutSession(
  *
  * 三态而非布尔：`"unknown"` 表示**读不出来**（DB 抖动、连接池耗尽、故障切换），
  * 它和「没设密码」是完全不同的两件事。若把二者合并，一次数据库抖动就会让
- * 公网访客直接拿到站主身份——读不到状态时必须由调用方按「本地宽容、远程收紧」
- * 分别决策，而不是在这里一律当作开放。
+ * 访客直接拿到站主身份。门禁开启时读取失败必须拒绝访问。
  */
 export type LoginPasswordState = boolean | "unknown";
 
@@ -334,25 +351,38 @@ export async function hasLoginPassword(): Promise<LoginPasswordState> {
   }
 }
 
-/** 单用户模式设置/更新登录密码（`acct_default`）。设置后远程访问即需登录。 */
-export async function setSingleUserPassword(
-  newPassword: string, initial = false,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  if (newPassword.length < 6) {
-    return { ok: false, error: "密码至少 6 位。" };
-  }
-  const repo = getWorkflowRepository();
-  const hash = await hashPassword(newPassword);
-  if (initial) {
-    if (!await repo.setInitialPassword(DEFAULT_ACCOUNT_ID, hash)) return { ok: false, error: "密码已设置，请刷新后重试。" };
-  } else await repo.setAccountPassword(DEFAULT_ACCOUNT_ID, hash);
-  return { ok: true };
+export async function lanAuthRequired(passwordSet?: LoginPasswordState): Promise<boolean> {
+  if (resolveIsDesktop() || passwordSet === false) return false;
+  if (process.env.MEDIA_TRACK_REQUIRE_LAN_AUTH?.trim() !== "1" &&
+      await getWorkflowRepository().getSetting(LAN_AUTH_SETTING_KEY) !== "1") return false;
+  const state = passwordSet ?? await hasLoginPassword();
+  if (state === "unknown") throw new Error("Cannot verify LAN access");
+  return state;
+}
+
+async function updateBrowserAccess(change: BrowserAccessChange, browser?: BrowserLogin) {
+  const replacement = browser && await prepareBrowserSession(browser);
+  const saved = await getWorkflowRepository().updateBrowserAccess(DEFAULT_ACCOUNT_ID, {
+    ...change, ...(replacement && { replacement: replacement.session }),
+  });
+  if (!saved) return { ok: false, error: "访问密码已改变，请刷新后重试。" } as const;
+  return { ok: true, ...(replacement && { signedCookie: replacement.signedCookie, expiresAt: replacement.session.expiresAt }) } as const;
+}
+
+export async function setSingleUserPassword(newPassword: string, expectedHash?: string, browser?: BrowserLogin) {
+  if (newPassword.length < 6) return { ok: false, error: "密码至少 6 位。" } as const;
+  return updateBrowserAccess({
+    passwordHash: await hashPassword(newPassword), ...(expectedHash !== undefined && { expectedHash }),
+  }, browser);
+}
+
+export function setLanAuth(requireLanAuth: boolean, expectedHash: string, browser?: BrowserLogin) {
+  return updateBrowserAccess({ requireLanAuth, expectedHash }, browser);
 }
 
 /** 清除后公网拒绝新会话。 */
-export async function clearSingleUserPassword(): Promise<void> {
-  const repo = getWorkflowRepository();
-  await repo.setAccountPassword(DEFAULT_ACCOUNT_ID, "");
+export async function clearSingleUserPassword(expectedHash: string) {
+  return getWorkflowRepository().updateBrowserAccess(DEFAULT_ACCOUNT_ID, { passwordHash: "", expectedHash });
 }
 
 /** Whether `accountId` holds owner privileges (implicit true in single-user mode,
@@ -488,10 +518,12 @@ export async function resolveSessionAccountId(signed: string, scope: BrowserScop
   return (await browserSession(signed, scope))?.accountId ?? null;
 }
 
-export async function currentBrowser(h: Headers) {
-  const scope = publicScope(h);
+export async function currentBrowser(h: Headers, lanRequired?: boolean) {
   const cookie = singleCookie(h);
-  return scope && cookie ? browserSession(cookie, scope) : null;
+  if (!cookie) return null;
+  const scope = browserScope(h);
+  if (!scope || (scope.remoteEntry === "lan" && !(lanRequired ?? await lanAuthRequired()))) return null;
+  return browserSession(cookie, scope);
 }
 
 /**
@@ -1011,35 +1043,34 @@ export { isRemoteRequest } from "./request-boundary";
 export function resolveSingleUserAccount(opts: {
   hasPassword: LoginPasswordState;
   isRemote: boolean;
+  requireLanAuth?: boolean;
   sessionAccountId: string | null;
 }): string {
-  if (!opts.isRemote) return DEFAULT_ACCOUNT_ID; // LAN 免登录（含状态未知）
+  if (!opts.isRemote && (!opts.requireLanAuth || opts.hasPassword === false)) return DEFAULT_ACCOUNT_ID;
   // 远程：必须持有 acct_default 自己的有效 session，与是否设过密码无关
   return opts.sessionAccountId === DEFAULT_ACCOUNT_ID
     ? DEFAULT_ACCOUNT_ID
     : UNAUTHENTICATED_ACCOUNT_ID;
 }
 
-export async function getCurrentAccountId(): Promise<string> {
-  let h: Headers;
-  try {
-    h = await (await import("next/headers")).headers();
-  } catch {
-    // The in-process worker has no Next request scope.
-    return DEFAULT_ACCOUNT_ID;
+export async function getCurrentAccountId(h?: Headers): Promise<string> {
+  if (!h) {
+    try {
+      h = await (await import("next/headers")).headers();
+    } catch {
+      // The in-process worker has no Next request scope.
+      return DEFAULT_ACCOUNT_ID;
+    }
   }
   if (isDemoMode() || verifiedTailnet(h)) return DEFAULT_ACCOUNT_ID;
   const isRemote = isRemoteRequest(h);
-  if (!isRemote) {
-    return resolveSingleUserAccount({ hasPassword: "unknown", isRemote: false, sessionAccountId: null });
-  }
-  let sessionAccountId: string | null = null;
   try {
-    sessionAccountId = (await currentBrowser(h))?.accountId ?? null;
+    const requireLanAuth = !isRemote && await lanAuthRequired();
+    const browser = isRemote || requireLanAuth ? await currentBrowser(h, requireLanAuth) : null;
+    return resolveSingleUserAccount({ hasPassword: "unknown", isRemote, requireLanAuth, sessionAccountId: browser?.accountId ?? null });
   } catch {
-    sessionAccountId = null;
+    return UNAUTHENTICATED_ACCOUNT_ID;
   }
-  return resolveSingleUserAccount({ hasPassword: "unknown", isRemote: true, sessionAccountId });
 }
 
 /**
@@ -1048,8 +1079,8 @@ export async function getCurrentAccountId(): Promise<string> {
  * reject it unconditionally rather than re-deriving whether the instance is
  * gated (that second read could disagree with the first).
  */
-export async function requireAuthenticatedAccountId(): Promise<string> {
-  const accountId = await getCurrentAccountId();
+export async function requireAuthenticatedAccountId(headers?: Headers): Promise<string> {
+  const accountId = await getCurrentAccountId(headers);
   if (accountId === UNAUTHENTICATED_ACCOUNT_ID) {
     throw new UnauthenticatedAccountError();
   }
@@ -1218,12 +1249,14 @@ export async function recoverOrphanedRuns(): Promise<number> {
  * single global 115 cookie into a `connected_storages` row owned by the implicit
  * default account, with CIDs from the env the worker used to read. Single-user
  * deployments see no behavior change — the worker resolves the same cookie, just
- * from the per-account connection record. Only a failed pre-upgrade snapshot
- * must stop startup. Ordinary transient DB failures recover on the next poll.
+ * from the per-account connection record. Snapshot and credential protection
+ * failures stop startup. Ordinary transient DB failures recover on the next poll.
  */
 export async function runStartupMigrations(): Promise<void> {
   try {
     const managed = managedFor(getWorkflowRepository());
+    // The first local read authenticates the primary vault and backfills legacy
+    // credentials even if restore switches immediately to a mounted cinema.
     await managed?.start();
     if (managed?.attached) {
       // Never import an environment cookie, recover queued runs or start
@@ -1251,6 +1284,7 @@ export async function runStartupMigrations(): Promise<void> {
   } catch (error) {
     // A rejected Next instrumentation hook can leave standalone listening
     // forever with HTTP 500. The snapshot transaction has already rolled back.
+    if (error instanceof PrimaryVaultError) throw error;
     if (error instanceof MigrationSnapshotError) {
       console.error("[media-track]", error.message);
       process.exit(1);
@@ -1595,6 +1629,8 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined, on
                 else excludeUnbound = true;
               }
             }
+            // Sync admission and the account scan above can outlive the runner's hold check.
+            if (!mayStartRun()) return null;
             const claimed = await target.claimNextQueuedWorkflowRun({ ...arg, excludeConnectedStorageIds: [...excluded], excludeUnbound });
             if (claimed) {
               const canStart = claimed.accountId === accountId ? canStartMediarySyncWorkflowRunUnderLock : canStartMediarySyncWorkflowRun;
@@ -2201,7 +2237,6 @@ export async function getTmdbAccesses(
 
 export { resolveIsDesktop };
 
-const LEGACY_DISCOVERY_CONFIG_KEYS = ["pansou_base_url", "haisou_api_key"] as const;
 export const LEGACY_DISCOVERY_HINT_DISMISSED_KEY = "discovery:v1:legacy_hint_dismissed";
 
 function parseV1UpgradedAt(raw: string | null): number | null {
@@ -3089,34 +3124,68 @@ export function parseAutoUpdateFailStreak(raw: string | null): AutoUpdateFailStr
   return null;
 }
 
-/** Daily auto-update. The worker calls this every tick (3 s): with the switch off it reads
- *  one setting and returns, and it looks at GitHub and the updater once a day, after the
- *  set hour. The day is used up whatever the outcome (no update, offline, a state that says
- *  wait): the next look is tomorrow. */
+const AUTO_UPDATE_FEED_RETRY_MS = 30 * 60 * 1000;
+const AUTO_UPDATE_MAX_FEED_RETRIES = 3;
+let autoUpdateFeedRetry: { date: string; retries: number; nextAt: number } | null = null;
+let autoUpdateCheckInFlight = false;
+
+/** One daily decision after the configured Beijing hour. Only a missing feed gets
+ *  another look. Keep that cooldown in memory and persist the day before dispatch. */
 export async function runAutoUpdateIfDue(): Promise<void> {
-  if (isDemoMode() || resolveIsDesktop()) return;
+  if (autoUpdateCheckInFlight || isDemoMode() || resolveIsDesktop()) return;
+  autoUpdateCheckInFlight = true;
+  try {
+    await checkDailyAutoUpdate();
+  } finally {
+    autoUpdateCheckInFlight = false;
+  }
+}
+
+async function checkDailyAutoUpdate(): Promise<void> {
   const repository = getWorkflowRepository();
   // Off by default and asked every tick: read the switch alone first.
   if (!(await isAutoUpdateEnabled(repository))) return;
   const time = await getAutoUpdateTime(repository);
   const { date, hhmm } = beijingDateTime();
+  const retry = autoUpdateFeedRetry?.date === date ? autoUpdateFeedRetry : null;
+  if (hhmm < time || (retry && Date.now() < retry.nextAt)) return;
   const lastAttemptDate = (await repository.getSetting(AUTO_UPDATE_LAST_ATTEMPT_SETTING_KEY))?.trim() ?? null;
-  if (hhmm < time || lastAttemptDate === date) return;
-  await repository.setSetting(AUTO_UPDATE_LAST_ATTEMPT_SETTING_KEY, date);
+  if (lastAttemptDate === date) return;
+
   // Dynamic: update-view-server imports this module.
   const { loadUpdateView } = await import("./update-view-server");
-  const { requestUpdate } = await import("./updater-client");
-  const view = await loadUpdateView();
-  if (!view.updater || !view.available) return;
-  const tag = view.available.tag;
+  let view;
+  try {
+    view = await loadUpdateView();
+  } catch (error) {
+    recordDiagnosticError("updater", classifyDiagnosticErrorCode(error));
+    console.warn("[auto-update] release check failed", error instanceof Error ? error.message : String(error));
+  }
+  const updater = view?.updater;
+  // The changelog may still contain R2 desktop installers when GitHub is unavailable.
+  const retryableFeedFailure = !view || ((view.status === "offline" || !view.releases.some(r => !r.desktopOnly)) && updater &&
+    (updater.phase === "idle" || updater.phase === "done") &&
+    !updater.pendingRestore && !updater.needsManualRecovery && !updater.servingUnknown);
+  const retries = retry?.retries ?? 0;
+  if (retryableFeedFailure && retries < AUTO_UPDATE_MAX_FEED_RETRIES && !isUpdateHoldActive(Date.now())) {
+    autoUpdateFeedRetry = { date, retries: retries + 1, nextAt: Date.now() + AUTO_UPDATE_FEED_RETRY_MS };
+    return;
+  }
+
+  autoUpdateFeedRetry = null;
+  await repository.setSetting(AUTO_UPDATE_LAST_ATTEMPT_SETTING_KEY, date);
+  if (!updater || !view?.available) return;
+  const { tag, commit } = view.available;
   let failStreak = parseAutoUpdateFailStreak(await repository.getSetting(AUTO_UPDATE_FAIL_STREAK_SETTING_KEY));
   // The last attempt at this same release failed: count it (once) before deciding.
-  if (view.updater.targetTag === tag && (view.updater.phase === "rolled_back" || view.updater.phase === "failed")) {
-    const at = view.updater.finishedAt ?? view.updater.startedAt ?? "";
+  if (updater.targetTag === tag && (updater.phase === "rolled_back" || updater.phase === "failed")) {
+    const at = updater.finishedAt ?? updater.startedAt ?? "";
     if (!failStreak || failStreak.tag !== tag) {
       failStreak = { tag, count: 1, at };
+      recordDiagnosticError("updater", "internal_error");
     } else if (failStreak.at !== at) {
       failStreak = { tag, count: failStreak.count + 1, at };
+      recordDiagnosticError("updater", "internal_error");
     }
     await repository.setSetting(AUTO_UPDATE_FAIL_STREAK_SETTING_KEY, JSON.stringify(failStreak));
   }
@@ -3127,11 +3196,12 @@ export async function runAutoUpdateIfDue(): Promise<void> {
     lastAttemptDate,
     available: tag,
     failStreak,
-    updater: view.updater,
+    updater,
     updateHoldActive: isUpdateHoldActive(Date.now()),
   });
   if (!due) return;
-  const result = await requestUpdate(tag);
+  const { isReleaseCommit, requestUpdate } = await import("./updater-client");
+  const result = isReleaseCommit(commit) ? await requestUpdate(tag, { expectedCommit: commit }) : await requestUpdate(tag);
   if (result.ok) console.log(`[auto-update] started ${tag}`);
   else console.warn(`[auto-update] ${tag} not started: ${result.reason}`);
 }
@@ -3354,6 +3424,11 @@ async function checkPatrolSchedule(shared: boolean): Promise<PatrolSchedule | Sc
   const { date, hhmm } = beijingDateTime();
   const priorClaims = cinema ? (cinema.completed?.date === date ? [...cinema.completed.slots] : [])
     : await readSweepClaims(repository, date, hhmm, times);
+  return resolvePatrolSlots(times, date, hhmm, priorClaims, cinema);
+}
+
+function resolvePatrolSlots(times: readonly string[], date: string, hhmm: string, priorClaims: string[],
+  cinema?: CinemaSchedule | null): PatrolSchedule | ScheduledType3Result {
   const due = times.filter((slot) => hhmm >= slot && !priorClaims.includes(slot));
   if (due.length > 0) return { date, priorClaims, due, ...(cinema ? { cinema } : {}) };
   const next = times.find((slot) => slot > hhmm);
@@ -3366,6 +3441,21 @@ async function checkPatrolSchedule(shared: boolean): Promise<PatrolSchedule | Sc
  *  scheduled slot. Cron and the worker can await the result; Settings only needs
  *  a receipt, so use startManualPatrolInBackground for its request path. */
 export async function runScheduledType3(options?: { force?: boolean }): Promise<ScheduledType3Result> {
+  // The queue worker polls every three seconds. A published schedule can
+  // rule out work locally, but never authorize a sweep or a schedule change.
+  if (!options?.force && !patrolStartRefusal() && !patrolState.checkingSchedule) {
+    const repo = getWorkflowRepository();
+    const published = managedFor(repo)?.publishedPatrolSchedule;
+    if (published) {
+      const times = await getDailySweepTimes(repo);
+      if (JSON.stringify(times) === JSON.stringify(published.times)) {
+        const { date, hhmm } = beijingDateTime();
+        const claims = published.completed?.date === date ? [...published.completed.slots] : [];
+        const preview = resolvePatrolSlots(times, date, hhmm, claims);
+        if ("outcomes" in preview) return preview;
+      }
+    }
+  }
   const gate = await checkPatrolAdmission();
   if (!gate.allowed) return { skipped: gate.reason, outcomes: [] };
   if (options?.force) return patrolResult(startPatrolSweep(gate.leaseDeadlineMs));
@@ -3495,15 +3585,22 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
       s.episodes.filter((ep) => ep.obtained).length;
     const patrolWorkKey = (acct: string, drive: string | null | undefined, titleKey: string) =>
       JSON.stringify([acct, drive ?? "", titleKey]);
+    const canWritePatrol = async ({ accountId = DEFAULT_ACCOUNT_ID, connectedStorageId = null, title }:
+      { accountId?: string; connectedStorageId?: string | null; title: MediaTitle }) =>
+      mayStartPatrolWork() && !await isMediarySyncAcquisitionHeldByPeer(accountId, connectedStorageId,
+        { mediaType: title.type, tmdbId: title.tmdbId, candidateId: "", title: title.title }) && mayStartPatrolWork();
     const patrolRepository: WorkflowRepository = new Proxy(withMobileProgressSync(repository), {
       get(target, prop) {
+        if (prop === "confirmCompletedSeasonEnd") {
+          return async (state: TrackedStateItem) => {
+            if (await canWritePatrol(state)) await target.confirmCompletedSeasonEnd(state);
+          };
+        }
         if (prop === "reserveWorkflowRun") {
           // Replacement requests and janitor recovery also reserve runs, and
           // may have awaited more reads since their last scheduling check.
           return async (arg: Parameters<WorkflowRepository["reserveWorkflowRun"]>[0]) => {
-            if (!mayStartPatrolWork() || await isMediarySyncAcquisitionHeldByPeer(arg.accountId ?? DEFAULT_ACCOUNT_ID,
-              arg.connectedStorageId ?? null, { mediaType: arg.title.type, tmdbId: arg.title.tmdbId, candidateId: "", title: arg.title.title }) ||
-              !mayStartPatrolWork()) return { status: "not_tracked" as const };
+            if (!await canWritePatrol(arg)) return { status: "not_tracked" as const };
             return target.reserveWorkflowRun(arg);
           };
         }
@@ -3567,7 +3664,14 @@ async function runScheduledType3Now(leaseDeadlineMs: number | undefined, schedul
       accountId: string;
       tmdbId: number;
       mediaType: "movie" | "tv" | "anime";
+      recheck?: boolean;
     }): Promise<boolean> => {
+      // Recovery follows a potentially slow metadata request. Re-read without
+      // consuming another drive's context or trusting the sweep's cached list.
+      if (target.recheck) {
+        return getPausedAutoChaseIds(getAccountScopedSettings(target.accountId))
+          .then(ids => ids.includes(target.tmdbId)).catch(() => true);
+      }
       let matchedState: TrackedStateItem | undefined;
       while (stateCursor < observedStates.length) {
         const cand = observedStates[stateCursor]!;
@@ -3745,6 +3849,7 @@ export function tmdbSeasonMetadataSync(): SeasonMetadataSync | undefined {
     return {
       ...(target.airDates && { airDates: target.airDates }),
       ...(target.episodeTitles && { episodeTitles: target.episodeTitles }),
+      ...(target.season.broadcastStatus && { broadcastStatus: target.season.broadcastStatus }),
       latestAiredEpisode: target.season.latestAiredEpisode,
       ...(target.season.summaryAiredEpisode !== undefined && { summaryAiredEpisode: target.season.summaryAiredEpisode }),
       totalEpisodes: target.season.totalEpisodes,
@@ -4052,7 +4157,7 @@ function extractStorageCredential(
 }
 
 /** Build a fresh StorageExecutor for interactive playback URL resolution (`getDownloadUrl`).
- *  Reuses the canonical credential extraction and token-refresh persister (Guangya / Tianyi)
+ *  Reuses the canonical credential extraction and token-refresh persister (Guangya / Tianyi / PikPak)
  *  while zeroing 115's acquisition pacing delay so clicking Play starts instantaneously. */
 export function createPlaybackExecutorForStorage(storage: ConnectedStorage): StorageExecutor {
   const { cookie, credential } = extractStorageCredential(storage.provider, storage.payload);
@@ -4134,6 +4239,7 @@ async function provisionDriveCategoryDirs(
   credential: TokenCredential | null,
   onCredentialRefresh?: (blob: unknown) => Promise<void>,
   rotateGuangYa?: GuangYaRotation,
+  rotatePikPak?: PikPakRotation,
 ): Promise<{ rootCid: string; moviesCid: string; tvCid: string; animeCid: string }> {
   // Per-brand provisioning root is DATA in the registry ("0"/"0"/""/"-11"), not
   // logic — one lookup drives every arm below (was hardcoded per branch).
@@ -4147,7 +4253,8 @@ async function provisionDriveCategoryDirs(
   // and the provision silently failed, leaving the drive with no CIDs.
   let executor: StorageExecutor;
   if (brand.authKind === "token") {
-    executor = createExecutorForBrand({ provider, credential: credential ?? {}, scopeCids: [], ...(onCredentialRefresh ? { onCredentialRefresh } : {}), ...(rotateGuangYa && { rotateGuangYa }) });
+    executor = createExecutorForBrand({ provider, credential: credential ?? {}, scopeCids: [],
+      ...(onCredentialRefresh && { onCredentialRefresh }), ...(rotateGuangYa && { rotateGuangYa }), ...(rotatePikPak && { rotatePikPak }) });
   } else if (provider === "pan115") {
     executor = createBootstrapPan115CookieStorageExecutor({ cookie });
   } else {
@@ -4165,27 +4272,29 @@ async function provisionDriveCategoryDirs(
 
 // Instrumentation and Next route handlers have separate module graphs. Keep
 // only pending exchanges and bind every waiter to its repository and partition.
-const hostRefreshCode = "GUANGYA_HOST_REFRESH_REQUIRED";
+const hostRefreshCode = "DRIVE_HOST_REFRESH_REQUIRED";
 const requiresHostRefresh = (err: unknown) => err instanceof Error && "code" in err && err.code === hostRefreshCode;
+type RotatingTokens = PikPakTokens & { deviceId?: string };
 type PendingRotation = {
+  provider: string;
   accountId: string;
   storageId: string;
   forget: () => void;
   epoch: number;
   partition: AbortSignal | undefined;
   refreshToken: string;
-  promise?: Promise<{ tokens: GuangYaTokens; epoch: number; adopted?: boolean }>;
+  promise?: Promise<{ tokens: RotatingTokens; epoch: number; adopted?: boolean; syncedFromPeer?: boolean }>;
   retryWrite?: () => Promise<void>;
-  unpublished?: GuangYaTokens;
+  unpublished?: RotatingTokens;
   releaseHandoff?: () => void;
   retryTimer?: ReturnType<typeof setTimeout>;
 };
 const driveRotations = (globalThis as typeof globalThis & {
-  __mediaryGuangYa?: WeakMap<WorkflowRepository, Map<string, PendingRotation>>;
-}).__mediaryGuangYa ??= new WeakMap<WorkflowRepository, Map<string, PendingRotation>>();
+  __mediaryDriveRotations?: WeakMap<WorkflowRepository, Map<string, PendingRotation>>;
+}).__mediaryDriveRotations ??= new WeakMap<WorkflowRepository, Map<string, PendingRotation>>();
 
 /**
- * Build the persist hook handed to a token-auth executor/probe (光鸭/天翼): when
+ * Build the persist hook handed to a token-auth executor/probe (光鸭/天翼/PikPak): when
  * the brand client rotates its credential (光鸭 token refresh on 401; 天翼会话
  * 续期), write the WHOLE refreshed blob back into this drive's connected_storage
  * payload so the next run starts from the fresh credential. Brand-agnostic — the
@@ -4198,13 +4307,13 @@ const driveRotations = (globalThis as typeof globalThis & {
  * (missing the brand's required keys per extractStorageCredential) is never
  * persisted — it would silently turn the drive into "not connected". Re-reads
  * the row at call time to keep its CIDs/label (mirrors the cookie-refresh upsert
- * in connectGuangYa). Never publish a GuangYa pair before the durable write.
+ * in connectGuangYa). Never publish a rotated pair before the durable write.
  */
 function tokenHooks(
   accountId: string,
   storageId: string,
   provider: string,
-  guard: { expectedEpoch: number },
+  guard: { expectedEpoch: number; syncedFromPeer?: boolean },
   targetRepository?: WorkflowRepository,
 ) {
   const boundRepository = targetRepository ?? getWorkflowRepository();
@@ -4241,11 +4350,11 @@ function tokenHooks(
         createdAt: drive.createdAt,
       });
       writer.expectedEpoch = payload.meta.credentialEpoch;
-      // Push rotated rotating-token credentials (GuangYa/Tianyi) immediately so
+      // Push the durable pair immediately so
       // read-only viewers and TVs never stay stuck on an expired accessToken.
       wakeProgressSync(activeRepository, accountId);
     } catch {
-      if (provider === "guangya") throw new Error("GUANGYA_TRANSIENT: token persistence failed");
+      if (provider === "guangya" || provider === "pikpak") throw new Error(`${provider.toUpperCase()}_TRANSIENT: token persistence failed`);
       console.error(`[media-track] ${provider} token refresh persist failed`);
     }
   });
@@ -4261,9 +4370,9 @@ function tokenHooks(
     guard.expectedEpoch = epoch;
     return { accessToken: String(payload.accessToken), refreshToken: String(payload.refreshToken), deviceId };
   };
-  const exchangeGrant: GuangYaRotation["exchange"] = async (refreshToken, deviceId, exchange) => {
+  const exchangeGrant = async (refreshToken: string, deviceId: string | undefined, exchange: () => Promise<RotatingTokens>) => {
     partition?.throwIfAborted();
-    const key = JSON.stringify([accountId, storageId, guard.expectedEpoch]);
+    const key = JSON.stringify([accountId, provider, storageId, guard.expectedEpoch]);
     const rotations = driveRotations.get(boundRepository) ?? new Map<string, PendingRotation>();
     driveRotations.set(boundRepository, rotations);
     const pending = rotations.get(key);
@@ -4271,7 +4380,7 @@ function tokenHooks(
       pending.refreshToken === refreshToken;
     if (pending && !same && !pending.partition?.aborted) throw new Error("Drive rotation changed");
     const entry: PendingRotation = same ? pending : {
-      accountId, storageId, partition, epoch: guard.expectedEpoch, refreshToken,
+      accountId, provider, storageId, partition, epoch: guard.expectedEpoch, refreshToken,
       forget() {
         if (rotations.get(key) === entry) rotations.delete(key);
         partition?.removeEventListener("abort", entry.forget);
@@ -4285,23 +4394,39 @@ function tokenHooks(
     const rotate = async () => {
       const drive = (await boundRepository.listConnectedStorages(accountId)).find(row => row.id === storageId);
       partition?.throwIfAborted();
-      if (!drive || drive.provider !== "guangya") {
+      if (!drive || drive.provider !== provider) {
         entry.forget();
         throw new Error("Drive changed");
       }
       const payload = objectValue(drive.payload);
       const epoch = credentialEpoch(payload);
-      if (epoch > entry.epoch && payload.deviceId === deviceId && hasUsableCredential(provider, payload)) {
+      if (epoch > entry.epoch && (provider !== "guangya" || payload.deviceId === deviceId) && hasUsableCredential(provider, payload)) {
         // A sibling committed between the peer lookup and slot acquisition.
         delete entry.unpublished;
-        return { tokens: { accessToken: String(payload.accessToken), refreshToken: String(payload.refreshToken), deviceId }, epoch, adopted: true };
+        return { tokens: { accessToken: String(payload.accessToken), refreshToken: String(payload.refreshToken), ...(deviceId && { deviceId }) }, epoch, adopted: true };
       }
       if (epoch !== entry.epoch || String(payload.refreshToken).trim() !== refreshToken) {
         delete entry.unpublished;
         throw new Error("Drive credential changed");
       }
       if (!await canRefreshCinemaDrive(accountId, storageId, boundRepository)) {
-        // A viewer can re-probe the latest Sync pair, never rotate a shared grant.
+        // A viewer waking from sleep can pull a fresh Sync pair from the host before failing playback,
+        // while never rotating a shared grant itself.
+        if (await tryRefreshDriveCredentialFromSyncBeforeFreeze(storageId, entry.epoch, { repo: boundRepository, accountId })) {
+          const pulled = (await boundRepository.listConnectedStorages(accountId)).find(row => row.id === storageId);
+          partition?.throwIfAborted();
+          const pulledPayload = pulled && pulled.provider === provider ? objectValue(pulled.payload) : null;
+          const pulledEpoch = pulledPayload ? credentialEpoch(pulledPayload) : 0;
+          if (pulledPayload && pulledEpoch > entry.epoch && (provider !== "guangya" || pulledPayload.deviceId === deviceId) && hasUsableCredential(provider, pulledPayload)) {
+            delete entry.unpublished;
+            return {
+              tokens: { accessToken: String(pulledPayload.accessToken), refreshToken: String(pulledPayload.refreshToken), ...(deviceId && { deviceId }) },
+              epoch: pulledEpoch,
+              adopted: true,
+              syncedFromPeer: true,
+            };
+          }
+        }
         throw Object.assign(new Error(hostRefreshCode), { code: hostRefreshCode });
       }
       let shared = false;
@@ -4314,6 +4439,9 @@ function tokenHooks(
       if (shared && managed) entry.releaseHandoff ??= managed.holdCredentialHandoff();
       const writer = { expectedEpoch: entry.epoch };
       const tokens = entry.unpublished ?? await exchange();
+      if (provider === "pikpak" && parsePikPakUid(tokens.accessToken) !== drive.providerUid) {
+        throw new Error("PIKPAK_REFRESH_IDENTITY_CHANGED");
+      }
       partition?.throwIfAborted();
       if (tokens.accessToken !== payload.accessToken || tokens.refreshToken !== payload.refreshToken) {
         entry.unpublished = tokens;
@@ -4347,9 +4475,22 @@ function tokenHooks(
     // different Did, so rebuild that client against the newly pinned row.
     if (result.tokens.deviceId !== deviceId) throw new Error("Reload the refreshed drive identity");
     guard.expectedEpoch = result.epoch;
+    if (result.syncedFromPeer) guard.syncedFromPeer = true;
     return result.adopted ? { ...result.tokens, adopted: true } : result.tokens;
   };
-  return { onCredentialRefresh, ...(provider === "guangya" && { rotateGuangYa: { peer, exchange: exchangeGrant } }) };
+  const rotateGuangYa: GuangYaRotation = {
+    peer,
+    exchange: async (refreshToken, deviceId, exchange) => ({ ...await exchangeGrant(refreshToken, deviceId, exchange), deviceId }),
+  };
+  const rotatePikPak: PikPakRotation = async (refreshToken, exchange) => {
+    const granted = await exchangeGrant(refreshToken, undefined, exchange);
+    return {
+      accessToken: granted.accessToken,
+      refreshToken: granted.refreshToken,
+      ...("adopted" in granted && granted.adopted ? { adopted: true } : {}),
+    };
+  };
+  return { onCredentialRefresh, ...(provider === "guangya" && { rotateGuangYa }), ...(provider === "pikpak" && { rotatePikPak }) };
 }
 
 function refreshedTokenPayload(provider: string, blob: TokenCredential, previous: Record<string, unknown>) {
@@ -4395,7 +4536,7 @@ export function parseJwtExpMs(token: string): number | null {
 }
 
 /**
- * Host-side bounded keepalive for shared rotating-token drives (`guangya` / `tianyi`).
+ * Host-side bounded keepalive for shared rotating-token drives (`guangya` / `tianyi` / `pikpak`).
  * Viewers/TVs are read-only consumers and cannot safely burn single-use refresh tokens,
  * so the host refreshes expiring access tokens proactively, persists the bumped
  * `credentialEpoch` (preserving `deviceId`), wakes Sync immediately, and freezes only
@@ -4429,7 +4570,7 @@ export async function keepaliveRotatingDriveTokens(
   const retried = new Map<string, boolean>();
   for (const entry of pendingWrites) {
     if (entry.accountId !== accountId || entry.promise) continue;
-    const drive = drives.find(row => row.id === entry.storageId && row.provider === "guangya");
+    const drive = drives.find(row => row.id === entry.storageId && row.provider === entry.provider);
     if (!drive || entry.partition !== partition || credentialEpoch(drive.payload) !== entry.epoch ||
         String(objectValue(drive.payload).refreshToken).trim() !== entry.refreshToken) {
       entry.forget();
@@ -4447,7 +4588,7 @@ export async function keepaliveRotatingDriveTokens(
       results.push({ storageId: drive.id, provider: drive.provider, outcome: retried.get(drive.id) ? "ok" : "transient" });
       continue;
     }
-    if (drive.status !== "active" || (drive.provider !== "guangya" && drive.provider !== "tianyi")) continue;
+    if (drive.status !== "active" || (drive.provider !== "guangya" && drive.provider !== "tianyi" && drive.provider !== "pikpak")) continue;
     const driveKey = portableDriveKey(drive.provider, drive.providerUid);
     if (credentialMode(modes, drive.id, driveKey) === "local_override") {
       results.push({ storageId: drive.id, provider: drive.provider, outcome: "skipped" });
@@ -4461,7 +4602,8 @@ export async function keepaliveRotatingDriveTokens(
     const accessToken = typeof (credential as Record<string, unknown>).accessToken === "string"
       ? String((credential as Record<string, unknown>).accessToken)
       : "";
-    const expMs = drive.provider === "guangya" ? parseJwtExpMs(accessToken) : null;
+    const jwtToken = drive.provider === "guangya" || drive.provider === "pikpak";
+    const expMs = jwtToken ? parseJwtExpMs(accessToken) : null;
     const expiringSoon = expMs !== null && expMs - nowMs <= ROTATING_TOKEN_EXPIRY_SKEW_MS;
     const prevSchedule = rotatingTokenSchedule.get(drive.id);
     // Allow one proactive refresh per expiring JWT window, then obey nextCheckAt/backoff
@@ -4477,6 +4619,11 @@ export async function keepaliveRotatingDriveTokens(
     try {
       if (opts?.probe) {
         await opts.probe(drive, credential, hooks.onCredentialRefresh);
+      } else if (drive.provider === "pikpak" && expiringSoon) {
+        await new PikPakClient({
+          accessToken, refreshToken: String(credential.refreshToken),
+          ...(hooks.rotatePikPak && { rotate: hooks.rotatePikPak }),
+        }).refreshAccessToken();
       } else if (drive.provider === "guangya" && expiringSoon) {
         const blob = credential as { accessToken?: string; refreshToken?: string; deviceId?: string };
         await new GuangYaClient({
@@ -4494,7 +4641,7 @@ export async function keepaliveRotatingDriveTokens(
       }
       const rotated = guard.expectedEpoch > initialEpoch;
       let nextExpMs = expMs;
-      if (rotated && drive.provider === "guangya") {
+      if (rotated && jwtToken) {
         const refreshedRow = (await repo.listConnectedStorages(accountId)).find(d => d.id === drive.id);
         const refreshedCred = refreshedRow && extractStorageCredential(refreshedRow.provider, refreshedRow.payload).credential;
         const refreshedToken = refreshedCred && typeof (refreshedCred as Record<string, unknown>).accessToken === "string"
@@ -4527,8 +4674,10 @@ export async function keepaliveRotatingDriveTokens(
       }
       const brand = isRegisteredStorageProvider(drive.provider) ? getStorageBrand(drive.provider) : null;
       if (brand?.isAuthError(error)) {
-        const freezeFn = opts?.onFreeze ?? freezeConnectedStorage;
-        const froze = await freezeFn(drive.id, "网盘登录已失效", guard.expectedEpoch, accountId);
+        const reason = drive.provider === "pikpak" ? "PikPak 登录已失效，请重新扫码授权。" : "网盘登录已失效";
+        const froze = opts?.onFreeze
+          ? await opts.onFreeze(drive.id, reason, guard.expectedEpoch, accountId)
+          : await freezeConnectedStorage(drive.id, reason, guard.expectedEpoch, accountId, repo);
         if (froze) {
           rotatingTokenSchedule.delete(drive.id);
           results.push({ storageId: drive.id, provider: drive.provider, outcome: "frozen" });
@@ -4630,7 +4779,7 @@ async function getAccountStorageCredentials(
         provisioned = await provisionDriveCategoryDirs(drive.provider, cookie, credential, async refreshed => {
           const blob = objectValue(refreshed);
           if (extractStorageCredential(drive.provider, blob).credential) latestBlob = blob;
-        }, hooks.rotateGuangYa);
+        }, hooks.rotateGuangYa, hooks.rotatePikPak);
         console.log(`[media-track] auto-provisioned ${drive.provider} dirs`);
       } catch {
         console.error(`[media-track] auto-provision failed for ${drive.provider}`);
@@ -4963,6 +5112,7 @@ async function freezeConnectedStorage(storageId: string, reason: string, failedE
         const latest = (await repository.listConnectedStorages(owner)).find(row => row.id === storageId);
         if (!latest || latest.status === "frozen" || credentialEpoch(latest.payload) !== epoch || signal?.aborted) return false;
         await repository.setConnectedStorageStatus(storageId, "frozen", reason, new Date().toISOString());
+        recordDiagnosticError("drive_auth", "storage_frozen");
         wakeProgressSync(repository, owner);
         console.warn("[media-track] 网盘认证失效，已暂停使用。");
         return true;
@@ -4992,7 +5142,7 @@ export async function testConnection(
   let failedEpoch = creds.epoch;
   let waitingForHost = false;
   const probe = async (candidate: AccountStorageCredentials, synced = false) => {
-    const attempted = { expectedEpoch: candidate.epoch };
+    const attempted: { expectedEpoch: number; syncedFromPeer?: boolean } = { expectedEpoch: candidate.epoch };
     try {
       await probeStorageConnection(candidate.provider, candidate.cookie, candidate.rootCid, candidate.credential,
         tokenHooks(accountId, candidate.id, candidate.provider, attempted));
@@ -5003,7 +5153,8 @@ export async function testConnection(
     }
     await getWorkflowRepository().setConnectedStorageStatus(candidate.id, "active", null, null);
     await resolveCachedDriveSpace(accountId, candidate.id, "active", { forceRefresh: true });
-    return { ok: true, status: "active" as const, message: synced ? "已通过 Mediary Sync 更新网盘凭证并验证连接正常。" : "连接正常。" };
+    const didSync = synced || Boolean(attempted.syncedFromPeer);
+    return { ok: true, status: "active" as const, message: didSync ? "已通过 Mediary Sync 更新网盘凭证并验证连接正常。" : "连接正常。" };
   };
   try { return await probe(creds); }
   catch (error) {
@@ -5021,7 +5172,7 @@ export async function testConnection(
       }
     }
   }
-  if (waitingForHost) return { ok: false, status: creds.status, message: "正在等待主机刷新光鸭登录，请稍后重试。" };
+  if (waitingForHost) return { ok: false, status: creds.status, message: `正在等待主机刷新${creds.provider === "pikpak" ? "PikPak" : "光鸭"}登录，请稍后重试。` };
   const frozen = await freezeConnectedStorage(creds.id, "网盘登录已失效", failedEpoch, accountId);
   if (!frozen) {
     const latest = (await getWorkflowRepository().listConnectedStorages(accountId)).find(row => row.id === creds.id);
@@ -5045,6 +5196,13 @@ async function probeStorageConnection(
   const { Pan115CookieClient, Pan123Client, QuarkCookieClient, TianyiClient } = await import(
     "@media-track/workflow"
   );
+  if (provider === "pikpak") {
+    await new PikPakClient({
+      accessToken: String(credential?.accessToken ?? ""), refreshToken: String(credential?.refreshToken ?? ""),
+      ...(hooks?.rotatePikPak && { rotate: hooks.rotatePikPak }),
+    }).getProfileUid();
+    return;
+  }
   if (provider === "guangya") {
     const blob = (credential ?? {}) as { accessToken?: string; refreshToken?: string; deviceId?: string };
     // Token-auth: validateToken() does account/v1/user/me + refresh-retry on 401;
@@ -5865,8 +6023,14 @@ export async function resolveCachedDriveSpace(
       if (!executor.getSpace) {
         return cached ? { totalBytes: cached.totalBytes, usedBytes: cached.usedBytes } : null;
       }
-      const fresh = await executor.getSpace();
-      if (fresh && Number.isFinite(fresh.totalBytes) && Number.isFinite(fresh.usedBytes) && fresh.totalBytes > 0) {
+      const fresh = await executor.getSpace().catch(async (error: unknown) => {
+        if (drive.provider === "pikpak" && getStorageBrand("pikpak").isAuthError(error)) {
+          // Respect the same Sync ownership and epoch checks as a playback failure.
+          await freezePlaybackDrive(repository, drive);
+        }
+        throw error;
+      });
+      if (fresh && Number.isFinite(fresh.totalBytes) && Number.isFinite(fresh.usedBytes) && (fresh.totalBytes > 0 || fresh.totalBytes === -1)) {
         await repository.upsertDriveSpaceCache?.({
           storageId,
           totalBytes: fresh.totalBytes,
@@ -6368,6 +6532,18 @@ export async function connectGuangYa(rawAccessToken: string, rawRefreshToken: st
     credentialBlob: { accessToken: currentAccessToken, refreshToken: currentRefreshToken, deviceId: pinnedDeviceId },
     meta: { connectedAt: new Date().toISOString() },
     existing, // reuse the row we just fetched for deviceId-pinning (no double lookup)
+  });
+}
+
+/** Bind only the authenticated subject. No ID token or login session enters storage. */
+export async function connectPikPak(tokens: PikPakTokens, expected?: string): Promise<{ providerUid: string }> {
+  await requireAuthenticatedAccountId();
+  let current = { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
+  const providerUid = await new PikPakClient({
+    ...current, onTokensRefreshed: pair => { current = pair; },
+  }).getProfileUid();
+  return bindTokenConnectedStorage({
+    expected, provider: "pikpak", providerUid, credentialBlob: current, meta: { connectedAt: new Date().toISOString() },
   });
 }
 

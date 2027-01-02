@@ -247,8 +247,18 @@ wait_idle() {
         return 0
       fi
     fi
+    # Match busyPollMs in image-update.mjs and include probe time in the budget.
+    case "$i" in
+      0) delay=2 ;;
+      1) delay=3 ;;
+      2|3) delay=5 ;;
+      *) delay=30 ;;
+    esac
+    remaining=$((deadline - $(date +%s)))
+    if [ "$remaining" -le 0 ]; then break; fi
+    if [ "$delay" -gt "$remaining" ]; then delay="$remaining"; fi
     i=$((i + 1))
-    sleep 30
+    sleep "$delay"
   done
   if [ "$MODE" = update ] && [ "$SWAPPED" = 0 ]; then
     echo "==> STILL_BUSY ($last) — refusing unsafe swap"
@@ -622,8 +632,10 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-# umask in a subshell so the dump files are owner-only (they hold the 115 cookie and LLM
-# keys) without making the later git checkout create owner-only files in the repo.
+# Dump before upgrading. Older versions can still contain plaintext credentials.
+# After migration credentials are sealed, but the dump still contains private data.
+# Restore the matching /app/data/.vault-keys or operator key separately (docs/deploy.md).
+# Restrict the dump without changing permissions for the later git checkout.
 (
   umask 077
   compose exec -T postgres pg_dump -U mediatrack -d mediatrack > "$TMP"

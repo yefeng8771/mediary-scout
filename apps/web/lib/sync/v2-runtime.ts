@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { DEFAULT_ACCOUNT_ID, type StorageExecutor, type WorkflowRepository } from "@media-track/workflow";
 import type { Decision } from "@media-track/workflow/sync";
 import { ManagedCinema } from "./v2";
+import { primaryRepository } from "./v2-database";
 import { CinemaError, machineClock, managedFor } from "./v2-access";
 import { desktopKeys, protectedFiles, syncBuild } from "./v2-protection";
 
@@ -31,11 +32,15 @@ function invalidate() {
 
 export function createProfile(factory: () => WorkflowRepository, sqlitePath?: string, connectionString?: string) {
   if (process.env.NODE_ENV !== "test" && shared[runtime]) return shared[runtime].repository;
-  const local = factory();
+  const raw = factory();
   const desktop = process.env.MEDIA_TRACK_DESKTOP === "1";
   const privatePipe = desktop && process.env.MEDIARY_SYNC_DESKTOP_PIPE === "1";
   const dataDir = resolve(process.env.MEDIA_TRACK_DATA_DIR?.trim() || (sqlitePath ? dirname(sqlitePath) : ".mediary-data"));
   const keys = desktop ? desktopKeys : protectedFiles(process.env.MEDIA_TRACK_DATA_DIR ? join(dataDir, ".sync-keys") : "");
+  const testFixture = process.env.NODE_ENV === "test" && !privatePipe &&
+    process.env.MEDIARY_MASTER_KEY === undefined && process.env.MEDIARY_MASTER_KEY_FILE === undefined &&
+    (!raw.migrateCredentials || (sqlitePath === ":memory:" && (!process.env.MEDIA_TRACK_DATA_DIR || !process.getuid)));
+  const local = testFixture ? raw : primaryRepository(raw, desktop ? desktopKeys : protectedFiles(join(dataDir, ".vault-keys")));
   let version = 0;
   const send = (decision: Decision, partition: string, now: number, requestId?: string) => {
     if (!privatePipe || !process.connected || !process.send) return;
@@ -71,7 +76,7 @@ export function withStorageRunId<T>(runId: string | undefined, fn: () => T): T {
   return runId ? storageRunContext.run(runId, fn) : fn();
 }
 
-/** Fence every side-effecting method on the existing six-drive interface.
+/** Fence every side-effecting method on the drive interface.
  * Calls stay bound to their real class instance, including cleanup budgets. */
 export function guardedStorage<T extends StorageExecutor>(storage: T, repo: WorkflowRepository | null, boundRunId?: string) {
   const service = managedFor(repo);

@@ -1,14 +1,16 @@
-import type { TransferAttempt } from "../domain.js";
+import type { ResourceType, TransferAttempt } from "../domain.js";
+import { brandSupportsProwlarr } from "../storage-brands.js";
 import { ensureMediaLibraryDirectory, findExistingMediaLibraryDirectory } from "../media-library-folder.js";
 import { formatByteSize, formatDriveSpaceSummary } from "../domain.js";
 import type { AcquisitionDriveContext, StorageExecutor } from "../ports.js";
-import { brandOfUrl, candidateDriveLabel, storageProviderForResourceType } from "./resource-link.js";
+import { candidateDriveLabel, storageProviderForResourceType, transferChannel } from "./resource-link.js";
 import type {
   SimTreeFile,
   StorageV2,
   TransferAttemptResult,
 } from "./storage-115-simulator.js";
 import { splitSandboxFileId } from "../episode-binding.js";
+import { classifyDriveBlock, recordStorageFailure } from "./transfer-block.js";
 import {
   withStagingCleanup,
   type StagingCleanupUnverified,
@@ -28,8 +30,6 @@ export function parseMultiDriveSeasonHandle(directoryId: string): number | null 
   return m ? Number(m[1]) : null;
 }
 
-const MAGNET_CAPABLE_PROVIDERS = new Set(["pan115", "guangya", "pan123"]);
-
 export interface MultiDriveTargetSpec {
   kind: "tv" | "movie";
   /** Category key in `drive.parents` ("tv" | "anime" | "movies"). */
@@ -42,7 +42,10 @@ export interface MultiDriveTargetSpec {
 }
 
 export interface MultiDriveCandidateInfo {
+  /** Persisted candidate ID when the caller supplied a short sandbox alias. */
+  id?: string;
   url: string;
+  type?: ResourceType;
   sizeBytes?: number;
 }
 
@@ -60,6 +63,8 @@ export interface MultiDriveStorageV2Options {
 interface DriveRuntimeState {
   drive: AcquisitionDriveContext;
   adapter: StorageV2 & { attempts?: () => TransferAttempt[] };
+  /** A later refusal cannot rule out files from an earlier transfer. */
+  transferReadState?: "blocked" | "uncertain" | "landed";
   showDirectoryId?: string;
   showDirectoryPromise?: Promise<string>;
   stagingDirectoryId?: string;
@@ -88,6 +93,8 @@ interface DriveRuntimeState {
  */
 export class MultiDriveStorageV2 implements StorageV2 {
   readonly moveResultNeedsReadback = true;
+  readonly hasMultipleDrives: boolean;
+  private readonly preparationFailures: TransferAttempt[] = [];
   private readonly states = new Map<string, DriveRuntimeState>();
   private readonly orderedDrives: AcquisitionDriveContext[];
   private readonly primaryStorageId: string | null;
@@ -102,6 +109,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
       throw new Error("MultiDriveStorageV2 requires at least one drive");
     }
     this.orderedDrives = [...options.drives];
+    this.hasMultipleDrives = options.drives.length > 1;
     this.primaryStorageId = options.primaryStorageId ?? options.drives[0]!.storageId;
     this.target = options.target;
     this.resolveCandidate = options.resolveCandidate;
@@ -131,24 +139,23 @@ export class MultiDriveStorageV2 implements StorageV2 {
     return this.orderedDrives;
   }
 
-  /** Which drive a file ID belongs to (populated on transfer and listTree). */
+  /** Which drive a file or subdirectory ID belongs to (populated on transfer, listTree, and listSubdirectories). */
   driveOfFile(fileId: string): string | undefined {
     const { storageId } = this.unscopedId(fileId);
     if (storageId) return storageId;
-    return this.fileToDrive.get(fileId);
+    return this.fileToDrive.get(fileId) ?? this.dirToDrive.get(fileId)?.storageId;
   }
 
   /** Aggregate transfer attempts recorded across all drives this run, with
    *  `materializedFileIds` scoped so they match `TaskSandbox.materializedBy` keys. */
   attempts(): TransferAttempt[] {
-    const all: TransferAttempt[] = [];
-    const seenIds = new Set<string>();
-    const multiDrive = this.orderedDrives.length > 1;
+    const all = [...this.preparationFailures];
+    const seenIds = new Set(all.map(attempt => attempt.id));
     for (const state of this.states.values()) {
       if (state.adapter.attempts) {
         for (const [idx, attempt] of state.adapter.attempts().entries()) {
           let id = attempt.id;
-          if (multiDrive || seenIds.has(id)) {
+          if (this.hasMultipleDrives || seenIds.has(id)) {
             id = `${attempt.workflowRunId}_transfer_${state.drive.storageId}_${idx + 1}`;
           }
           seenIds.add(id);
@@ -210,7 +217,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
   resolveDriveForCandidate(candidateId: string, explicitStorageId?: string): DriveRuntimeState {
     const info = this.resolveCandidate(candidateId);
     const url = info?.url ?? "";
-    const channel = brandOfUrl(url);
+    const channel = transferChannel(url, info?.type);
     const requiredProvider = channel ? storageProviderForResourceType(channel) : null;
 
     if (explicitStorageId) {
@@ -221,10 +228,10 @@ export class MultiDriveStorageV2 implements StorageV2 {
       if (requiredProvider && explicit.drive.provider !== requiredProvider) {
         const expectedLabel = candidateDriveLabel(channel ?? "") ?? requiredProvider;
         throw new Error(
-          `SANDBOX_CROSS_BRAND_TRANSFER_FORBIDDEN: candidate ${candidateId} is a ${expectedLabel} share link and cannot be transferred into ${explicit.drive.label}`,
+          `SANDBOX_CROSS_BRAND_TRANSFER_FORBIDDEN: candidate ${candidateId} requires ${expectedLabel} and cannot be transferred into ${explicit.drive.label}`,
         );
       }
-      if (channel === "magnet" && !MAGNET_CAPABLE_PROVIDERS.has(explicit.drive.provider)) {
+      if (channel === "magnet" && !brandSupportsProwlarr(explicit.drive.provider)) {
         throw new Error(
           `SANDBOX_MAGNET_UNSUPPORTED_ON_DRIVE: ${explicit.drive.label} does not support magnet/offline transfers`,
         );
@@ -237,7 +244,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
       .map((d) => this.states.get(d.storageId)!)
       .filter((s) => {
         if (requiredProvider) return s.drive.provider === requiredProvider;
-        if (channel === "magnet") return MAGNET_CAPABLE_PROVIDERS.has(s.drive.provider);
+        if (channel === "magnet") return brandSupportsProwlarr(s.drive.provider);
         return true;
       });
 
@@ -261,7 +268,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
   }
 
   private hasEnoughSpace(drive: AcquisitionDriveContext, requiredBytes?: number): boolean {
-    if (!drive.space) return true;
+    if (!drive.space || drive.space.totalBytes === -1) return true;
     const summary = formatDriveSpaceSummary(drive.space);
     if (summary.overQuota || summary.remainingBytes === null || summary.remainingBytes <= 0) {
       return false;
@@ -438,6 +445,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
   private async ensureDriveMovieDir(state: DriveRuntimeState): Promise<string> {
     if (state.movieDirectoryId) {
+      state.stagingDirectoryId = state.movieDirectoryId;
       return state.movieDirectoryId;
     }
     if (!state.movieDirectoryPromise) {
@@ -514,13 +522,40 @@ export class MultiDriveStorageV2 implements StorageV2 {
     intoDirectoryId: string;
     storageId?: string;
   }): Promise<TransferAttemptResult> {
-    const state = this.resolveDriveForCandidate(input.candidateId, input.storageId);
-    const { realDirId } = await this.resolveRealDir(input.intoDirectoryId, state);
+    let state: DriveRuntimeState | undefined;
+    let realDirId: string;
+    try {
+      state = this.resolveDriveForCandidate(input.candidateId, input.storageId);
+      ({ realDirId } = await this.resolveRealDir(input.intoDirectoryId, state));
+    } catch (error) {
+      const candidateId = this.resolveCandidate(input.candidateId)?.id ?? input.candidateId;
+      recordStorageFailure(this.preparationFailures, this.target.workflowRunId, candidateId, "prepare", error);
+      if (state && classifyDriveBlock(error instanceof Error ? error.message : String(error))?.blocksRead) {
+        state.transferReadState ??= "blocked";
+      }
+      throw error;
+    }
+    // The adapter records execution failures itself. Never count those twice.
     this.lastTouchedStorageId = state.drive.storageId;
-    const result = await state.adapter.transferCandidate({
-      candidateId: input.candidateId,
-      intoDirectoryId: realDirId,
-    });
+    let result: TransferAttemptResult;
+    try {
+      result = await state.adapter.transferCandidate({
+        candidateId: input.candidateId,
+        intoDirectoryId: realDirId,
+      });
+    } catch (error) {
+      // The copy may have succeeded before the executor's post-transfer listing threw.
+      if (state.transferReadState !== "landed") state.transferReadState = "uncertain";
+      throw error;
+    }
+    if (result.materializedFileIds.length > 0) {
+      state.transferReadState = "landed";
+    } else if (result.noTargetChange || result.status === "succeeded") {
+      // An accepted asynchronous copy may become visible after the settle window.
+      if (state.transferReadState !== "landed") state.transferReadState = "uncertain";
+    } else if (classifyDriveBlock(result.providerMessage ?? "")?.blocksRead) {
+      state.transferReadState ??= "blocked";
+    }
     const scopedIds = result.materializedFileIds.map((fid) => {
       const scoped = this.scopedId(state.drive.storageId, fid);
       this.fileToDrive.set(scoped, state.drive.storageId);
@@ -532,13 +567,47 @@ export class MultiDriveStorageV2 implements StorageV2 {
     };
   }
 
+  private async listDriveAdapterTree(
+    state: DriveRuntimeState,
+    directoryId: string,
+    maxDepth?: number,
+  ): Promise<SimTreeFile[]> {
+    const files = await state.adapter.listTree({
+      directoryId,
+      ...(maxDepth === undefined ? {} : { maxDepth }),
+    });
+    if (
+      files.length === 0 &&
+      Object.prototype.hasOwnProperty.call(state.drive.storage, "listVideoFiles") &&
+      !Object.prototype.hasOwnProperty.call(state.drive.storage, "listTree")
+    ) {
+      const videos = await state.drive.storage.listVideoFiles(directoryId);
+      return videos.map((v) => ({
+        id: v.providerFileId || v.id,
+        path: v.name,
+        sizeBytes: v.sizeBytes,
+        isVideo: true,
+        isSubtitle: false,
+      }));
+    }
+    return files;
+  }
+
+  /** Isolate only definite refusals after another drive lands files. Cleanup
+   * still visits every staging directory, even on a blocked drive. */
+  private transferReadStates(): DriveRuntimeState[] {
+    const states = [...this.states.values()];
+    if (!this.hasMultipleDrives || !states.some(s => s.transferReadState === "landed")) return states;
+    return states.filter(s => s.transferReadState !== "blocked");
+  }
+
   async listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]> {
     if (input.directoryId === MULTI_DRIVE_MOVIE_HANDLE) {
-      let activeStates = [...this.states.values()].filter((s) => s.movieDirectoryId !== undefined);
+      const readable = this.transferReadStates();
+      let activeStates = readable.filter((s) => s.movieDirectoryId !== undefined);
       if (activeStates.length === 0) {
         const discovered = await Promise.all(
-          this.orderedDrives.map(async (drive) => {
-            const state = this.states.get(drive.storageId)!;
+          readable.map(async (state) => {
             try {
               const found = await this.findExistingMovieDirReadOnly(state);
               return found ? state : null;
@@ -554,10 +623,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
       }
       const trees = await Promise.all(
         activeStates.map(async (state) => {
-          const files = await state.adapter.listTree({
-            directoryId: state.movieDirectoryId!,
-            ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
-          });
+          const files = await this.listDriveAdapterTree(state, state.movieDirectoryId!, input.maxDepth);
           return files.map((f) => {
             const scoped = this.scopedId(state.drive.storageId, f.id);
             this.fileToDrive.set(scoped, state.drive.storageId);
@@ -572,16 +638,13 @@ export class MultiDriveStorageV2 implements StorageV2 {
     }
 
     if (input.directoryId === MULTI_DRIVE_STAGING_HANDLE) {
-      const activeStates = [...this.states.values()].filter((s) => s.stagingDirectoryId !== undefined);
+      const activeStates = this.transferReadStates().filter((s) => s.stagingDirectoryId !== undefined);
       if (activeStates.length === 0) {
         return [];
       }
       const trees = await Promise.all(
         activeStates.map(async (state) => {
-          const files = await state.adapter.listTree({
-            directoryId: state.stagingDirectoryId!,
-            ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
-          });
+          const files = await this.listDriveAdapterTree(state, state.stagingDirectoryId!, input.maxDepth);
           return files.map((f) => {
             const scoped = this.scopedId(state.drive.storageId, f.id);
             this.fileToDrive.set(scoped, state.drive.storageId);
@@ -597,15 +660,15 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
     const seasonNum = parseMultiDriveSeasonHandle(input.directoryId);
     if (seasonNum !== null) {
-      let statesWithSeason = [...this.states.values()].filter((s) => s.seasonDirectoryIds.has(seasonNum));
+      const readable = this.transferReadStates();
+      let statesWithSeason = readable.filter((s) => s.seasonDirectoryIds.has(seasonNum));
       if (statesWithSeason.length === 0) {
-        // Check all connected drives in parallel so episodes already stored on a
+        // Check all readable drives in parallel so episodes already stored on a
         // secondary drive (e.g. Quark when the run was queued on Tianyi, issue #359)
         // are visible to `inspectTargetDir` and can be marked obtained without
         // re-downloading.
         const discovered = await Promise.all(
-          this.orderedDrives.map(async (drive) => {
-            const state = this.states.get(drive.storageId)!;
+          readable.map(async (state) => {
             try {
               const found = await this.findExistingSeasonDirReadOnly(state, seasonNum);
               return found ? state : null;
@@ -622,10 +685,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
       const trees = await Promise.all(
         statesWithSeason.map(async (state) => {
           const dirId = state.seasonDirectoryIds.get(seasonNum)!;
-          const files = await state.adapter.listTree({
-            directoryId: dirId,
-            ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
-          });
+          const files = await this.listDriveAdapterTree(state, dirId, input.maxDepth);
           return files.map((f) => {
             const scoped = this.scopedId(state.drive.storageId, f.id);
             this.fileToDrive.set(scoped, state.drive.storageId);
@@ -640,10 +700,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
     }
 
     const { state, realDirId } = await this.resolveRealDir(input.directoryId);
-    const files = await state.adapter.listTree({
-      directoryId: realDirId,
-      ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
-    });
+    const files = await this.listDriveAdapterTree(state, realDirId, input.maxDepth);
     return files.map((f) => {
       const scoped = this.scopedId(state.drive.storageId, f.id);
       this.fileToDrive.set(scoped, state.drive.storageId);
@@ -655,8 +712,43 @@ export class MultiDriveStorageV2 implements StorageV2 {
   }
 
   async listSubdirectories(input: { directoryId: string; maxDepth?: number }): Promise<Array<{ id: string; path: string }>> {
-    if (input.directoryId === MULTI_DRIVE_STAGING_HANDLE || input.directoryId === MULTI_DRIVE_MOVIE_HANDLE) {
-      const activeStates = [...this.states.values()].filter((s) => s.stagingDirectoryId !== undefined);
+    if (input.directoryId === MULTI_DRIVE_MOVIE_HANDLE) {
+      const readable = this.transferReadStates();
+      let activeStates = readable.filter((s) => s.movieDirectoryId !== undefined);
+      if (activeStates.length === 0) {
+        const discovered = await Promise.all(
+          readable.map(async (state) => {
+            try {
+              const found = await this.findExistingMovieDirReadOnly(state);
+              return found ? state : null;
+            } catch {
+              return null;
+            }
+          }),
+        );
+        activeStates = discovered.filter((s): s is DriveRuntimeState => s !== null);
+      }
+      if (activeStates.length === 0) {
+        return [];
+      }
+      const lists = await Promise.all(
+        activeStates.map(async (state) => {
+          const subdirs = await state.adapter.listSubdirectories({
+            directoryId: state.movieDirectoryId!,
+            ...(input.maxDepth === undefined ? {} : { maxDepth: input.maxDepth }),
+          });
+          return subdirs.map((sub) => {
+            const scoped = this.scopedId(state.drive.storageId, sub.id);
+            this.dirToDrive.set(scoped, { storageId: state.drive.storageId, realDirId: sub.id });
+            this.dirToDrive.set(sub.id, { storageId: state.drive.storageId, realDirId: sub.id });
+            return { id: scoped, path: sub.path };
+          });
+        }),
+      );
+      return lists.flat();
+    }
+    if (input.directoryId === MULTI_DRIVE_STAGING_HANDLE) {
+      const activeStates = this.transferReadStates().filter((s) => s.stagingDirectoryId !== undefined);
       const lists = await Promise.all(
         activeStates.map(async (state) => {
           const subdirs = await state.adapter.listSubdirectories({
@@ -772,6 +864,13 @@ export class MultiDriveStorageV2 implements StorageV2 {
   }
 
   async removeDirectory(input: { directoryId: string }): Promise<{ removed: string[] }> {
+    if (
+      input.directoryId === MULTI_DRIVE_MOVIE_HANDLE ||
+      parseMultiDriveSeasonHandle(input.directoryId) !== null ||
+      (input.directoryId === MULTI_DRIVE_STAGING_HANDLE && this.target.kind === "movie")
+    ) {
+      throw new Error(`SAFETY_VIOLATION: refusing to remove target handle ${input.directoryId}`);
+    }
     if (input.directoryId === MULTI_DRIVE_STAGING_HANDLE) {
       const activeStates = [...this.states.values()].filter((s) => s.stagingDirectoryId !== undefined);
       const removedAll: string[] = [];
@@ -780,12 +879,6 @@ export class MultiDriveStorageV2 implements StorageV2 {
         removedAll.push(...res.removed.map((id) => this.scopedId(state.drive.storageId, id)));
       }
       return { removed: removedAll };
-    }
-    if (
-      input.directoryId === MULTI_DRIVE_MOVIE_HANDLE ||
-      parseMultiDriveSeasonHandle(input.directoryId) !== null
-    ) {
-      throw new Error(`SAFETY_VIOLATION: refusing to remove target handle ${input.directoryId}`);
     }
     const { state, realDirId } = await this.resolveRealDir(input.directoryId);
     const res = await state.adapter.removeDirectory({ directoryId: realDirId });

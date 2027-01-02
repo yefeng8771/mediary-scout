@@ -43,7 +43,7 @@ import {
   writeAgentManifest,
 } from "./agent-manifest.js";
 import { APP_ID } from "./app-identity.js";
-import { linkTarget, mayOpenExternal, openCinemaHost } from "./external-links.js";
+import { linkTarget, openAllowedExternal, openCinemaHost } from "./external-links.js";
 import { attachPlaybackAuthority, isLocalPlaybackUrl } from "./playback-cutoff.js";
 import { attachProtectedKeys } from "./sync-keys.js";
 import { decideUpdateNotice, shouldCheckForUpdate, type LatestRelease } from "./update-check.js";
@@ -63,7 +63,7 @@ import {
   type MpvStructuredSubtitleRef,
   type MpvUiEvent,
 } from "./mpv-player.js";
-import { sanitizePreferredSubtitleId, sanitizeSubtitleRefs } from "./mpv-subtitles.js";
+import { mpvSubtitleFetchSignal, sanitizePreferredSubtitleId, sanitizeSubtitleRefs } from "./mpv-subtitles.js";
 import { cinemaCatalog, resolveCinemaTrack } from "./cinema-catalog.js";
 
 let serverProc: ChildProcess | null = null;
@@ -438,7 +438,7 @@ function prefetchSubtitlesForMpv(
       if (cancel.signal.aborted || !permit || permit.aborted || !playback?.cutoff.allowed()) return false;
       const res = await net.fetch(`${base}api/subtitles/${encodeURIComponent(sub.id)}`, {
         headers, redirect: "manual",
-        signal: AbortSignal.any([cancel.signal, permit, AbortSignal.timeout(8_000)]),
+        signal: mpvSubtitleFetchSignal(cancel.signal, permit),
       });
       if (res.status !== 200 || Number(res.headers.get("content-length")) > MAX_SUBTITLE_BYTES) {
         await res.body?.cancel();
@@ -757,7 +757,13 @@ async function startServer(): Promise<string> {
     // The standalone server reads BUILD_COMMIT relative to its own folder; Next's server.js also chdirs there, this just does not depend on it.
     cwd: path.dirname(entry),
     env: {
-      ...buildServerEnv({ port, sqlitePath, baseEnv: process.env, packaged: app.isPackaged }),
+      ...buildServerEnv({
+        port,
+        sqlitePath,
+        baseEnv: process.env,
+        packaged: app.isPackaged,
+        appVersion: app.getVersion(),
+      }),
       MEDIA_TRACK_AGENT_TOKEN: agentToken,
     },
     stdio: ["inherit", "inherit", "inherit", "ipc"],
@@ -845,9 +851,9 @@ function createWindow(url: string): void {
   });
   const serverOrigin = () => new URL(serverBaseUrl ?? url).origin;
   const external = (target: string) => {
-    if (mayOpenExternal(target, !!playback?.cutoff.allowed() && !playback.cutoff.viewer)) {
-      void shell.openExternal(target).catch(() => undefined);
-    }
+    void openAllowedExternal(target, !!playback?.cutoff.allowed() && !playback.cutoff.viewer,
+      url => shell.openExternal(url),
+      () => dialog.showErrorBox("未能打开结账页", "请检查系统默认浏览器，然后选择「重新打开结账页」。已付款请直接检查状态。"));
   };
   // Links out of the app (GitHub, installer downloads) open in the system
   // browser; Electron would otherwise open them in a new app window.

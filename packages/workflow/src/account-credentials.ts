@@ -27,8 +27,8 @@ export interface Account {
 
 /** A login session row; the signed httpOnly cookie carries its id. */
 export interface Session {
-  /** Legacy sessions without both fields cannot unlock a public entrance. */
-  remoteEntry?: "opentunnel" | "proxy";
+  /** Legacy sessions without both fields cannot unlock a browser. */
+  remoteEntry?: "opentunnel" | "proxy" | "lan";
   remoteOrigin?: string;
   remoteDevice?: string;
   id: string;
@@ -36,6 +36,13 @@ export interface Session {
   expiresAt: string;
   createdAt: string;
 }
+
+export const LAN_AUTH_SETTING_KEY = "require_lan_auth";
+
+/** A password change revokes every browser. A gate change only affects LAN browsers. */
+export type BrowserAccessChange = {
+  replacement?: Session;
+} & ({ passwordHash: string; expectedHash?: string } | { requireLanAuth: boolean; expectedHash: string });
 
 /** A network drive bound to an account (full persisted shape). */
 export interface ConnectedStorage {
@@ -69,7 +76,7 @@ export function hasUsableCredential(provider: string, payload: unknown): boolean
   const blob = payload as Record<string, unknown>;
   const has = (key: string) => typeof blob[key] === "string" && blob[key].trim().length > 0;
   switch (provider) {
-    case "guangya": case "tianyi": return has("accessToken") && has("refreshToken");
+    case "guangya": case "tianyi": case "pikpak": return has("accessToken") && has("refreshToken");
     case "pan123": return has("token");
     case "pan115": case "quark": case "uc": return has("cookie");
     default: return false;

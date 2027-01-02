@@ -1,5 +1,6 @@
 import { memoryTitleKey, type AgentMemory, type AgentMemoryStore } from "../agent-memory.js";
 import { buildReflectionDigest, runMemoryReflection } from "./agent-loop.js";
+import { splitSandboxFileId } from "../episode-binding.js";
 import { getStorageBrand, isRegisteredStorageProvider, shortDriveLabel } from "../storage-brands.js";
 import type { LanguageModel } from "ai";
 import { episodePartsFromCode, type AgentDecision, type AuditEvent, type ResourceSnapshot, type TransferAttempt } from "../domain.js";
@@ -227,6 +228,8 @@ export interface RunAcquisitionV2Result extends AcquisitionAgentResult {
       candidateId?: string;
       label?: string;
       linkKey?: string | null;
+      /** Verified provider video file ID(s) of the landed replacement (replaced only). */
+      fileIds?: string[];
       sizeBytes?: number;
       driveId?: string;
       driveLabel?: string;
@@ -306,6 +309,8 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ? new JevPrefilterProvider({ inner: request.provider, target: jevTargetOf(request.target), judge: request.jevJudge })
     : request.provider;
   const target = request.target;
+  const distinctOriginal = distinctTargetOriginal(target);
+  const effectiveAliases = aliasesWithOriginal(target);
   const season = target.kind === "tv" && target.seasons.length === 1 ? target.seasons[0] : undefined;
   const single = target.kind === "tv" && season !== undefined && target.missingEpisodes.length === 1
     ? episodePartsFromCode(target.missingEpisodes[0]!) : undefined;
@@ -326,6 +331,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     workflowRunId: request.workflowRunId,
     ...(parsedContext.success ? { mediaContext: parsedContext.data } : {}),
     ...(single && single.seasonNumber === season && single.episodeNumber > 0 ? { episode: single.episodeNumber } : {}),
+    ...(distinctOriginal ? { originalTitle: distinctOriginal } : {}),
     ...(request.metadataProvider ? { metadataProvider: request.metadataProvider } : {}),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
     // Re-read on every search (closure over the collectors declared below; first
@@ -434,7 +440,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     need,
     // The agent's search keywords must reference the title — reject genre/year-only
     // fallbacks ("2026 电影") at the tool boundary so they never burn a search.
-    titleTerms: [request.target.title, ...request.target.aliases],
+    titleTerms: [request.target.title, ...effectiveAliases],
     ...(request.searchBudget === undefined ? {} : { searchBudget: request.searchBudget }),
     ...(request.presearchRetryDelayMs === undefined
       ? {}
@@ -566,6 +572,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
               }
             },
             onReport: async (results) => {
+              const knownDriveIds = new Set((request.drives ?? []).map((d) => d.storageId));
               const driveLabelById = new Map<string, string>();
               for (const d of request.drives ?? []) {
                 driveLabelById.set(d.storageId, shortDriveLabel(d.label));
@@ -583,10 +590,14 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
                 // future rejection of this same resource).
                 // Only a replaced result names what landed; a not_found never carries one.
                 const candidate = r.outcome === "replaced" && r.candidateId ? registry.get(r.candidateId) : undefined;
+                const verifiedIds =
+                  r.outcome === "replaced"
+                    ? [...new Set((r.videoFileIds ?? r.fileIds ?? []).filter(Boolean))]
+                    : [];
                 let driveId: string | undefined;
-                if (r.outcome === "replaced" && r.fileIds && r.fileIds.length > 0) {
+                if (r.outcome === "replaced" && verifiedIds.length > 0) {
                   if (storage instanceof MultiDriveStorageV2) {
-                    for (const fid of r.fileIds) {
+                    for (const fid of verifiedIds) {
                       const dId = storage.driveOfFile(fid);
                       if (dId) {
                         driveId = dId;
@@ -597,6 +608,10 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
                     driveId = memoryDrive;
                   }
                 }
+                const unscopedFileIds =
+                  storage instanceof MultiDriveStorageV2
+                    ? [...new Set(verifiedIds.map((fid) => splitSandboxFileId(fid, knownDriveIds, driveId ?? null).rawId).filter(Boolean))]
+                    : verifiedIds;
                 const driveLabel = driveId ? driveLabelById.get(driveId) : undefined;
                 // A not_found may be upgraded to replaced later in the run: the last report wins.
                 replaceResults.set(r.episode, {
@@ -610,6 +625,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
                         linkKey: resourceLinkKey(String(candidate.providerPayload?.["url"] ?? "")),
                       }
                     : {}),
+                  ...(unscopedFileIds.length > 0 ? { fileIds: unscopedFileIds } : {}),
                   ...(r.outcome === "replaced" && r.sizeBytes !== undefined ? { sizeBytes: r.sizeBytes } : {}),
                   ...(driveId ? { driveId } : {}),
                   ...(driveLabel ? { driveLabel } : {}),
@@ -953,7 +969,7 @@ function createStorageAdapter(
         const rawSize = c.providerPayload?.["sizeBytes"];
         const sizeBytes =
           typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize > 0 ? rawSize : undefined;
-        return { url, ...(sizeBytes === undefined ? {} : { sizeBytes }) };
+        return { id: c.id, url, type: c.type, ...(sizeBytes === undefined ? {} : { sizeBytes }) };
       },
     });
   }
@@ -1021,11 +1037,27 @@ function stripKind<T extends { kind: unknown }>(target: T): Omit<T, "kind"> {
  *  first-air/release year when it is actually known. A 0 (movie-workflow's
  *  `year ?? 0` for an undated film) or a NaN must NEVER reach the judge — its
  *  「候选标注年份比首播年份早2年及以上判否」 rule would then reject every dated candidate. */
+function distinctTargetOriginal(target: AcquisitionV2Target): string | undefined {
+  const clean = target.originalTitle?.trim();
+  if (!clean) return undefined;
+  return clean.toLowerCase() !== target.title.trim().toLowerCase() ? clean : undefined;
+}
+
+function aliasesWithOriginal(target: AcquisitionV2Target): string[] {
+  const distinct = distinctTargetOriginal(target);
+  if (!distinct) return target.aliases;
+  const lower = distinct.toLowerCase();
+  if (target.aliases.some((alias) => alias.trim().toLowerCase() === lower)) {
+    return target.aliases;
+  }
+  return [...target.aliases, distinct];
+}
+
 function jevTargetOf(target: AcquisitionV2Target): JevJudgeTarget {
   // `typeof` first so the narrowing is real, not a cast asserting what we hope is true.
   const y = target.year;
   const year = typeof y === "number" && Number.isFinite(y) && y > 0 ? y : undefined;
-  const base = { title: target.title, aliases: target.aliases, ...(year === undefined ? {} : { year }) };
+  const base = { title: target.title, aliases: aliasesWithOriginal(target), ...(year === undefined ? {} : { year }) };
   switch (target.kind) {
     case "movie":
       return { kind: "movie", ...base };

@@ -27,6 +27,7 @@ export interface ResourceSearchInput {
   mediaContext?: VerifiedMediaContext;
   episode?: number;
   web?: WebResourceQuery;
+  originalTitle?: string;
 }
 
 export interface MetadataProvider {
@@ -53,6 +54,7 @@ export interface UnparsedVideoFile {
 }
 
 export interface DriveSpaceInfo {
+  /** -1 denotes an explicitly unlimited quota. */
   totalBytes: number;
   usedBytes: number;
 }
@@ -99,6 +101,12 @@ export function isDriveFileNotFoundError(error: unknown): error is DriveFileNotF
   return error instanceof DriveFileNotFoundError;
 }
 
+/** A provider explicitly refused the final directory cleanup. Never use this
+ * for a failed scope check, move, readback or explicit file deletion. */
+export class DirectoryCleanupUnavailableError extends Error {
+  override name = "DirectoryCleanupUnavailableError";
+}
+
 /** A transport message or part of a sentence is not a file verdict. Only
  * compare complete provider messages, after checking the API envelope. */
 export function confirmsFileAbsence(message: string): boolean {
@@ -129,7 +137,8 @@ export interface StorageExecutor {
    *  be negative when a drive is over-quota (e.g. expired SVIP). Returns null on a
    *  non-auth failure or when the fake/simulator does not implement it. */
   getSpace?(): Promise<DriveSpaceInfo | null>;
-  createDirectory(input: { name: string; parentId: string }): Promise<string>;
+  /** nameCheckedAbsent is valid only immediately after a complete listing of this parent. */
+  createDirectory(input: { name: string; parentId: string }, options?: { nameCheckedAbsent: true }): Promise<string>;
   listVideoFiles(directoryId: string): Promise<VerifiedFile[]>;
   /** Video files in the directory whose names expose no parseable episode code. */
   listUnparsedVideoFiles(directoryId: string): Promise<UnparsedVideoFile[]>;

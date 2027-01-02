@@ -8,7 +8,7 @@
  * library scanning.
  *
  * Playback delivery:
- *  - 115 / 123 / 光鸭 / 天翼 → pure HTTP 302 redirect straight to cloud CDN
+ *  - 115 / 123 / 光鸭 / 天翼 / PikPak → pure HTTP 302 redirect straight to cloud CDN
  *    (0 server bandwidth; 115 forwards the player's exact User-Agent).
  *  - 夸克 / UC → directive for the HTTP layer's zero-buffering Range proxy
  *    (injects rotated `__puus` Cookie + Referer + desktop UA).
@@ -50,9 +50,11 @@ import {
 } from "./local-subtitles.js";
 import { isDriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
 import { PLAYBACK_TICKS_PER_SECOND, hasPlaybackResume } from "./playback-thresholds.js";
-import { writePlaybackReport } from "./playback-report.js";
-import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
+import { distinctPlaybackEpisodes, withPlaybackTitle, writePlaybackReport } from "./playback-report.js";
+import type { PlaybackSeason, PlaybackSeasonScope, TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
+import { DIRECT_REDIRECT_PROVIDERS } from "./storage-brand-labels.js";
+import { TMDB_GENRES_ZH_V1, normalizeGenreIds } from "./sync/genres.js";
 import {
   isTmdbEnrichmentFresh,
   isTmdbSeriesStatusEnded,
@@ -89,7 +91,7 @@ export const VIRTUAL_EMBY_VERSION = "4.8.10.0";
 const DEFAULT_TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p";
 const EMBY_TICKS_PER_SECOND = PLAYBACK_TICKS_PER_SECOND;
 
-const REDIRECT_PRIORITY_PROVIDERS = new Set(["pan115", "pan123", "guangya", "tianyi"]);
+const REDIRECT_PRIORITY_PROVIDERS = new Set<string>(DIRECT_REDIRECT_PROVIDERS);
 export const PRIVATE_PLAYBACK_REQUIRED =
   "This source requires LAN access, a direct Tailscale connection or a private relay";
 
@@ -376,6 +378,8 @@ export interface VirtualEmbyContext {
     directoryId: string;
     maxDepth?: number;
     cacheOnly?: boolean;
+    /** Remaining time for this PlaybackInfo caller, independent of the shared loader. */
+    waitMs?: number;
   }) => Promise<PackageTreeFile[] | null>;
   tmdbImageBaseUrl?: string;
   now?: () => string;
@@ -475,8 +479,7 @@ interface CatalogEpisode {
   runtimeMinutes: number | null;
   stillPath: string | null;
   communityRating: number | null;
-  posterPath: string | null;
-  backdropPath: string | null;
+  seriesImages: ReturnType<typeof imageTagsFor>;
   copies: PlayableCopy[];
   recordedAt: string;
   progress: PlaybackProgress | null;
@@ -492,6 +495,7 @@ interface CatalogSeason {
   name: string;
   overview: string | null;
   airDate: string | null;
+  seriesImages: ReturnType<typeof imageTagsFor>;
   posterPath: string | null;
   backdropPath: string | null;
   episodes: CatalogEpisode[];
@@ -719,12 +723,14 @@ function parseClientHeader(headers: Headers): {
 const MAX_DIR_LISTS_PER_REQUEST = 4;
 const MAX_CONCURRENT_DIR_LISTS = 2;
 const METADATA_REQUEST_BUDGET_MS = 3_500;
+// A cold PikPak listing can take over four seconds, including nested wrappers.
+const PIKPAK_METADATA_REQUEST_BUDGET_MS = 8_000;
 
 /** Resolve the cloud drive directory ID for a copy from `seasonStates`, which callers
  *  pre-scope to a single `(tmdbId, mediaType, seasonNumber)` group. Always matches the
  *  exact `storageId` so another drive's directory ID is never queried. */
 function resolveDirectoryIdForCopy(
-  seasonStates: readonly TrackedSeasonState[],
+  seasonStates: readonly PlaybackSeason[],
   trackedSeasonId: string,
   storageId: string,
 ): string | null {
@@ -804,17 +810,19 @@ async function resolveMetadataForCopies(
     }
 
     if (uniqueDirs.length > 0) {
-      const deadlineMs = Date.now() + METADATA_REQUEST_BUDGET_MS;
+      const startedAt = Date.now();
       let nextIdx = 0;
 
       const worker = async (): Promise<void> => {
         while (true) {
-          const remainingMs = deadlineMs - Date.now();
-          if (remainingMs <= 0) return;
           const idx = nextIdx;
           if (idx >= uniqueDirs.length) return;
           nextIdx += 1;
           const target = uniqueDirs[idx]!;
+          const pikpak = !cacheOnly && target.storage.provider === "pikpak";
+          const budgetMs = pikpak ? PIKPAK_METADATA_REQUEST_BUDGET_MS : METADATA_REQUEST_BUDGET_MS;
+          const remainingMs = startedAt + budgetMs - Date.now();
+          if (remainingMs <= 0) continue;
           let timer: ReturnType<typeof setTimeout> | null = null;
           try {
             const listPromise = Promise.resolve().then(() =>
@@ -823,6 +831,7 @@ async function resolveMetadataForCopies(
                 directoryId: target.directoryId,
                 maxDepth: 3,
                 ...(cacheOnly ? { cacheOnly: true } : {}),
+                ...(pikpak ? { waitMs: remainingMs } : {}),
               }),
             );
             listPromise.catch(() => undefined);
@@ -883,19 +892,13 @@ async function resolveMetadataForCopies(
 
 // ── Catalog Builder ──────────────────────────────────────────────────────────
 
-async function loadAccountCatalog(
+async function loadPlayableInventory(
   repo: WorkflowRepository,
-  accountId: string,
-  options?: { allowProxyStreams?: boolean },
-): Promise<AccountCatalog> {
-  const allowProxyStreams = options?.allowProxyStreams ?? true;
-  const [trackedStates, storages, driveOrderRaw, progressRows] = await Promise.all([
-    repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
-    repo.listConnectedStorages(accountId),
-    repo.getAccountSetting(accountId, DRIVE_ORDER_SETTING_KEY),
-    repo.listPlaybackProgress ? repo.listPlaybackProgress(accountId) : Promise.resolve([]),
-  ]);
-
+  trackedStates: PlaybackSeason[],
+  storages: ConnectedStorage[],
+  allowProxyStreams: boolean,
+  driveOrderRaw: string | null = null,
+) {
   let driveOrder: string[] = [];
   if (driveOrderRaw) {
     try {
@@ -933,11 +936,6 @@ async function loadAccountCatalog(
     copiesBySeasonEp.set(key, list);
   }
 
-  const progressMap = new Map<string, PlaybackProgress>();
-  for (const p of progressRows) {
-    progressMap.set(`${p.mediaType}::${p.tmdbId}::${p.seasonNumber}::${p.episodeNumber}`, p);
-  }
-
   const sortCopies = (copies: PlayableCopy[]): PlayableCopy[] => {
     const hasCustomOrder = driveOrder.length > 0;
     return [...copies].sort((a, b) => {
@@ -967,7 +965,7 @@ async function loadAccountCatalog(
   };
 
   const resolvePlayableCopies = (
-    seasonStates: TrackedSeasonState[],
+    seasonStates: PlaybackSeason[],
     episodeCode: string,
   ): PlayableCopy[] => {
     const seen = new Set<string>();
@@ -1031,6 +1029,91 @@ async function loadAccountCatalog(
 
     return sortCopies(out);
   };
+
+  // Both browsing and manual marks must see the same copies and legacy fallbacks.
+  function* playableSeasons(states: PlaybackSeason[]) {
+    const bySeasonNumber = new Map<number, PlaybackSeason[]>();
+    for (const st of states) {
+      const list = bySeasonNumber.get(st.season.seasonNumber) ?? [];
+      list.push(st);
+      bySeasonNumber.set(st.season.seasonNumber, list);
+    }
+    for (const [seasonNumber, seasonStates] of [...bySeasonNumber.entries()].sort((a, b) => a[0] - b[0])) {
+      // Collect all distinct episode codes from episode_states AND episode_copies
+      const episodeMetaByCode = new Map<string, { title: string; airDate: string | null }>();
+      for (const st of seasonStates) {
+        for (const ep of st.episodes) {
+          if (ep.obtained && !episodeMetaByCode.has(ep.episodeCode)) {
+            episodeMetaByCode.set(ep.episodeCode, { title: ep.title, airDate: ep.airDate });
+          }
+        }
+      }
+      const seasonIdSet = new Set(seasonStates.map((st) => st.season.id));
+      for (const [key, copies] of copiesBySeasonEp) {
+        const sep = key.indexOf("::");
+        if (sep < 0 || !seasonIdSet.has(key.slice(0, sep))) continue;
+        const code = key.slice(sep + 2);
+        if (!episodeMetaByCode.has(code) && copies.some((c) => c.fileStatus !== "missing_on_drive" && c.fileIds.length > 0)) {
+          episodeMetaByCode.set(code, { title: code, airDate: null });
+        }
+      }
+
+      const episodes = [];
+      for (const code of [...episodeMetaByCode.keys()].sort(compareEpisodeCodes)) {
+        const copies = resolvePlayableCopies(seasonStates, code);
+        if (copies.length === 0) continue;
+        let epNum = 1;
+        try {
+          epNum = episodePartsFromCode(code).episodeNumber;
+        } catch {
+          continue;
+        }
+        const meta = episodeMetaByCode.get(code);
+        episodes.push({ code, epNum, copies, meta });
+      }
+      if (episodes.length) yield { seasonNumber, episodes };
+    }
+  }
+
+  return { allCopies, storagesById, sortCopies, resolvePlayableCopies, playableSeasons };
+}
+
+async function loadPlayableEpisodeTargets(
+  repo: WorkflowRepository,
+  scope: PlaybackSeasonScope,
+  allowProxyStreams: boolean,
+) {
+  if (!repo.listPlaybackSeasons) return null;
+  const [states, storages] = await Promise.all([
+    repo.listPlaybackSeasons(scope),
+    repo.listConnectedStorages(scope.accountId),
+  ]);
+  // Drive order affects which copy plays first, never whether an episode is visible.
+  const { playableSeasons } = await loadPlayableInventory(repo, states, storages, allowProxyStreams);
+  const targets = [];
+  for (const { seasonNumber, episodes } of playableSeasons(states)) {
+    for (const { epNum } of episodes) targets.push({ seasonNumber, episodeNumber: epNum });
+  }
+  return distinctPlaybackEpisodes(targets);
+}
+
+async function loadAccountCatalog(
+  repo: WorkflowRepository,
+  accountId: string,
+  options?: { allowProxyStreams?: boolean },
+): Promise<AccountCatalog> {
+  const [trackedStates, storages, driveOrderRaw, progressRows] = await Promise.all([
+    repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
+    repo.listConnectedStorages(accountId),
+    repo.getAccountSetting(accountId, DRIVE_ORDER_SETTING_KEY),
+    repo.listPlaybackProgress ? repo.listPlaybackProgress(accountId) : Promise.resolve([]),
+  ]);
+  const { allCopies, storagesById, sortCopies, resolvePlayableCopies, playableSeasons } =
+    await loadPlayableInventory(repo, trackedStates, storages, options?.allowProxyStreams ?? true, driveOrderRaw);
+  const progressMap = new Map<string, PlaybackProgress>();
+  for (const p of progressRows) {
+    progressMap.set(`${p.mediaType}::${p.tmdbId}::${p.seasonNumber}::${p.episodeNumber}`, p);
+  }
 
   // Group trackedStates by (mediaType, tmdbId)
   const grouped = new Map<string, TrackedSeasonState[]>();
@@ -1107,18 +1190,13 @@ async function loadAccountCatalog(
     // TV or Anime
     const mediaType: "tv" | "anime" = title.type === "anime" ? "anime" : "tv";
     const seriesId = buildEmbyItemId({ kind: "series", mediaType, tmdbId: title.tmdbId });
+    const seriesImages = imageTagsFor(title.posterPath, title.backdropPath);
     const seriesEnrichment =
       enrichmentByKey.get(tmdbEnrichmentCacheKey({ tmdbKind: "tv", tmdbId: title.tmdbId, seasonNumber: 0 }))
         ?.titleData ?? null;
-    const bySeasonNumber = new Map<number, TrackedSeasonState[]>();
-    for (const st of states) {
-      const list = bySeasonNumber.get(st.season.seasonNumber) ?? [];
-      list.push(st);
-      bySeasonNumber.set(st.season.seasonNumber, list);
-    }
 
     const seasons: CatalogSeason[] = [];
-    for (const [seasonNumber, seasonStates] of [...bySeasonNumber.entries()].sort((a, b) => a[0] - b[0])) {
+    for (const { seasonNumber, episodes: playable } of playableSeasons(states)) {
       const seasonId = buildEmbyItemId({
         kind: "season",
         mediaType,
@@ -1133,36 +1211,8 @@ async function loadAccountCatalog(
         (seasonEnrichment?.episodes ?? []).map((ep) => [ep.episodeNumber, ep]),
       );
 
-      // Collect all distinct episode codes from episode_states AND episode_copies
-      const episodeMetaByCode = new Map<string, { title: string; airDate: string | null }>();
-      for (const st of seasonStates) {
-        for (const ep of st.episodes) {
-          if (ep.obtained && !episodeMetaByCode.has(ep.episodeCode)) {
-            episodeMetaByCode.set(ep.episodeCode, { title: ep.title, airDate: ep.airDate });
-          }
-        }
-      }
-      const seasonIdSet = new Set(seasonStates.map((st) => st.season.id));
-      for (const [key, copies] of copiesBySeasonEp) {
-        const sep = key.indexOf("::");
-        if (sep < 0 || !seasonIdSet.has(key.slice(0, sep))) continue;
-        const code = key.slice(sep + 2);
-        if (!episodeMetaByCode.has(code) && copies.some((c) => c.fileStatus !== "missing_on_drive" && c.fileIds.length > 0)) {
-          episodeMetaByCode.set(code, { title: code, airDate: null });
-        }
-      }
-
       const episodes: CatalogEpisode[] = [];
-      for (const code of [...episodeMetaByCode.keys()].sort(compareEpisodeCodes)) {
-        const copies = resolvePlayableCopies(seasonStates, code);
-        if (copies.length === 0) continue;
-        let epNum = 1;
-        try {
-          epNum = episodePartsFromCode(code).episodeNumber;
-        } catch {
-          continue;
-        }
-        const meta = episodeMetaByCode.get(code);
+      for (const { code, epNum, copies, meta } of playable) {
         const epEnrich = enrichedEpByNum.get(epNum);
         const epId = buildEmbyItemId({
           kind: "episode",
@@ -1192,8 +1242,7 @@ async function loadAccountCatalog(
           runtimeMinutes: epEnrich?.runtimeMinutes ?? seriesEnrichment?.runtimeMinutes ?? null,
           stillPath: epEnrich?.stillPath ?? null,
           communityRating: epEnrich?.voteAverage ?? null,
-          posterPath: title.posterPath ?? null,
-          backdropPath: title.backdropPath ?? null,
+          seriesImages,
           copies,
           recordedAt: epRecordedAt,
           progress: progressMap.get(`${mediaType}::${title.tmdbId}::${seasonNumber}::${epNum}`) ?? null,
@@ -1202,7 +1251,6 @@ async function loadAccountCatalog(
         episodeById.set(epId, episode);
       }
 
-      if (episodes.length === 0) continue;
       const seasonRecordedAt = episodes.reduce((max, e) => (e.recordedAt > max ? e.recordedAt : max), "");
       const season: CatalogSeason = {
         id: seasonId,
@@ -1214,6 +1262,7 @@ async function loadAccountCatalog(
         name: seasonEnrichment?.name || `第 ${seasonNumber} 季`,
         overview: seasonEnrichment?.overview || null,
         airDate: seasonEnrichment?.airDate ?? null,
+        seriesImages,
         posterPath: seasonEnrichment?.posterPath ?? title.posterPath ?? null,
         backdropPath: title.backdropPath ?? null,
         episodes,
@@ -1419,17 +1468,20 @@ async function loadPlayableCopiesForItem(
   if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
     return [];
   }
-  const targetType: MediaType = ref.kind === "movie" ? "movie" : ref.mediaType;
-  const [allStates, storages, driveOrderRaw] = await Promise.all([
-    repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
+  const scope: PlaybackSeasonScope = {
+    accountId, tmdbId: ref.tmdbId,
+    mediaType: ref.kind === "movie" ? "movie" : ref.mediaType,
+    ...(ref.kind === "episode" ? { seasonNumber: ref.seasonNumber } : {}),
+  };
+  const [matchingStates, storages, driveOrderRaw] = await Promise.all([
+    repo.listPlaybackSeasons
+      ? repo.listPlaybackSeasons(scope)
+      : repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }).then(states =>
+          states.filter(({ title, season }) => title.tmdbId === scope.tmdbId && title.type === scope.mediaType &&
+            (scope.seasonNumber == null || season.seasonNumber === scope.seasonNumber))),
     repo.listConnectedStorages(accountId),
     repo.getAccountSetting(accountId, DRIVE_ORDER_SETTING_KEY),
   ]);
-  const matchingStates = allStates.filter((st) => {
-    if (st.title.tmdbId !== ref.tmdbId || st.title.type !== targetType) return false;
-    if (ref.kind === "episode" && st.season.seasonNumber !== ref.seasonNumber) return false;
-    return true;
-  });
   if (matchingStates.length === 0) return [];
 
   let driveOrder: string[] = [];
@@ -1682,6 +1734,10 @@ function buildUserDataDto(progress: PlaybackProgress | null, unplayedItemCount?:
   };
 }
 
+function folderUserData(episodeCount: number, unplayedCount: number) {
+  return { ...buildUserDataDto(null, unplayedCount), Played: episodeCount > 0 && unplayedCount === 0 };
+}
+
 const SAFE_TMDB_IMAGE_PATH_RE = /^\/[A-Za-z0-9._-]+\.(?:jpg|jpeg|png|webp)$/i;
 
 /** Mint a stateless, self-contained, HMAC-authenticated TMDB image tag bound to an explicit
@@ -1770,6 +1826,80 @@ function verifyPersonImageTag(
   return verifySignedTmdbImageTag(imageSecret, `person:${serverId}:${personId}`, tag);
 }
 
+const GENRE_ITEM_ID_RE = /^genre_[0-9a-f]{12}$/i;
+
+const EN_TV_GENRE_TO_ZH: Readonly<Record<string, string>> = {
+  "action & adventure": "动作冒险",
+  "sci-fi & fantasy": "科幻奇幻",
+  "war & politics": "战争政治",
+};
+
+function normalizeVirtualEmbyGenreName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return EN_TV_GENRE_TO_ZH[trimmed.toLowerCase()] ?? trimmed;
+}
+
+/** Resolve localized genre labels for a catalog title with zero network calls:
+ *  prefers cached `enrichment.genres` (normalizing TMDB's untranslated English TV
+ *  labels for 10759/10765/10768 to match `TMDB_GENRES_ZH_V1.tv`), falling back to
+ *  `title.genres` / `enrichment.genreIds` mapped via `TMDB_GENRES_ZH_V1`. */
+export function resolveTitleGenres(
+  title: MediaTitle,
+  enrichment: TmdbTitleEnrichment | null | undefined,
+): string[] {
+  if (enrichment && enrichment.genres.length > 0) {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of enrichment.genres) {
+      const name = normalizeVirtualEmbyGenreName(raw);
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+    if (out.length > 0) return out;
+  }
+  const sourceIds =
+    normalizeGenreIds(title.genres) !== undefined
+      ? title.genres!
+      : normalizeGenreIds(enrichment?.genreIds) !== undefined
+        ? enrichment!.genreIds!
+        : undefined;
+  if (!sourceIds || sourceIds.length === 0) return [];
+  const primaryDict = TMDB_GENRES_ZH_V1[title.type === "movie" ? "movie" : "tv"];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of sourceIds) {
+    const raw = primaryDict[id] ?? TMDB_GENRES_ZH_V1.movie[id] ?? TMDB_GENRES_ZH_V1.tv[id];
+    if (!raw) continue;
+    const name = normalizeVirtualEmbyGenreName(raw);
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
+function issueGenreCoverTag(
+  serverId: string,
+  imageSecret: string,
+  genreId: string,
+  coverImagePath: string,
+): string | undefined {
+  return issueSignedTmdbImageTag(imageSecret, `genrecover:${serverId}:${genreId.toLowerCase()}`, coverImagePath);
+}
+
+function verifyGenreCoverTag(
+  serverId: string,
+  imageSecret: string,
+  genreId: string,
+  tag: string,
+): string | null {
+  return verifySignedTmdbImageTag(imageSecret, `genrecover:${serverId}:${genreId.toLowerCase()}`, tag);
+}
+
 function deterministicNamedId(prefix: string, name: string): string {
   return `${prefix}_${createHash("sha256").update(name).digest("hex").slice(0, 12)}`;
 }
@@ -1777,41 +1907,49 @@ function deterministicNamedId(prefix: string, name: string): string {
 function buildCinemaMetadataFields(
   enrichment: TmdbTitleEnrichment | null | undefined,
   dtoCtx: Pick<DtoContext, "serverId" | "imageSecret">,
+  title?: MediaTitle,
 ): Record<string, unknown> {
-  if (!enrichment) return {};
+  const genres = title
+    ? resolveTitleGenres(title, enrichment)
+    : (enrichment?.genres ?? [])
+        .map(normalizeVirtualEmbyGenreName)
+        .filter((g, idx, arr) => g.length > 0 && arr.indexOf(g) === idx);
+  if (!enrichment && genres.length === 0) return {};
   const out: Record<string, unknown> = {};
-  if (enrichment.voteAverage !== undefined && enrichment.voteAverage > 0) {
+  if (enrichment?.voteAverage !== undefined && enrichment.voteAverage > 0) {
     out["CommunityRating"] = enrichment.voteAverage;
   }
-  if (enrichment.tagline) {
+  if (enrichment?.tagline) {
     out["Taglines"] = [enrichment.tagline];
   }
-  if (enrichment.genres.length > 0) {
-    out["Genres"] = enrichment.genres;
-    out["GenreItems"] = enrichment.genres.map((name) => ({
+  if (genres.length > 0) {
+    out["Genres"] = genres;
+    out["GenreItems"] = genres.map((name) => ({
       Name: name,
       Id: deterministicNamedId("genre", name),
     }));
   }
-  if (enrichment.studios.length > 0) {
-    out["Studios"] = enrichment.studios.map((name) => ({
-      Name: name,
-      Id: deterministicNamedId("studio", name),
-    }));
-  }
-  if (enrichment.people.length > 0) {
-    out["People"] = enrichment.people.map((person: TmdbEnrichedPerson) => {
-      const primaryImageTag = person.profilePath
-        ? issuePersonImageTag(dtoCtx.serverId, dtoCtx.imageSecret, person.id, person.profilePath)
-        : undefined;
-      return {
-        Name: person.name,
-        Id: buildEmbyItemId({ kind: "person", personId: person.id }),
-        ...(person.role ? { Role: person.role } : {}),
-        Type: person.type,
-        ...(primaryImageTag ? { PrimaryImageTag: primaryImageTag } : {}),
-      };
-    });
+  if (enrichment) {
+    if (enrichment.studios.length > 0) {
+      out["Studios"] = enrichment.studios.map((name) => ({
+        Name: name,
+        Id: deterministicNamedId("studio", name),
+      }));
+    }
+    if (enrichment.people.length > 0) {
+      out["People"] = enrichment.people.map((person: TmdbEnrichedPerson) => {
+        const primaryImageTag = person.profilePath
+          ? issuePersonImageTag(dtoCtx.serverId, dtoCtx.imageSecret, person.id, person.profilePath)
+          : undefined;
+        return {
+          Name: person.name,
+          Id: buildEmbyItemId({ kind: "person", personId: person.id }),
+          ...(person.role ? { Role: person.role } : {}),
+          Type: person.type,
+          ...(primaryImageTag ? { PrimaryImageTag: primaryImageTag } : {}),
+        };
+      });
+    }
   }
   return out;
 }
@@ -1854,6 +1992,15 @@ function imageTagsFor(posterPath: string | null | undefined, backdropPath: strin
   return { ImageTags, BackdropImageTags };
 }
 
+function parentSeriesImages({ seriesId, seriesImages }: CatalogSeason | CatalogEpisode) {
+  const { ImageTags: { Primary, Thumb }, BackdropImageTags } = seriesImages;
+  return {
+    ...(Primary ? { SeriesPrimaryImageTag: Primary } : {}),
+    ...(Thumb ? { ParentThumbImageTag: Thumb, ParentThumbItemId: seriesId } : {}),
+    ...(BackdropImageTags.length ? { ParentBackdropImageTags: BackdropImageTags, ParentBackdropItemId: seriesId } : {}),
+  };
+}
+
 function buildLibraryDto(
   library: "movies" | "tv" | "anime",
   dtoCtx: Pick<DtoContext, "serverId" | "imageSecret">,
@@ -1878,6 +2025,39 @@ function buildLibraryDto(
     CollectionType: meta.collectionType,
     ChildCount: childCount,
     ImageTags: coverTag ? { Primary: coverTag } : {},
+    BackdropImageTags: coverTag ? [coverTag] : [],
+    UserData: { PlaybackPositionTicks: 0, PlayCount: 0, IsFavorite: false, Played: false },
+  };
+}
+
+interface CatalogGenreEntry {
+  id: string;
+  name: string;
+  movieCount: number;
+  seriesCount: number;
+  episodeCount: number;
+  coverPath: string | null;
+}
+
+function buildGenreDto(
+  entry: CatalogGenreEntry,
+  dtoCtx: Pick<DtoContext, "serverId" | "imageSecret">,
+): Record<string, unknown> {
+  const coverTag = entry.coverPath
+    ? issueGenreCoverTag(dtoCtx.serverId, dtoCtx.imageSecret, entry.id, entry.coverPath)
+    : undefined;
+  return {
+    Name: entry.name,
+    SortName: entry.name,
+    ServerId: dtoCtx.serverId,
+    Id: entry.id,
+    Type: "Genre",
+    IsFolder: true,
+    ChildCount: entry.movieCount + entry.seriesCount,
+    MovieCount: entry.movieCount,
+    SeriesCount: entry.seriesCount,
+    EpisodeCount: entry.episodeCount,
+    ImageTags: coverTag ? { Primary: coverTag, Thumb: coverTag } : {},
     BackdropImageTags: coverTag ? [coverTag] : [],
     UserData: { PlaybackPositionTicks: 0, PlayCount: 0, IsFavorite: false, Played: false },
   };
@@ -1936,7 +2116,7 @@ function buildMovieDto(
       ? true
       : undefined,
     CanDownload: true,
-    ...buildCinemaMetadataFields(movie.enrichment, dtoCtx),
+    ...buildCinemaMetadataFields(movie.enrichment, dtoCtx, movie.title),
     ...images,
     MediaSources: mediaSources,
     UserData: buildUserDataDto(movie.progress),
@@ -1974,15 +2154,9 @@ function buildSeriesDto(
     ProviderIds: { Tmdb: String(series.tmdbId) },
     ChildCount: series.seasons.length,
     RecursiveItemCount: allEpisodes.length,
-    ...buildCinemaMetadataFields(series.enrichment, dtoCtx),
+    ...buildCinemaMetadataFields(series.enrichment, dtoCtx, series.title),
     ...images,
-    UserData: {
-      PlaybackPositionTicks: 0,
-      PlayCount: 0,
-      IsFavorite: false,
-      Played: allEpisodes.length > 0 && unplayedCount === 0,
-      UnplayedItemCount: unplayedCount,
-    },
+    UserData: folderUserData(allEpisodes.length, unplayedCount),
   };
 }
 
@@ -2004,13 +2178,8 @@ function buildSeasonDto(season: CatalogSeason, serverId: string): Record<string,
     ...(season.airDate ? { PremiereDate: `${season.airDate.slice(0, 10)}T00:00:00.000Z` } : {}),
     DateCreated: season.recordedAt || undefined,
     ...images,
-    UserData: {
-      PlaybackPositionTicks: 0,
-      PlayCount: 0,
-      IsFavorite: false,
-      Played: season.episodes.length > 0 && unplayedCount === 0,
-      UnplayedItemCount: unplayedCount,
-    },
+    ...parentSeriesImages(season),
+    UserData: folderUserData(season.episodes.length, unplayedCount),
   };
 }
 
@@ -2023,13 +2192,10 @@ function buildEpisodeDto(
   // Prefer the episode's own 16:9 TMDB still as Primary + Thumb artwork when available.
   const images = episode.stillPath
     ? {
-        ImageTags: {
-          Primary: imageTagHash(episode.stillPath),
-          Thumb: imageTagHash(episode.stillPath),
-        },
-        BackdropImageTags: episode.backdropPath ? [imageTagHash(episode.backdropPath)] : [],
+        ImageTags: imageTagsFor(episode.stillPath, null).ImageTags,
+        BackdropImageTags: episode.seriesImages.BackdropImageTags,
       }
-    : imageTagsFor(episode.posterPath, episode.backdropPath);
+    : episode.seriesImages;
   const mediaSources = episode.copies.map((c) =>
     buildMediaSourceDto(
       episode.id,
@@ -2073,6 +2239,7 @@ function buildEpisodeDto(
       : undefined,
     CanDownload: true,
     ...images,
+    ...parentSeriesImages(episode),
     MediaSources: mediaSources,
     UserData: buildUserDataDto(episode.progress),
   };
@@ -3019,8 +3186,65 @@ export async function handleVirtualEmbyRequest(
     };
   }
 
-  // Genres / Studios / Persons (empty valid collections)
-  if (method === "GET" && (lower[0] === "genres" || lower[0] === "studios" || lower[0] === "persons")) {
+  // Genres: GET /Genres, GET /Users/{uid}/Genres, GET /Genres/{genreName}, GET /Users/{uid}/Genres/{genreName}
+  if (
+    method === "GET" &&
+    ((lower[0] === "genres" && lower.length === 1) ||
+      (lower[0] === "users" && Boolean(segments[1]) && lower[2] === "genres" && lower.length === 3))
+  ) {
+    const parentId = req.query.get("ParentId") ?? req.query.get("parentId") ?? undefined;
+    const includeItemTypes = parseCsvSet(req.query.get("IncludeItemTypes") ?? req.query.get("includeItemTypes"));
+    const excludeItemTypes = parseCsvSet(req.query.get("ExcludeItemTypes") ?? req.query.get("excludeItemTypes"));
+    const searchTerm = (req.query.get("SearchTerm") ?? req.query.get("searchTerm") ?? "").trim() || undefined;
+    const sortOrder = req.query.get("SortOrder") ?? req.query.get("sortOrder") ?? "Ascending";
+    const startIndex = parseNonNegInt(req.query.get("StartIndex") ?? req.query.get("startIndex"), 0);
+    const limitParam = req.query.get("Limit") ?? req.query.get("limit");
+    const limit = limitParam ? clampLimit(limitParam, 200) : undefined;
+
+    const entries = collectCatalogGenreEntries(catalog, {
+      ...(parentId ? { parentId } : {}),
+      ...(includeItemTypes.size > 0 ? { includeItemTypes } : {}),
+      ...(excludeItemTypes.size > 0 ? { excludeItemTypes } : {}),
+      ...(searchTerm ? { searchTerm } : {}),
+      sortOrder,
+    });
+    const allDtos = entries.map((entry) => buildGenreDto(entry, dtoCtx));
+    const paged = limit !== undefined ? allDtos.slice(startIndex, startIndex + limit) : allDtos.slice(startIndex);
+    return {
+      kind: "json",
+      status: 200,
+      body: { Items: paged, TotalRecordCount: allDtos.length, StartIndex: startIndex },
+    };
+  }
+
+  if (
+    method === "GET" &&
+    ((lower[0] === "genres" && Boolean(segments[1]) && lower.length === 2) ||
+      (lower[0] === "users" &&
+        Boolean(segments[1]) &&
+        lower[2] === "genres" &&
+        Boolean(segments[3]) &&
+        lower.length === 4))
+  ) {
+    const rawGenre = lower[0] === "users" ? segments[3]! : segments[1]!;
+    let decodedGenre = rawGenre;
+    try {
+      decodedGenre = decodeURIComponent(rawGenre);
+    } catch {
+      decodedGenre = rawGenre;
+    }
+    const key = decodedGenre.trim().toLowerCase();
+    const parentId = req.query.get("ParentId") ?? req.query.get("parentId") ?? undefined;
+    const entries = collectCatalogGenreEntries(catalog, parentId ? { parentId } : undefined);
+    const hit = entries.find((entry) => entry.name.toLowerCase() === key || entry.id.toLowerCase() === key);
+    if (!hit) {
+      return { kind: "json", status: 404, body: { error: `Genre not found: ${decodedGenre}` } };
+    }
+    return { kind: "json", status: 200, body: buildGenreDto(hit, dtoCtx) };
+  }
+
+  // Studios / Persons (empty valid collections)
+  if (method === "GET" && (lower[0] === "studios" || lower[0] === "persons")) {
     return { kind: "json", status: 200, body: { Items: [], TotalRecordCount: 0, StartIndex: 0 } };
   }
 
@@ -3075,16 +3299,20 @@ async function handleAuthenticateByName(
   }
 
   const storedToken = (await repo.getAccountSetting(account.id, VIRTUAL_EMBY_SETTING_KEYS.token))?.trim() ?? "";
-  let authenticated = Boolean(storedToken && safeTokenEquals(pw.trim(), storedToken));
-  if (!authenticated && account.passwordHash) {
-    authenticated = await verifyPassword(pw, account.passwordHash);
-  }
-  if (!authenticated) {
+  const matchedStoredToken = Boolean(storedToken && safeTokenEquals(pw.trim(), storedToken));
+  const matchedPassword = !matchedStoredToken && Boolean(account.passwordHash)
+    ? await verifyPassword(pw, account.passwordHash!)
+    : false;
+  if (!matchedStoredToken && !matchedPassword) {
     loginThrottle?.recordFailure(req.headers, throttleIdentity);
     return { kind: "json", status: 401, body: { error: "Invalid username or password" } };
   }
 
-  loginThrottle?.recordSuccess(req.headers, throttleIdentity);
+  // Only reset the password failure counter after verifying the actual account password,
+  // never when authenticating with the independent Virtual Emby player token.
+  if (matchedPassword) {
+    loginThrottle?.recordSuccess(req.headers, throttleIdentity);
+  }
   const accessToken = await ensureVirtualEmbyToken(repo, account.id);
   const clientInfo = parseClientHeader(req.headers);
   const userDto = buildUserDto(account, serverId);
@@ -3130,11 +3358,31 @@ async function handleItemImageRequest(
   tmdbImageBaseUrl: string,
   opts: { serverId: string; nowMs: number; tag?: string },
 ): Promise<VirtualEmbyResult> {
+  const base = tmdbImageBaseUrl.replace(/\/+$/, "");
+  const trimmedItemId = itemId.trim();
+  if (GENRE_ITEM_ID_RE.test(trimmedItemId)) {
+    const trimmedTag = opts.tag?.trim();
+    if (!trimmedTag) {
+      return { kind: "empty", status: 404 };
+    }
+    const imageSecret = await ensureVirtualEmbyImageSecret(repo);
+    const coverPath = verifyGenreCoverTag(opts.serverId, imageSecret, trimmedItemId, trimmedTag);
+    if (!coverPath) {
+      return { kind: "empty", status: 404 };
+    }
+    return {
+      kind: "redirect",
+      status: 302,
+      location: `${base}/w1280${coverPath}`,
+      headers: { "Cache-Control": "public, max-age=86400" },
+      tmdbImage: { size: "w1280", fileName: coverPath.slice(1) },
+    };
+  }
+
   const ref = parseEmbyItemId(itemId);
   if (!ref) {
     return { kind: "empty", status: 404 };
   }
-  const base = tmdbImageBaseUrl.replace(/\/+$/, "");
 
   if (ref.kind === "library") {
     const trimmedTag = opts.tag?.trim();
@@ -3176,12 +3424,14 @@ async function handleItemImageRequest(
     };
   }
 
-  const states = await repo.listAllTrackedSeasonStates();
   const targetMediaType: MediaType = ref.kind === "movie" ? "movie" : ref.mediaType;
-  const matched = states.find(
-    (s) => s.title.tmdbId === ref.tmdbId && s.title.type === targetMediaType,
-  );
-  if (!matched) {
+  // 只有未提供定向查询的仓库才走兼容路径。未命中时直接返回 404。
+  const artwork = repo.getTrackedArtwork
+    ? await repo.getTrackedArtwork(targetMediaType, ref.tmdbId)
+    : (await repo.listAllTrackedSeasonStates()).find(
+        (s) => s.title.tmdbId === ref.tmdbId && s.title.type === targetMediaType,
+      )?.title;
+  if (!artwork) {
     return { kind: "empty", status: 404 };
   }
   const lowerType = imageType.toLowerCase();
@@ -3228,8 +3478,8 @@ async function handleItemImageRequest(
 
   const isLandscape = lowerType === "backdrop" || lowerType === "banner" || lowerType === "thumb";
   const imagePath = isLandscape
-    ? matched.title.backdropPath ?? matched.title.posterPath
-    : matched.title.posterPath ?? matched.title.backdropPath;
+    ? artwork.backdropPath ?? artwork.posterPath
+    : artwork.posterPath ?? artwork.backdropPath;
   if (!imagePath) {
     return { kind: "empty", status: 404 };
   }
@@ -3752,7 +4002,11 @@ async function handlePlaybackReport(
 ): Promise<VirtualEmbyResult> {
   const empty = { kind: "empty", status: 204 } as const;
   const repo = ctx.repository;
-  if (!repo.upsertPlaybackProgress || (!repo.getPlaybackProgress && !repo.listPlaybackProgress)) return empty;
+  const manual = phase === "mark";
+  const unsupported = { kind: "json", status: 501, body: { error: "Playback progress is not supported" } } as const;
+  if (!repo.upsertPlaybackProgress || (!repo.getPlaybackProgress && !repo.listPlaybackProgress)) {
+    return manual ? unsupported : empty;
+  }
   const body = isRecord(req.body) ? req.body : {};
   // The legacy PlayingItems API sends the same fields as query parameters.
   const field = (name: string) => {
@@ -3762,9 +4016,30 @@ async function handlePlaybackReport(
   const flag = (name: string) => field(name) === true || field(name) === "true";
   const itemId = pathItemId ?? String(field("ItemId") ?? "").trim();
   const ref = parseEmbyItemId(itemId);
-  const manual = phase === "mark";
+  const unknown = { kind: "json", status: 404, body: { error: `Unknown item: ${itemId}` } } as const;
+  if (manual && (ref?.kind === "series" || ref?.kind === "season")) {
+    if (buildEmbyItemId(ref) !== itemId) return unknown;
+    const title = { accountId, tmdbId: ref.tmdbId, mediaType: ref.mediaType };
+    const signal = ctx.playbackSignal;
+    return withPlaybackTitle(signal ?? repo, title, async () => {
+      signal?.throwIfAborted();
+      if (!repo.markPlaybackEpisodes || !repo.listPlaybackProgress) return unsupported;
+      // Recheck just this title's visibility instead of authorizing a write from the browse cache.
+      const scope = ref.kind === "season" ? { ...title, seasonNumber: ref.seasonNumber } : title;
+      const targets = await loadPlayableEpisodeTargets(repo, scope, ctx.allowProxyStreams ?? true);
+      signal?.throwIfAborted();
+      if (!targets) return unsupported;
+      if (!targets.length) return unknown;
+      const played = req.method.toUpperCase() === "POST";
+      await repo.markPlaybackEpisodes({ ...title, targets, played, now: nowIso, source: "emby", signal });
+      signal?.throwIfAborted();
+      ctx.catalogCache?.invalidate(accountId);
+      ctx.onProgressBoundary?.(accountId);
+      return { kind: "json", status: 200, body: folderUserData(targets.length, played ? 0 : targets.length) };
+    });
+  }
   if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
-    return manual ? { kind: "json", status: 404, body: { error: `Unknown item: ${itemId}` } } : empty;
+    return manual ? unknown : empty;
   }
   const item = { accountId, tmdbId: ref.tmdbId, mediaType: ref.kind === "movie" ? "movie" as const : ref.mediaType,
     seasonNumber: ref.kind === "movie" ? 1 : ref.seasonNumber,
@@ -3859,7 +4134,145 @@ function findSingleItemDto(
   const episode = catalog.episodeById.get(itemId);
   if (episode) return buildEpisodeDto(episode, dtoCtx);
 
+  if (GENRE_ITEM_ID_RE.test(itemId)) {
+    const key = itemId.toLowerCase();
+    const hit = collectCatalogGenreEntries(catalog).find((entry) => entry.id.toLowerCase() === key);
+    if (hit) return buildGenreDto(hit, dtoCtx);
+  }
+
   return null;
+}
+
+function collectCatalogGenreEntries(
+  catalog: AccountCatalog,
+  opts?: {
+    parentId?: string;
+    includeItemTypes?: Set<string>;
+    excludeItemTypes?: Set<string>;
+    searchTerm?: string;
+    sortOrder?: string;
+  },
+): CatalogGenreEntry[] {
+  let movies: CatalogMovie[] = [];
+  let seriesEntries: Array<{ series: CatalogSeries; episodeCount: number }> = [];
+
+  if (!opts?.parentId) {
+    movies = catalog.movies;
+    seriesEntries = [...catalog.tvSeries, ...catalog.animeSeries].map((series) => ({
+      series,
+      episodeCount: series.seasons.reduce((sum, sea) => sum + sea.episodes.length, 0),
+    }));
+  } else {
+    const parent = parseEmbyItemId(opts.parentId);
+    if (parent?.kind === "library") {
+      if (parent.library === "movies") {
+        movies = catalog.movies;
+      } else if (parent.library === "tv") {
+        seriesEntries = catalog.tvSeries.map((series) => ({
+          series,
+          episodeCount: series.seasons.reduce((sum, sea) => sum + sea.episodes.length, 0),
+        }));
+      } else if (parent.library === "anime") {
+        seriesEntries = catalog.animeSeries.map((series) => ({
+          series,
+          episodeCount: series.seasons.reduce((sum, sea) => sum + sea.episodes.length, 0),
+        }));
+      }
+    } else if (parent?.kind === "movie") {
+      const m = catalog.movieById.get(opts.parentId);
+      if (m) movies = [m];
+    } else if (parent?.kind === "series") {
+      const s = catalog.seriesById.get(opts.parentId);
+      if (s) {
+        seriesEntries = [
+          {
+            series: s,
+            episodeCount: s.seasons.reduce((sum, sea) => sum + sea.episodes.length, 0),
+          },
+        ];
+      }
+    } else if (parent?.kind === "season") {
+      const sea = catalog.seasonById.get(opts.parentId);
+      const s = sea ? catalog.seriesById.get(sea.seriesId) : undefined;
+      if (s && sea) {
+        seriesEntries = [{ series: s, episodeCount: sea.episodes.length }];
+      }
+    } else if (parent?.kind === "episode") {
+      const ep = catalog.episodeById.get(opts.parentId);
+      const s = ep ? catalog.seriesById.get(ep.seriesId) : undefined;
+      if (s) {
+        seriesEntries = [{ series: s, episodeCount: 1 }];
+      }
+    }
+  }
+
+  // Ignore "genre" itself inside includeItemTypes so /Genres?IncludeItemTypes=Genre does not zero out media items.
+  const mediaInclude = opts?.includeItemTypes
+    ? new Set([...opts.includeItemTypes].filter((t) => t !== "genre"))
+    : undefined;
+  const allowMovies =
+    (!mediaInclude || mediaInclude.size === 0 || mediaInclude.has("movie")) &&
+    !opts?.excludeItemTypes?.has("movie");
+  const allowSeries =
+    (!mediaInclude ||
+      mediaInclude.size === 0 ||
+      mediaInclude.has("series") ||
+      mediaInclude.has("season") ||
+      mediaInclude.has("episode")) &&
+    !opts?.excludeItemTypes?.has("series");
+
+  const byName = new Map<string, CatalogGenreEntry>();
+  const ensureEntry = (name: string): CatalogGenreEntry => {
+    let entry = byName.get(name);
+    if (!entry) {
+      entry = {
+        id: deterministicNamedId("genre", name),
+        name,
+        movieCount: 0,
+        seriesCount: 0,
+        episodeCount: 0,
+        coverPath: null,
+      };
+      byName.set(name, entry);
+    }
+    return entry;
+  };
+
+  if (allowMovies) {
+    for (const m of movies) {
+      const cover = m.title.backdropPath ?? m.enrichment?.backdropPath ?? m.title.posterPath ?? null;
+      for (const name of resolveTitleGenres(m.title, m.enrichment)) {
+        const entry = ensureEntry(name);
+        entry.movieCount += 1;
+        if (!entry.coverPath && cover) entry.coverPath = cover;
+      }
+    }
+  }
+
+  if (allowSeries) {
+    for (const { series, episodeCount } of seriesEntries) {
+      const cover = series.title.backdropPath ?? series.enrichment?.backdropPath ?? series.title.posterPath ?? null;
+      for (const name of resolveTitleGenres(series.title, series.enrichment)) {
+        const entry = ensureEntry(name);
+        entry.seriesCount += 1;
+        entry.episodeCount += episodeCount;
+        if (!entry.coverPath && cover) entry.coverPath = cover;
+      }
+    }
+  }
+
+  let list = [...byName.values()];
+  if (opts?.searchTerm) {
+    const q = opts.searchTerm.trim().toLowerCase();
+    if (q) {
+      list = list.filter((entry) => entry.name.toLowerCase().includes(q));
+    }
+  }
+
+  const desc = (opts?.sortOrder ?? "Ascending").trim().toLowerCase() === "descending";
+  const dir = desc ? -1 : 1;
+  list.sort((a, b) => dir * a.name.localeCompare(b.name, "zh-Hans-CN"));
+  return list;
 }
 
 function collectCatalogFilters(
@@ -3869,41 +4282,41 @@ function collectCatalogFilters(
   const genreSet = new Set<string>();
   const studioSet = new Set<string>();
   const yearSet = new Set<number>();
-  const absorb = (year: number | undefined, enrichment: TmdbTitleEnrichment | null) => {
-    if (year && Number.isInteger(year) && year > 1800) yearSet.add(year);
+  const absorb = (title: MediaTitle, enrichment: TmdbTitleEnrichment | null) => {
+    if (title.year && Number.isInteger(title.year) && title.year > 1800) yearSet.add(title.year);
+    for (const g of resolveTitleGenres(title, enrichment)) genreSet.add(g);
     if (!enrichment) return;
-    for (const g of enrichment.genres) genreSet.add(g);
     for (const s of enrichment.studios) studioSet.add(s);
   };
 
   if (!parentId) {
-    for (const m of catalog.movies) absorb(m.title.year, m.enrichment);
-    for (const s of catalog.tvSeries) absorb(s.title.year, s.enrichment);
-    for (const s of catalog.animeSeries) absorb(s.title.year, s.enrichment);
+    for (const m of catalog.movies) absorb(m.title, m.enrichment);
+    for (const s of catalog.tvSeries) absorb(s.title, s.enrichment);
+    for (const s of catalog.animeSeries) absorb(s.title, s.enrichment);
   } else {
     const parent = parseEmbyItemId(parentId);
     if (parent?.kind === "library") {
       if (parent.library === "movies") {
-        for (const m of catalog.movies) absorb(m.title.year, m.enrichment);
+        for (const m of catalog.movies) absorb(m.title, m.enrichment);
       } else if (parent.library === "tv") {
-        for (const s of catalog.tvSeries) absorb(s.title.year, s.enrichment);
+        for (const s of catalog.tvSeries) absorb(s.title, s.enrichment);
       } else if (parent.library === "anime") {
-        for (const s of catalog.animeSeries) absorb(s.title.year, s.enrichment);
+        for (const s of catalog.animeSeries) absorb(s.title, s.enrichment);
       }
     } else if (parent?.kind === "movie") {
       const m = catalog.movieById.get(parentId);
-      if (m) absorb(m.title.year, m.enrichment);
+      if (m) absorb(m.title, m.enrichment);
     } else if (parent?.kind === "series") {
       const s = catalog.seriesById.get(parentId);
-      if (s) absorb(s.title.year, s.enrichment);
+      if (s) absorb(s.title, s.enrichment);
     } else if (parent?.kind === "season") {
       const sea = catalog.seasonById.get(parentId);
       const s = sea ? catalog.seriesById.get(sea.seriesId) : undefined;
-      if (s) absorb(s.title.year, s.enrichment);
+      if (s) absorb(s.title, s.enrichment);
     } else if (parent?.kind === "episode") {
       const ep = catalog.episodeById.get(parentId);
       const s = ep ? catalog.seriesById.get(ep.seriesId) : undefined;
-      if (s) absorb(s.title.year, s.enrichment);
+      if (s) absorb(s.title, s.enrichment);
     }
   }
 
@@ -3943,6 +4356,34 @@ function queryItems(
     for (const id of opts.ids) {
       const dto = findSingleItemDto(catalog, id, dtoCtx);
       if (dto) dtos.push(dto);
+    }
+  } else if (opts.includeItemTypes && opts.includeItemTypes.size === 1 && opts.includeItemTypes.has("genre")) {
+    dtos = collectCatalogGenreEntries(catalog, {
+      ...(opts.parentId ? { parentId: opts.parentId } : {}),
+      ...(opts.excludeItemTypes ? { excludeItemTypes: opts.excludeItemTypes } : {}),
+    }).map((entry) => buildGenreDto(entry, dtoCtx));
+  } else if (opts.parentId && GENRE_ITEM_ID_RE.test(opts.parentId)) {
+    const targetGenreId = opts.parentId.toLowerCase();
+    const matchesGenre = (dto: Record<string, unknown>): boolean => {
+      const list = Array.isArray(dto["GenreItems"]) ? dto["GenreItems"] : [];
+      return list.some((g) => isRecord(g) && typeof g["Id"] === "string" && g["Id"].toLowerCase() === targetGenreId);
+    };
+    for (const m of catalog.movies) {
+      const dto = buildMovieDto(m, dtoCtx);
+      if (matchesGenre(dto)) dtos.push(dto);
+    }
+    for (const s of [...catalog.tvSeries, ...catalog.animeSeries]) {
+      const dto = buildSeriesDto(s, dtoCtx);
+      if (!matchesGenre(dto)) continue;
+      dtos.push(dto);
+      if (opts.recursive) {
+        for (const sea of s.seasons) {
+          dtos.push(buildSeasonDto(sea, dtoCtx.serverId));
+          for (const ep of sea.episodes) {
+            dtos.push(buildEpisodeDto(ep, dtoCtx));
+          }
+        }
+      }
     }
   } else if (opts.parentId) {
     const parent = parseEmbyItemId(opts.parentId);

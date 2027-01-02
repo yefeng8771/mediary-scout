@@ -16,6 +16,7 @@ import {
   loadVirtualEmbySettingsSummary,
   normalizeSubtitleScopeKey,
   resolveScopedPlayback,
+  resolveTitleGenres,
   regenerateVirtualEmbyToken,
   setVirtualEmbyEnabled,
   subtitleDefaultsSettingKey,
@@ -26,7 +27,7 @@ import {
   type VirtualEmbyContext,
 } from "../src/index.js";
 
-async function seedCatalog(repo: InMemoryWorkflowRepository) {
+async function seedCatalog(repo: InMemoryWorkflowRepository, artwork?: Pick<MediaTitle, "posterPath" | "backdropPath">) {
   await repo.createAccount({
     id: DEFAULT_ACCOUNT_ID,
     username: "owner",
@@ -151,6 +152,7 @@ async function seedCatalog(repo: InMemoryWorkflowRepository) {
     aliases: [],
     posterPath: "/got-poster.jpg",
     backdropPath: "/got-bg.jpg",
+    ...artwork,
   };
   const tvSeason: TrackedSeason = {
     id: "tmdb_tv_1399_s1",
@@ -264,6 +266,8 @@ describe("Virtual Emby Server", () => {
     };
     const itemId = "mov_550";
     const ticket = createVirtualEmbyPlaybackToken({ masterToken: ownerToken, itemId, accountId: DEFAULT_ACCOUNT_ID });
+    const scan = vi.spyOn(repository, "listTrackedSeasonStates");
+    const targeted = vi.spyOn(repository, "listPlaybackSeasons");
     expect(await resolveScopedPlayback({ itemId, ticket }, ctx)).toMatchObject({ kind: "redirect", location: "https://media.example/f_115_fc" });
     expect(await resolveScopedPlayback({ itemId, ticket, mediaSourceId: encodeEmbyMediaSourceId("cs_quark", "f_qk_fc") }, ctx))
       .toMatchObject({ kind: "proxy", fileId: "f_qk_fc" });
@@ -276,6 +280,36 @@ describe("Virtual Emby Server", () => {
     await regenerateVirtualEmbyToken(repository, DEFAULT_ACCOUNT_ID);
     expect(statusOf(await resolveScopedPlayback({ itemId, ticket }, ctx))).toBe(401);
     expect(ctx.resolveDownloadLink).toHaveBeenCalledTimes(3);
+    expect(scan).not.toHaveBeenCalled();
+    expect(targeted).toHaveBeenCalledTimes(3);
+    expect(targeted).toHaveBeenCalledWith({ accountId: DEFAULT_ACCOUNT_ID, mediaType: "movie", tmdbId: 550 });
+  });
+
+  it("targets only the requested season for Range requests, falling back only without the capability", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    const { ownerToken: token } = await seedCatalog(repository);
+    const scan = vi.spyOn(repository, "listTrackedSeasonStates");
+    const targeted = vi.spyOn(repository, "listPlaybackSeasons");
+    const ctx: VirtualEmbyContext = {
+      repository,
+      resolveDownloadLink: async ({ fileId }) => ({ url: "https://media.example/" + fileId, headers: {}, supportsRedirect: true }),
+    };
+    const stream = (season: number) => {
+      const req = makeReq("GET", `/Videos/ep_tv_1399_${season}_1/stream`, { token });
+      req.headers.set("Range", "bytes=1024-");
+      return handleVirtualEmbyRequest(req, ctx);
+    };
+    const expected = { kind: "redirect", location: "https://media.example/f_S01E01" };
+    expect(await stream(1)).toMatchObject(expected);
+    expect(await stream(2)).toMatchObject({ status: 404 });
+    expect(targeted.mock.calls).toEqual([1, 2].map(seasonNumber => [
+      { accountId: DEFAULT_ACCOUNT_ID, mediaType: "tv", tmdbId: 1399, seasonNumber },
+    ]));
+    expect(scan).not.toHaveBeenCalled();
+    Object.defineProperty(repository, "listPlaybackSeasons", { value: undefined, configurable: true });
+    expect(await stream(1)).toMatchObject(expected);
+    expect(await stream(2)).toMatchObject({ status: 404 });
+    expect(scan).toHaveBeenCalledTimes(2);
   });
 
   it("returns 404 for all endpoints when disabled", async () => {
@@ -286,6 +320,24 @@ describe("Virtual Emby Server", () => {
     });
     expect(res.kind).toBe("json");
     expect(statusOf(res)).toBe(404);
+  });
+
+  it("按媒体类型和编号读取图片，命中和未命中都不再遍历全库", async () => {
+    const lookup = vi.fn(async (type: string, id: number) =>
+      type === "movie" && id === 550 ? { posterPath: "/poster.jpg", backdropPath: "/bg.jpg" } : null);
+    const repository = Object.assign(new InMemoryWorkflowRepository(), { getTrackedArtwork: lookup });
+    await seedCatalog(repository);
+    const scan = vi.spyOn(repository, "listAllTrackedSeasonStates");
+    const ctx = { repository, resolveDownloadLink: vi.fn() };
+    const image = (id: string, kind: string) =>
+      handleVirtualEmbyRequest(makeReq("GET", `/Items/${id}/Images/${kind}`), ctx);
+    expect(await image("mov_550", "Primary")).toMatchObject({ tmdbImage: { size: "w500", fileName: "poster.jpg" } });
+    expect(await image("mov_550", "Backdrop")).toMatchObject({ tmdbImage: { size: "w1280", fileName: "bg.jpg" } });
+    expect(await image("tv_550", "Primary")).toMatchObject({ status: 404 });
+    expect(await image("sea_an_550_1", "Primary")).toMatchObject({ status: 404 });
+    expect(await image("mov_999", "Primary")).toMatchObject({ status: 404 });
+    expect(lookup.mock.calls).toEqual([["movie", 550], ["movie", 550], ["tv", 550], ["anime", 550], ["movie", 999]]);
+    expect(scan).not.toHaveBeenCalled();
   });
 
   it("handles public handshake, AuthenticateByName (password + token), token revocation, and account isolation", async () => {
@@ -418,6 +470,22 @@ describe("Virtual Emby Server", () => {
     }
   });
 
+  it("permits header-free PikPak original redirects over a public entrance with proxying disabled", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    const source = (await repo.listConnectedStorages(DEFAULT_ACCOUNT_ID)).find(row => row.id === "cs_115")!;
+    await repo.upsertConnectedStorage({ ...source, provider: "pikpak", providerUid: "pp",
+      payload: { accessToken: "access", refreshToken: "refresh" } });
+    const result = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Videos/ep_tv_1399_1_1/stream", { token: ownerToken, userAgent: "mpv" }),
+      { repository: repo, allowProxyStreams: false, resolveDownloadLink: async ({ storage }) => {
+        expect(storage.provider).toBe("pikpak");
+        return { url: "https://cdn.example/original", headers: {}, supportsRedirect: true };
+      } },
+    );
+    expect(result).toMatchObject({ kind: "redirect", location: "https://cdn.example/original" });
+  });
+
   it("streams via 302 for 115, proxies for Quark, and lazily marks missing_on_drive + fails over on 404", async () => {
     const repo = new InMemoryWorkflowRepository();
     const { ownerToken } = await seedCatalog(repo);
@@ -489,6 +557,145 @@ describe("Virtual Emby Server", () => {
       connectedStorageId: "cs_115",
     });
     expect(state?.episodes[0]?.obtained).toBe(true);
+  });
+
+  it("marks only the requested season or visible series and returns the same counts as GET", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken: token, guestToken } = await seedCatalog(repo);
+    const first = (await repo.listTrackedSeasonStates(DEFAULT_ACCOUNT_ID)).find(s => s.title.type === "tv")!;
+    const trackedSeasonId = "tmdb_tv_1399_s2";
+    const now = "2026-11-22T00:00:00.000Z";
+    await repo.saveWorkflowRunSnapshot({
+      accountId: DEFAULT_ACCOUNT_ID, connectedStorageId: "cs_115", title: first.title,
+      season: { ...first.season, id: trackedSeasonId, seasonNumber: 2, totalEpisodes: 1, latestAiredEpisode: 1 },
+      workflowRun: { id: "run_tv2", kind: "type2_init", status: "partial", trackedSeasonId,
+        startedAt: now, finishedAt: now, auditEvents: [] },
+      episodes: createEpisodeStates({ trackedSeasonId, seasonNumber: 2, totalEpisodes: 1, latestAiredEpisode: 1 })
+        .map(ep => ({ ...ep, obtained: true, verifiedFileIds: ["s2_file"] })),
+      resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+    });
+    // S01E03 has no legacy 115 fallback. Only a private connection can see this copy.
+    await repo.upsertEpisodeCopies([{
+      trackedSeasonId: first.season.id, episodeCode: "S01E03", storageId: "cs_quark", fileIds: ["private"],
+      sizeBytes: null, quality: null, runId: "run_tv1", recordedAt: now,
+    }]);
+    const catalogCache = new VirtualEmbyCatalogCache();
+    const onProgressBoundary = vi.fn();
+    const ctx = { repository: repo, catalogCache, onProgressBoundary, resolveDownloadLink: vi.fn() };
+    const mark = (id: string, method: string, allowProxyStreams = true) =>
+      handleVirtualEmbyRequest(makeReq(method, `/Users/me/PlayedItems/${id}`, { token }), { ...ctx, allowProxyStreams });
+    const get = (id: string, allowProxyStreams = true) =>
+      handleVirtualEmbyRequest(makeReq("GET", `/Items/${id}`, { token }), { ...ctx, allowProxyStreams });
+    const data = (count: number) => ({ Played: count === 0, UnplayedItemCount: count });
+    const series = "tv_1399", season = "sea_tv_1399_1";
+    expect(await get(series)).toMatchObject({ body: { UserData: data(4) } });
+    const library = vi.spyOn(repo, "listTrackedSeasonStates");
+    const enrichments = vi.spyOn(repo, "listTmdbEnrichments");
+    const progress = vi.spyOn(repo, "listPlaybackProgress");
+    const copies = vi.spyOn(repo, "listEpisodeCopiesForSeasons");
+    expect(await mark(season, "POST")).toMatchObject({ status: 200, body: data(0) });
+    expect(library).not.toHaveBeenCalled();
+    expect(enrichments).not.toHaveBeenCalled();
+    expect(progress).not.toHaveBeenCalled();
+    expect(copies).toHaveBeenCalledExactlyOnceWith([first.season.id]);
+    expect(onProgressBoundary).toHaveBeenCalledExactlyOnceWith(DEFAULT_ACCOUNT_ID);
+    expect(catalogCache.currentVersion(DEFAULT_ACCOUNT_ID)).toBe(1);
+    expect(await get(season)).toMatchObject({ body: { UserData: data(0) } });
+    expect(await get(series)).toMatchObject({ body: { UserData: data(1) } });
+    expect(await get("sea_tv_1399_2")).toMatchObject({ body: { UserData: data(1) } });
+    expect(await mark(series, "POST")).toMatchObject({ status: 200, body: data(0) });
+    expect(await mark(season, "DELETE")).toMatchObject({ status: 200, body: data(3) });
+    expect(await get(series)).toMatchObject({ body: { UserData: data(3) } });
+    expect(await get("sea_tv_1399_2")).toMatchObject({ body: { UserData: data(0) } });
+    const hidden = { accountId: DEFAULT_ACCOUNT_ID, mediaType: "tv" as const, tmdbId: 1399, seasonNumber: 1, episodeNumber: 3 };
+    const before = await repo.getPlaybackProgress(hidden);
+    expect(before).toMatchObject({ played: false, playCount: 1 });
+    expect(await mark(series, "POST", false)).toMatchObject({ status: 200, body: data(0) });
+    expect(await get(series, false)).toMatchObject({ body: { UserData: data(0), RecursiveItemCount: 3 } });
+    expect(await get(series)).toMatchObject({ body: { UserData: data(1) } });
+    expect(await repo.getPlaybackProgress(hidden)).toEqual(before);
+    const privatePlayback = { ...before!, played: true, playCount: 2, lastPlayedAt: now };
+    await repo.upsertPlaybackProgress(privatePlayback);
+    expect(await mark(series, "DELETE", false)).toMatchObject({ status: 200, body: data(3) });
+    expect(await repo.getPlaybackProgress(hidden)).toEqual(privatePlayback);
+    expect(await get(series, false)).toMatchObject({ body: { UserData: data(3) } });
+    expect(await get("ep_tv_1399_1_1")).toMatchObject({ body: { UserData: { Played: false, PlayCount: 2 } } });
+    expect(await mark("sea_tv_1399_9", "POST")).toMatchObject({ status: 404 });
+    expect(await mark("sea_tv_1399_01", "POST")).toMatchObject({ status: 404 });
+    expect(await handleVirtualEmbyRequest(makeReq("POST", "/Users/owner/PlayedItems/tv_1399", { token: guestToken }), ctx))
+      .toMatchObject({ status: 404 });
+    expect(await repo.listPlaybackProgress("acct_guest")).toEqual([]);
+    expect(onProgressBoundary).toHaveBeenCalledTimes(5);
+    expect(catalogCache.currentVersion(DEFAULT_ACCOUNT_ID)).toBe(5);
+  });
+
+  it("uses the same missing-file and proxy visibility as GET for targeted series marks", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken: token } = await seedCatalog(repo);
+    const playbackSignal = new AbortController().signal;
+    const ctx = { repository: repo, resolveDownloadLink: vi.fn(), allowProxyStreams: false, playbackSignal };
+    const mark = () => handleVirtualEmbyRequest(makeReq("POST", "/Users/me/PlayedItems/tv_1399", { token }), ctx);
+    const get = () => handleVirtualEmbyRequest(makeReq("GET", "/Items/tv_1399", { token }), ctx);
+    const missing = (episodeCode: string) => repo.setEpisodeCopyFileStatus({
+      trackedSeasonId: "tmdb_tv_1399_s1", episodeCode, storageId: "cs_115",
+      fileStatus: "missing_on_drive", verifiedAt: "2026-11-23T00:00:00Z",
+    });
+    await missing("S01E01");
+    expect(await get()).toMatchObject({ status: 200, body: { RecursiveItemCount: 1 } });
+    const copies = vi.spyOn(repo, "listEpisodeCopiesForSeasons");
+    const commit = vi.spyOn(repo, "markPlaybackEpisodes");
+    expect(await mark()).toMatchObject({ status: 200 });
+    expect(copies).toHaveBeenCalledExactlyOnceWith(["tmdb_tv_1399_s1"]);
+    expect(commit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      targets: [{ seasonNumber: 1, episodeNumber: 2 }],
+    }));
+    expect(commit.mock.calls[0]![0].signal).toBe(playbackSignal);
+    await missing("S01E02");
+    expect(await get()).toMatchObject({ status: 404 });
+    expect(await mark()).toMatchObject({ status: 404 });
+    expect(commit).toHaveBeenCalledTimes(1);
+    ctx.allowProxyStreams = true;
+    expect(await get()).toMatchObject({ status: 200, body: { RecursiveItemCount: 1 } });
+    expect(await mark()).toMatchObject({ status: 200 });
+  });
+
+  it("aborts a group mark when the account's library changes during catalog resolution", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken: token } = await seedCatalog(repo);
+    const controller = new AbortController();
+    const commit = vi.spyOn(repo, "markPlaybackEpisodes");
+    const list = repo.listEpisodeCopiesForSeasons.bind(repo);
+    vi.spyOn(repo, "listEpisodeCopiesForSeasons").mockImplementationOnce(ids => {
+      controller.abort();
+      return list(ids);
+    });
+    await expect(handleVirtualEmbyRequest(makeReq("DELETE", "/Users/me/PlayedItems/tv_1399", { token }), {
+      repository: repo, playbackSignal: controller.signal, resolveDownloadLink: vi.fn(),
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it("rejects unsupported or failed group writes without invalidating the catalog or waking sync", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken: token } = await seedCatalog(repo);
+    const catalogCache = new VirtualEmbyCatalogCache();
+    const onProgressBoundary = vi.fn();
+    const ctx = { repository: repo, catalogCache, onProgressBoundary, resolveDownloadLink: vi.fn() };
+    const mark = () => handleVirtualEmbyRequest(makeReq("POST", "/Users/me/PlayedItems/tv_1399", { token }), ctx);
+    for (const capability of ["listPlaybackSeasons", "listPlaybackProgress"] as const) {
+      Object.defineProperty(repo, capability, { value: undefined, configurable: true });
+      expect(await mark()).toMatchObject({ kind: "json", status: 501 });
+      Reflect.deleteProperty(repo, capability);
+    }
+    Object.defineProperty(repo, "markPlaybackEpisodes", { value: undefined, configurable: true });
+    expect(await mark()).toMatchObject({ kind: "json", status: 501 });
+    Object.defineProperty(repo, "markPlaybackEpisodes", { value: vi.fn().mockRejectedValue(new Error("write failed")) });
+    await expect(mark()).rejects.toThrow("write failed");
+    Object.defineProperty(repo, "upsertPlaybackProgress", { value: undefined });
+    expect(await mark()).toMatchObject({ kind: "json", status: 501 });
+    expect(onProgressBoundary).not.toHaveBeenCalled();
+    expect(catalogCache.currentVersion(DEFAULT_ACCOUNT_ID)).toBe(0);
+    expect(await repo.listPlaybackProgress(DEFAULT_ACCOUNT_ID)).toEqual([]);
   });
 
   it("syncs playback progress, Resume, PlayedItems, and NextUp", async () => {
@@ -646,6 +853,24 @@ describe("Virtual Emby Server", () => {
     if (throttled.kind === "json") {
       expect(throttled.headers?.["Retry-After"]).toBe("45");
     }
+
+    // Player-token authentication succeeds when allowed, without resetting password failure counters
+    const recordSuccessSpy = vi.fn();
+    const rotatedTok = (await repo.getAccountSetting(DEFAULT_ACCOUNT_ID, "virtual_emby_token"))!;
+    const playerTokenLogin = await handleVirtualEmbyRequest(
+      makeReq("POST", "/Users/AuthenticateByName", { body: { Username: "owner", Pw: rotatedTok } }),
+      {
+        repository: repo,
+        resolveDownloadLink: resolveLink,
+        loginThrottle: {
+          check: () => ({ allowed: true }),
+          recordFailure: vi.fn(),
+          recordSuccess: recordSuccessSpy,
+        },
+      },
+    );
+    expect(statusOf(playerTokenLogin)).toBe(200);
+    expect(recordSuccessSpy).not.toHaveBeenCalled();
 
     // Playable counts exclude tombstoned copies
     expect(await loadVirtualEmbyPlayableCounts(repo, DEFAULT_ACCOUNT_ID)).toEqual({
@@ -1007,6 +1232,8 @@ describe("Virtual Emby Server", () => {
     }
 
     // 2. Fast-path local subtitle delivery makes ZERO drive listTree calls!
+    const scan = vi.spyOn(repo, "listTrackedSeasonStates");
+    const targeted = vi.spyOn(repo, "listPlaybackSeasons");
     treeCalls = 0;
     const parsedUrl = new URL(deliveryUrl, "http://localhost");
     const subRes = await handleVirtualEmbyRequest(
@@ -1016,6 +1243,8 @@ describe("Virtual Emby Server", () => {
       ctx,
     );
     expect(subRes.kind).toBe("local-subtitle");
+    expect(scan).not.toHaveBeenCalled();
+    expect(targeted).toHaveBeenCalledWith({ accountId: DEFAULT_ACCOUNT_ID, mediaType: "movie", tmdbId: 550 });
     expect(treeCalls).toBe(0);
     if (subRes.kind === "local-subtitle") {
       expect(subRes.subtitle.id).toBe("lsub_111122223333444455556666");
@@ -1236,6 +1465,38 @@ describe("Virtual Emby Server", () => {
       expect(ms.DefaultSubtitleStreamIndex).toBe(chiTrack?.Index);
     }
   });
+
+  it.each([
+    { posterPath: "/got-poster.jpg", backdropPath: "/got-bg.jpg", primary: "db58cabd6875", thumb: "fc1eb6cee327" },
+    { posterPath: "/got-poster.jpg", backdropPath: null, primary: "db58cabd6875", thumb: "db58cabd6875" },
+    { posterPath: null, backdropPath: "/got-bg.jpg", primary: null, thumb: "fc1eb6cee327" },
+    { posterPath: null, backdropPath: null, primary: null, thumb: null },
+  ])("keeps series artwork separate from the season poster and episode still ($posterPath, $backdropPath)",
+    async ({ posterPath, backdropPath, primary, thumb }) => {
+      const repo = new InMemoryWorkflowRepository();
+      const { ownerToken: token } = await seedCatalog(repo, { posterPath, backdropPath });
+      await repo.upsertTmdbEnrichment({
+        tmdbKind: "tv", tmdbId: 1399, seasonNumber: 1, fetchedAt: "2026-11-22T00:00:00.000Z",
+        seasonData: {
+          seasonNumber: 1, name: "第一季", overview: "", airDate: null, posterPath: "/got-s1-poster.jpg",
+          episodes: [{ episodeNumber: 1, name: "第一集", overview: "", airDate: null,
+            runtimeMinutes: null, stillPath: "/got-s1e1-still.jpg", voteAverage: null }],
+        },
+      });
+      for (const [id, ownTag] of [["sea_tv_1399_1", "8b96d7bb84b3"], ["ep_tv_1399_1_1", "84eed3168b94"]]) {
+        const result = await handleVirtualEmbyRequest(makeReq("GET", `/Items/${id}`, { token }),
+          { repository: repo, resolveDownloadLink: vi.fn() });
+        expect(result).toMatchObject({ kind: "json", status: 200, body: { ImageTags: { Primary: ownTag } } });
+        const body = (result as { body: Record<string, unknown> }).body;
+        const parent = Object.fromEntries(Object.entries(body).filter(([key]) =>
+          key === "SeriesPrimaryImageTag" || key.startsWith("ParentThumb") || key.startsWith("ParentBackdrop")));
+        expect(parent).toStrictEqual({
+          ...(primary ? { SeriesPrimaryImageTag: primary } : {}),
+          ...(thumb ? { ParentThumbItemId: "tv_1399", ParentThumbImageTag: thumb } : {}),
+          ...(backdropPath ? { ParentBackdropItemId: "tv_1399", ParentBackdropImageTags: ["fc1eb6cee327"] } : {}),
+        });
+      }
+    });
 
   it("exposes cinema-grade TMDB metadata, pre-play duration/bitrate, per-episode stills, season posters, and HMAC-signed person portraits with zero live TMDB calls on library browse", async () => {
     const repo = new InMemoryWorkflowRepository();
@@ -1959,5 +2220,265 @@ describe("Virtual Emby Server", () => {
       );
       expect(statusOf(r)).toBe(200);
     }
+  });
+
+  it("serves full Virtual Emby Genres endpoints, zero-HTTP TMDB_GENRES_ZH_V1 fallback, TV EN-to-ZH normalization, signed genre covers, and folder drill-down (issue #409)", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+
+    // Add an un-enriched movie with portable numeric title.genres ([878, 12] -> 科幻, 冒险)
+    const unEnrichedMovie: MediaTitle = {
+      id: "tmdb_movie_157336",
+      tmdbId: 157336,
+      type: "movie",
+      title: "星际穿越",
+      originalTitle: "Interstellar",
+      year: 2014,
+      aliases: [],
+      genres: [878, 12, 999999], // 999999 unknown future ID silently skipped
+      posterPath: "/interstellar-p.jpg",
+      backdropPath: "/interstellar-bg.jpg",
+    };
+    const unEnrichedSeason: TrackedSeason = {
+      id: "tmdb_movie_157336_movie",
+      mediaTitleId: unEnrichedMovie.id,
+      seasonNumber: 1,
+      status: "completed",
+      qualityPreference: "4K",
+      storageDirectoryId: "dir_interstellar",
+      totalEpisodes: 1,
+      latestAiredEpisode: 1,
+      latestAiredSource: "manual",
+    };
+    await repo.saveWorkflowRunSnapshot({
+      accountId: DEFAULT_ACCOUNT_ID,
+      connectedStorageId: "cs_115",
+      title: unEnrichedMovie,
+      season: unEnrichedSeason,
+      workflowRun: {
+        id: "run_interstellar",
+        kind: "movie_init",
+        status: "succeeded",
+        trackedSeasonId: unEnrichedSeason.id,
+        startedAt: "2026-12-01T00:00:00.000Z",
+        finishedAt: "2026-12-01T00:00:00.000Z",
+        auditEvents: [],
+      },
+      episodes: createEpisodeStates({
+        trackedSeasonId: unEnrichedSeason.id,
+        seasonNumber: 1,
+        totalEpisodes: 1,
+        latestAiredEpisode: 1,
+      }).map((ep) => ({ ...ep, obtained: true, verifiedFileIds: ["fid_interstellar"] })),
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+
+    // Enrich TV 1399 with TMDB's untranslated English TV labels ("Sci-Fi & Fantasy", "Action & Adventure", "War & Politics")
+    await repo.upsertTmdbEnrichment({
+      tmdbKind: "tv",
+      tmdbId: 1399,
+      seasonNumber: 0,
+      titleData: {
+        genres: ["Sci-Fi & Fantasy", "Action & Adventure", "War & Politics", "剧情"],
+        studios: ["HBO"],
+        people: [],
+      },
+      fetchedAt: "2026-12-01T00:00:00.000Z",
+    });
+
+    // Direct unit check on resolveTitleGenres: zero HTTP, preserves order, normalizes 10759/10765/10768
+    expect(resolveTitleGenres(unEnrichedMovie, null)).toEqual(["科幻", "冒险"]);
+    expect(
+      resolveTitleGenres(
+        { id: "tmdb_tv_1", tmdbId: 1, type: "tv", title: "T", originalTitle: "T", year: 2025, aliases: [], genres: [10765, 10759, 10768] },
+        null,
+      ),
+    ).toEqual(["科幻奇幻", "动作冒险", "战争政治"]);
+
+    const ensureTmdbSpy = vi.fn();
+    const ctx: VirtualEmbyContext = {
+      repository: repo,
+      resolveDownloadLink: vi.fn(),
+      tmdbImageBaseUrl: "https://tmdb-proxy.mediaryscout.app/img/t/p",
+      ensureTmdbEnrichment: ensureTmdbSpy,
+    };
+
+    // 1. Un-enriched movie DTO carries Genres + GenreItems from title.genres with 0 TMDB calls
+    const allMoviesRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", { token: ownerToken, query: { ParentId: "lib_movies" } }),
+      ctx,
+    );
+    expect(statusOf(allMoviesRes)).toBe(200);
+    expect(ensureTmdbSpy).not.toHaveBeenCalled();
+    const movieItems = allMoviesRes.kind === "json"
+      ? (allMoviesRes.body as { Items: Array<Record<string, unknown>> }).Items
+      : [];
+    const interstellarDto = movieItems.find((m) => m["Id"] === "mov_157336")!;
+    // Repository persistence normalizes title.genres in ascending ID order ([12, 878] -> ["冒险", "科幻"])
+    expect(interstellarDto["Genres"]).toEqual(["冒险", "科幻"]);
+    const sciFiGenreItem = (interstellarDto["GenreItems"] as Array<{ Name: string; Id: string }>).find(
+      (g) => g.Name === "科幻",
+    )!;
+    expect(sciFiGenreItem.Id).toMatch(/^genre_[0-9a-f]{12}$/);
+
+    // 2. GET /Items/Filters & Filters2 include un-enriched genres AND normalized TV Chinese genres
+    const rootFilters2 = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items/Filters2", { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(rootFilters2)).toBe(200);
+    const filterGenres = rootFilters2.kind === "json"
+      ? (rootFilters2.body as { Genres: Array<{ Name: string; Id: string }> }).Genres
+      : [];
+    expect(filterGenres.map((g) => g.Name)).toEqual(
+      expect.arrayContaining(["科幻", "冒险", "科幻奇幻", "动作冒险", "战争政治", "剧情"]),
+    );
+    expect(filterGenres.some((g) => g.Name === "Sci-Fi & Fantasy")).toBe(false);
+    expect(filterGenres.find((g) => g.Name === "科幻")?.Id).toBe(sciFiGenreItem.Id);
+
+    // 3. GET /Genres and GET /Users/{uid}/Genres return full Genre DTOs with counts & signed cover tags
+    const genresRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Genres", { token: ownerToken }),
+      ctx,
+    );
+    const userGenresRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Users/u1/Genres", {
+        token: ownerToken,
+        query: { ParentId: "lib_movies", IncludeItemTypes: "Movie,Genre" },
+      }),
+      ctx,
+    );
+    expect(statusOf(genresRes)).toBe(200);
+    expect(statusOf(userGenresRes)).toBe(200);
+    const rootGenres = genresRes.kind === "json"
+      ? (genresRes.body as { Items: Array<Record<string, unknown>>; TotalRecordCount: number })
+      : { Items: [], TotalRecordCount: 0 };
+    expect(rootGenres.TotalRecordCount).toBe(6);
+    const sciFiDto = rootGenres.Items.find((g) => g["Name"] === "科幻")!;
+    expect(sciFiDto).toMatchObject({
+      Id: sciFiGenreItem.Id,
+      Name: "科幻",
+      Type: "Genre",
+      IsFolder: true,
+      MovieCount: 1,
+      SeriesCount: 0,
+      ChildCount: 1,
+    });
+    const movieScopedGenres = userGenresRes.kind === "json"
+      ? (userGenresRes.body as { Items: Array<{ Name: string }> }).Items.map((g) => g.Name)
+      : [];
+    expect(movieScopedGenres).toEqual(["科幻", "冒险"]);
+
+    // 4. Signed genre cover artwork redirects to w1280 (tmdb-proxy allowlist) and rejects wrong/missing tags
+    const coverTag = (sciFiDto["ImageTags"] as { Primary?: string }).Primary!;
+    expect(coverTag).toMatch(/^[A-Za-z0-9_-]+\.[0-9a-f]{16}$/);
+    const imgOk = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Items/${sciFiGenreItem.Id}/Images/Primary`, { query: { tag: coverTag } }),
+      ctx,
+    );
+    expect(imgOk).toMatchObject({
+      kind: "redirect",
+      status: 302,
+      location: "https://tmdb-proxy.mediaryscout.app/img/t/p/w1280/interstellar-bg.jpg",
+    });
+    const otherGenreId = (rootGenres.Items.find((g) => g["Name"] === "剧情")?.["Id"] as string)!;
+    expect(
+      statusOf(
+        await handleVirtualEmbyRequest(
+          makeReq("GET", `/Items/${otherGenreId}/Images/Primary`, { query: { tag: coverTag } }),
+          ctx,
+        ),
+      ),
+    ).toBe(404);
+    expect(
+      statusOf(
+        await handleVirtualEmbyRequest(makeReq("GET", `/Items/${sciFiGenreItem.Id}/Images/Primary`), ctx),
+      ),
+    ).toBe(404);
+
+    // 5. GET /Genres/{genreName}, GET /Users/{uid}/Genres/{genreName}, GET /Items/{genreId}, /Items?IncludeItemTypes=Genre, and /Items?ParentId=genre_...
+    const byNameRes = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Genres/${encodeURIComponent("科幻奇幻")}`, { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(byNameRes)).toBe(200);
+    if (byNameRes.kind === "json") {
+      expect((byNameRes.body as Record<string, unknown>)["SeriesCount"]).toBe(1);
+    }
+    const byUserGenreIdRes = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Users/u1/Genres/${sciFiGenreItem.Id}`, { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(byUserGenreIdRes)).toBe(200);
+    expect(
+      statusOf(
+        await handleVirtualEmbyRequest(makeReq("GET", "/Genres/不存在的分类", { token: ownerToken }), ctx),
+      ),
+    ).toBe(404);
+
+    const singleItemGenreRes = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Users/u1/Items/${sciFiGenreItem.Id}`, { token: ownerToken }),
+      ctx,
+    );
+    expect(statusOf(singleItemGenreRes)).toBe(200);
+
+    const itemsTypeGenreRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", {
+        token: ownerToken,
+        query: { ParentId: "lib_tv", IncludeItemTypes: "Genre", Recursive: "true" },
+      }),
+      ctx,
+    );
+    expect(statusOf(itemsTypeGenreRes)).toBe(200);
+    if (itemsTypeGenreRes.kind === "json") {
+      const names = (itemsTypeGenreRes.body as { Items: Array<{ Name: string }> }).Items.map((i) => i.Name);
+      expect(names).toEqual(["动作冒险", "剧情", "科幻奇幻", "战争政治"]);
+    }
+
+    const folderDrillRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", {
+        token: ownerToken,
+        query: { ParentId: sciFiGenreItem.Id },
+      }),
+      ctx,
+    );
+    expect(statusOf(folderDrillRes)).toBe(200);
+    if (folderDrillRes.kind === "json") {
+      const ids = (folderDrillRes.body as { Items: Array<{ Id: string }> }).Items.map((i) => i.Id);
+      expect(ids).toEqual(["mov_157336"]);
+    }
+
+    // Recursive drill-down under a TV genre expands matching Series into Seasons and Episodes
+    const tvFantasyGenreId = (rootGenres.Items.find((g) => g["Name"] === "科幻奇幻")?.["Id"] as string)!;
+    const recursiveEpisodesRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", {
+        token: ownerToken,
+        query: { ParentId: tvFantasyGenreId, Recursive: "true", IncludeItemTypes: "Episode" },
+      }),
+      ctx,
+    );
+    expect(statusOf(recursiveEpisodesRes)).toBe(200);
+    if (recursiveEpisodesRes.kind === "json") {
+      const epItems = (recursiveEpisodesRes.body as { Items: Array<{ Id: string; Type: string }> }).Items;
+      expect(epItems.length).toBeGreaterThan(0);
+      expect(epItems.every((i) => i.Type === "Episode")).toBe(true);
+      expect(epItems.map((i) => i.Id)).toContain("ep_tv_1399_1_1");
+    }
+    const recursiveSeasonsRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Items", {
+        token: ownerToken,
+        query: { ParentId: tvFantasyGenreId, Recursive: "true", IncludeItemTypes: "Season" },
+      }),
+      ctx,
+    );
+    expect(statusOf(recursiveSeasonsRes)).toBe(200);
+    if (recursiveSeasonsRes.kind === "json") {
+      const seaItems = (recursiveSeasonsRes.body as { Items: Array<{ Id: string; Type: string }> }).Items;
+      expect(seaItems.map((i) => i.Id)).toEqual(["sea_tv_1399_1"]);
+    }
+    expect(ensureTmdbSpy).not.toHaveBeenCalled();
   });
 });

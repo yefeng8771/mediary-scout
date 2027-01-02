@@ -10,7 +10,7 @@ import {
   type VirtualEmbyLoginThrottle,
 } from "@media-track/workflow";
 import {
-  buildThrottleKey,
+  buildBrowserThrottleKey,
   checkLoginAllowed,
   recordLoginFailure,
   recordLoginSuccess,
@@ -142,9 +142,9 @@ async function parseRequestBody(request: NextRequest): Promise<unknown> {
 }
 
 const embyLoginThrottle: VirtualEmbyLoginThrottle = {
-  check: (headers, username) => checkLoginAllowed(buildThrottleKey(headers, username), Date.now()),
-  recordFailure: (headers, username) => recordLoginFailure(buildThrottleKey(headers, username), Date.now()),
-  recordSuccess: (headers, username) => recordLoginSuccess(buildThrottleKey(headers, username)),
+  check: (headers) => checkLoginAllowed(buildBrowserThrottleKey(headers, "emby"), Date.now()),
+  recordFailure: (headers) => recordLoginFailure(buildBrowserThrottleKey(headers, "emby"), Date.now()),
+  recordSuccess: (headers) => recordLoginSuccess(buildBrowserThrottleKey(headers, "emby")),
 };
 
 async function dispatch(
@@ -211,7 +211,7 @@ async function dispatch(
     const managed = managedFor(repository);
     const managedAttached = !!managed?.attached;
     // Hosts keep 302 direct play (they degrade to free standalone on expiry,
-    // and remote OpenTunnel Emby playback relies on 302 for 115/123/光鸭/天翼).
+    // and remote OpenTunnel Emby playback relies on 302 for 115/123/光鸭/天翼/PikPak).
     // Attached viewers/standbys must proxy through the server so lease expiry
     // or demotion hard-cuts active streams without CDN redirect escape.
     const managedViewer = managedAttached && managed?.role !== "host";
@@ -236,6 +236,7 @@ async function dispatch(
             storage: input.storage,
             directoryId: input.directoryId,
             ...(input.cacheOnly ? { cacheOnly: true } : {}),
+            ...(input.waitMs !== undefined ? { waitMs: input.waitMs } : {}),
             signal,
           }),
         loginThrottle: embyLoginThrottle,

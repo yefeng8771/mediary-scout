@@ -11,11 +11,11 @@ Mediary Scout 有两种部署方式:
 
 **桌面版与移动/电视客户端**可直接下载安装包（[macOS `.dmg`](https://updates.mediaryscout.app/desktop/Mediary-Scout-macOS-arm64.dmg)、[Windows `.exe`](https://updates.mediaryscout.app/desktop/Mediary-Scout-Windows-x64.exe)、[Android `.apk`](https://updates.mediaryscout.app/mobile/Mediary-Android-arm64.apk)、[Android TV `.apk`](https://updates.mediaryscout.app/tv/Mediary-TV.apk)，历史版本归档于 [GitHub Releases](https://github.com/fancydirty/mediary-scout/releases)）。macOS 会在后台静默下载并验证新版本公证签名，点击顶栏「重启更新」才会停止播放、备份 SQLite 并替换应用。直接从磁盘映像启动、应用目录不可写或验证未通过时，请手动覆盖安装。Windows 安装包尚未签名，只提供手动下载。详见 [README → 安装与下载](../README.md#安装与下载)。
 
-**Docker 版**：继续往下看。
+**Docker 版**可直接[粘贴预构建镜像的 Compose 配置](#预构建镜像部署)，也可[从源码构建](#源码构建)。
 
 ---
 
-> **English summary.** `docker compose up -d` starts the web app, Postgres, and the update helper. Open `http://<host>:3000` and connect a personal drive in Settings. For optional automated tracking, configure your own resource connector. For remote access, enable **OpenTunnel** from your LAN in **设置 → 系统与更新 → 访问与安全** or use a private mesh such as Tailscale. Keep `:3000` off the public internet.
+> **English summary.** Paste [docker-compose.image.yml](../docker-compose.image.yml) into a Compose project or run `docker compose -f docker-compose.image.yml up -d` for prebuilt Linux amd64/arm64 images. Open `http://<host>:3000` and connect a personal drive in Settings. For optional automated tracking, configure your own resource connector. For remote access, enable **OpenTunnel** from your LAN in **设置 → 系统与更新 → 访问与安全** or use a private mesh such as Tailscale. Keep `:3000` off the public internet.
 
 一行命令启动 Web、Postgres 和更新助手。本指南覆盖部署、网盘连接、远程访问、升级和备份。
 
@@ -23,6 +23,9 @@ Mediary Scout 有两种部署方式:
 - [让 AI agent 帮你部署](#让-ai-agent-帮你部署)
 - [选择你的宿主](#选择你的宿主)
 - [Compose 快速开始](#compose-快速开始)
+  - [预构建镜像部署](#预构建镜像部署)
+  - [源码构建](#源码构建)
+- [PikPak 网盘连接](pikpak.md)
 - [光鸭云盘(GuangYaPan)连接](#光鸭云盘guangyapan连接)
 - [天翼云盘连接](#天翼云盘连接)
 - [123网盘连接](#123网盘连接)
@@ -48,9 +51,9 @@ Mediary Scout 有两种部署方式:
 ## 建议问(有默认,但确认偏好)
 2. **只在局域网用,还是出门也要用?**
    - 只在局域网(默认——同一 WiFi 下的设备打开 `http://<主机IP>:3000`)
-   - OpenTunnel（公网 HTTPS 地址，需主动开启，支持四盘直连）
-   - Tailscale（私网访问，设备直连或走私人中继时支持六盘）
-3. **要连接哪块网盘？** 可选夸克、UC、115、光鸭、123 或天翼。要使用自动追踪，再配置用户自己的资源连接器。
+   - OpenTunnel（公网 HTTPS 地址，需主动开启，支持五盘直连）
+   - Tailscale（私网访问，设备直连或走私人中继时支持七盘）
+3. **要连接哪块网盘？** 可选夸克、UC、115、光鸭、123、天翼或 PikPak。要使用自动追踪，再配置用户自己的资源连接器。
 
 ## 可选——一句话问,都不需要就跳过
 4. 这些可选项有想现在配的吗?都不需要就回「跳过」:
@@ -60,21 +63,23 @@ Mediary Scout 有两种部署方式:
    - 国内构建加速(registry mirror + npm 镜像)
 
 ## 然后执行
+- NAS 面板或只需预构建镜像时，按「预构建镜像部署」粘贴 docker-compose.image.yml，跳过下面的克隆和构建步骤。
+- 需要从源码构建时，执行以下三步。
 - `git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout`
 - 国内构建加速(首次 `up` **之前**):按本文「国内构建加速」一节配镜像加速——Linux(软路由 / NAS 上直接装的 Docker)改 `/etc/docker/daemon.json`,Docker Desktop(macOS / Windows)在它自己的设置里改;npm 镜像用 `docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com`
 - `docker compose up -d`(首次构建要几分钟)
-- 单用户单实例：局域网内免密访问。若经 Nginx / Caddy / Traefik / FRP 等自建反代暴露，**必须在反代层启用前置鉴权**。
+- 单用户单实例，局域网默认免密。共享网络可[开启局域网访问密码](#访问锁)。若经 Nginx / Caddy / Traefik / FRP 等自建反代暴露，**必须在反代层启用前置鉴权**。
 - 选 OpenTunnel 时，由用户在「设置 → 系统与更新 → 访问与安全」开启。不要在聊天里传密码。
 - 选择 Tailscale 时，由用户从「设置 → 系统与更新 → 访问与安全 → Tailscale 私网」完成授权。观看设备需连接同一私网。不要代替用户在聊天里传授权链接、登录码或设备凭据。
 - 打开 `http://<主机>:3000`,带用户走设置页(网盘 / AI 模型 / 可选项)
-- 确认跑起来,报出网址,并告诉用户:以后在「设置 → 系统与更新」里一键更新(也可以打开每天自动更新);命令行升级用 `./scripts/deploy.sh`
+- 确认跑起来，报出网址，说明「设置 → 系统与更新」里的一键更新和每天自动更新。只有源码部署使用 `./scripts/deploy.sh`。
 ````
 
 ## 选择你的宿主
 
 任何能跑 Docker 的常开机器都行。挑一个:
 
-- **NAS（群晖 / 威联通 / unRAID）** —— 最推荐（常开、省电）。先将本仓库完整克隆或解压到 NAS 目录（`web` 与 `updater` 镜像需基于仓库源码构建，不能只单独粘贴一份 `docker-compose.yml`），再用群晖 Container Manager、威联通 Container Station、unRAID Compose Manager 或 SSH 在该目录下启动 Compose；`pgdata` 卷建议落在阵列或 SSD 上。
+- **NAS** 常开、省电。直接在容器面板中粘贴 [docker-compose.image.yml](../docker-compose.image.yml)，建议把 `pgdata` 卷放在阵列或 SSD 上。
 - **软路由(iStoreOS 等)** —— 作者实测在带镜像加速的 iStoreOS 上一把过。用 Docker 插件或 ssh 跑 compose;软路由存储小,`pgdata` 指到外挂盘。
 - **闲置 PC / Linux 主机** —— 装 Docker + Compose 插件,`git clone` 后 `docker compose up -d`。睡眠会停巡检,建议设为常开。
 - **VPS** —— 跑得动;115/夸克转存走网盘服务端,VPS 带宽不影响转存速度,只要能连上网盘 API 即可。⚠️ VPS 在公网,务必看[安全](#安全)。
@@ -82,6 +87,35 @@ Mediary Scout 有两种部署方式:
 下面的 compose 步骤在以上任何宿主都一样。
 
 ## Compose 快速开始
+
+### 预构建镜像部署
+
+在飞牛 fnOS、极空间、绿联、群晖 Container Manager、威联通 Container Station、1Panel、Portainer 或 Docker Desktop 的 Compose 项目中，**粘贴 [docker-compose.image.yml 全文](../docker-compose.image.yml)，保存并启动**。支持 Linux amd64 和 arm64。无需 Git、源码或本地构建。请用普通 Compose 项目，保持单个 `web` 和单个 `postgres` 实例。
+
+也可把这一份文件保存到独立目录后运行以下命令。后文的 `docker compose` 示例若使用此文件名，都要加上 `-f docker-compose.image.yml`。
+
+```bash
+docker compose -f docker-compose.image.yml up -d
+docker compose -f docker-compose.image.yml ps
+```
+
+等到 `web` 和 `postgres` 显示健康后，从局域网打开 `http://主机IP:3000`。请勿把此端口暴露到公网。默认配置无需创建 `.env`。旧面板若不支持可选的 `env_file`，请升级到 Compose v2.24+，或在不使用文件传参时删掉 `web` 下的 `env_file` 三行。
+
+| 面板环境变量 | 用途 |
+|---|---|
+| `WEB_PORT` | 宿主机端口，默认 `3000`，占用时可改成 `3300` |
+| `DOCKER_MIRROR` | Docker Hub 镜像源前缀，只影响 PostgreSQL 和可选的 cloudflared |
+| `MEDIARY_IMAGE_REPO` | Web 及自动更新所用仓库，默认 `ghcr.io/fancydirty/mediary-scout` |
+| `MEDIARY_UPDATER_IMAGE_REPO` | 更新助手仓库，默认 `ghcr.io/fancydirty/mediary-scout-updater` |
+| `MEDIARY_TAG`、`MEDIARY_UPDATER_TAG` | 各自的部署标签，默认 `latest`。可指定已发布的日期标签，例如 `v2026.12.31` |
+
+仓库名只填可信的镜像路径，不带协议、凭证和标签。拉取走 Docker 守护进程的网络与代理。更换仓库时请确认它同时提供日期标签、正确的提交标记和所需架构。只有 `updater` 挂载 Docker 套接字，具有控制宿主 Docker 的权限。不要给它映射端口。
+
+远程访问可直接使用内置 OpenTunnel 或 Tailscale。镜像版没有源码目录，网页无法替你写入自建 cloudflared 配置。手动使用时，按下文配置专用入口和 `TUNNEL_TOKEN`，在面板启用 `tunnel` 配置或运行 `docker compose -f docker-compose.image.yml --profile tunnel up -d cloudflared`。只转发到 `web:3301`。
+
+### 源码构建
+
+需要本地编译或自定义构建参数时，使用仓库里的 `docker-compose.yml`。此方式需要完整仓库。
 
 ```bash
 git clone https://github.com/fancydirty/mediary-scout && cd mediary-scout
@@ -131,7 +165,7 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 打开 `http://<你的主机>:3000`。第一次使用巡影 2.0 时，选「在这里开始」就能独立使用，默认关闭同步。已有影院可以直接连接。升级保留原有片库和配置。
 
-1. 在 **设置 → 网盘与片源** 连接网盘。115、夸克、UC、天翼、123、光鸭均支持扫码登录。
+1. 在 **设置 → 网盘与片源** 连接网盘。115、夸克、UC、天翼、123、光鸭均支持扫码登录。[PikPak 网盘](pikpak.md) 支持扫码或打开授权页，请按弹窗提示完成授权。
 2. 导入已有媒体，用 TMDB 元数据整理片库。默认不启用资源搜索，仍可管理已有媒体（桌面版可直接用内置播放器观看；Docker 版在 **设置 → 播放** 开启「启用私人影院直连」后即可在浏览器或外部 Emby 播放器中观看）。
 
 ### 连接已有影院（多端同步）
@@ -149,9 +183,9 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 | 服务 | 镜像 | 说明 |
 |---|---|---|
-| `web` | 本仓库 `Dockerfile` | Next.js + 进程内 worker（`instrumentation.ts` 自启），宿主机默认映射 `:3000`（可在 `.env` 设 `WEB_PORT=3300` 改端口） |
+| `web` | `mediary-scout` 或本仓库 `Dockerfile` | Next.js + 进程内 worker（`instrumentation.ts` 自启），宿主机默认映射 `:3000`（可在 `.env` 设 `WEB_PORT=3300` 改端口） |
 | `postgres` | `postgres:16-alpine` | 持久卷 `pgdata`;表首次查询自建,无需迁移 |
-| `updater` | `updater/Dockerfile` | 网页更新助手 |
+| `updater` | `mediary-scout-updater` 或 `updater/Dockerfile` | 网页更新助手 |
 
 ### 覆盖配置
 
@@ -235,12 +269,13 @@ docker compose up -d        # 首次会构建 web 镜像,几分钟
 
 ### 访问锁
 
-在 **设置 → 系统与更新 → 访问与安全** 管理实例访问密码和远程访问。本机和局域网直接进入。内置 Tailscale 验真后免密进入。OpenTunnel 与自建公网反代共用实例访问密码。**四个入口进入后都拥有完整主机管理权限**（可管理网盘、模型凭证、片源、追更、远程入口及重设访问密码；涉及 Mediary Sync 账号持有人专属操作时仍需验证同步账号）。浏览器不占同步设备名额，独立同步客户端的角色不变。
+在 **设置 → 系统与更新 → 访问与安全** 管理实例访问密码和远程访问。本机和局域网浏览器默认直接进入。内置 Tailscale 验真后免密进入。OpenTunnel 与自建公网反代共用实例访问密码。**四个入口进入后都拥有完整主机管理权限**（可管理网盘、模型凭证、片源、追更和远程入口，涉及 Mediary Sync 账号持有人专属操作时仍需验证同步账号）。浏览器不占同步设备名额，独立同步客户端的角色不变。
 
 - 首次设密请从本机、局域网或已连接的内置 Tailscale 打开 **访问与安全 → 访问密码与浏览器**。公网未设密码时只显示指引。
-- 默认「本次访问（最长 8 小时）」使用会话 Cookie。浏览器可能恢复上次会话。选「在此浏览器保留 30 天」可持久解锁。两者都从解锁时计时，不随使用续期。
-- 公网解锁后可选「锁定此浏览器」，只撤销当前会话。同源标签页会一起遮挡。断网时请在遮挡页重试，直到确认锁定。展开浏览器列表可按入口和地址逐个撤销。
-- 重设或清除密码将撤销**所有**网页会话，包括发起改密的浏览器。**清除密码仅限从本机、局域网或已验证的 Tailscale 执行，且须先关闭 OpenTunnel 并取消配置 `MEDIA_TRACK_PROXY_ORIGIN`**（公网浏览器或仍有任一公网入口启用时禁止清密）。锁定或改密不会退出同步、删除设备或轮换独立播放器密钥。已签发的网盘直链可能继续有效到期。
+- 在公司、宿舍或合租网络中，设密后打开 **局域网访问也需要密码**，输入当前密码确认。当前局域网浏览器保持登录，其他本机和局域网浏览器需解锁。也可在 `.env` 中设置 `MEDIA_TRACK_REQUIRE_LAN_AUTH=1` 强制开启，设密后才生效。桌面版内嵌窗口和已验真的内置 Tailscale 不受影响。
+- 公网默认「本次访问（最长 8 小时）」，局域网默认「在此浏览器保留 30 天」。前者使用会话 Cookie，浏览器可能恢复上次会话。两者都从解锁时计时，不随使用续期。局域网支持 HTTP，但 HTTP 不加密密码和会话，网络不可信时请使用 HTTPS 或内置 Tailscale。
+- 解锁后可选「锁定此浏览器」，只撤销当前会话。同源标签页会一起遮挡。断网时请在遮挡页重试，直到确认锁定。展开浏览器列表可按入口和地址逐个撤销。
+- 重设、清除密码和切换局域网验证都需要当前密码。改密撤销所有旧会话，已开启局域网验证时会为发起改密的局域网浏览器续签。清密会复位局域网开关。**清除密码仅限从本机、局域网或已验证的 Tailscale 执行，且须先关闭 OpenTunnel 并取消配置 `MEDIA_TRACK_PROXY_ORIGIN`**。锁定或改密不会退出同步、删除设备或轮换独立播放器密钥。已签发的网盘直链可能继续有效到期。
 - 升级前备份数据库与数据卷，确认能从本机或局域网进入。升级保留密码、节点身份和域名，旧网页会话和临时邀请失效。回退前先关闭旧版不兼容的入口并重设密码，保留局域网恢复路径。Go 和 Web 必须使用同一版本。
 
 ### Tailscale 私有组网
@@ -283,22 +318,21 @@ cinema.example.org {
 
 ### 播放路径
 
-**设置 → 播放 → 私人影院直连服务** 提供独立的播放器地址、用户名和密钥。详见[虚拟 Emby](virtual-emby.md)。115、123、光鸭和天翼走 302 直连。局域网与 Tailscale 设备直连、Peer Relay、可确认的自建 DERP 还支持夸克、UC 代理流。公共 DERP、路径未知、OpenTunnel 与自建反代仅支持四盘直连。路径变化时会中断不再允许的代理流，管理权限不变。
+**设置 → 播放 → 私人影院直连服务** 提供独立的播放器地址、用户名和密钥。详见[虚拟 Emby](virtual-emby.md)。115、123、光鸭、天翼和 PikPak 走 302 直连。局域网与 Tailscale 设备直连、Peer Relay、可确认的自建 DERP 还支持夸克、UC 代理流。公共 DERP、路径未知、OpenTunnel 与自建反代仅支持五盘直连。路径变化时会中断不再允许的代理流，管理权限不变。
 
 ## 安全
 
-- 局域网访问始终免密，请限制能访问主机端口的设备。关闭路由器上的端口映射、DMZ 和 UPnP 自动打洞。公网 VPS 应限制宿主监听地址，例如 `127.0.0.1:3000:3000`。
+- 局域网访问默认免密，请限制能访问主机端口的设备。关闭路由器上的端口映射、DMZ 和 UPnP 自动打洞。公网 VPS 应限制宿主监听地址，例如 `127.0.0.1:3000:3000`。
+- 内置后台任务无需配置密钥。如用外部定时任务调用 `/api/workflows/run-next` 或 `/api/workflows/run-type3`，请设置非空 `MEDIA_TRACK_WORKER_SECRET` 并在请求头 `x-media-track-worker-secret` 中传入相同密钥。
 - 内置 OpenTunnel 有独立的远程鉴权入口。请勿用外部隧道工具直接转发局域网端口。
 - 只连接你有权访问的网盘及服务。
 
 ## 忘记访问密码怎么办
 
-从本机、局域网或已连接的 Tailscale 打开「设置 → 系统与更新 → 访问与安全」即可重设密码。仍解锁的公网浏览器也可重设。如果只能通过宿主机终端操作，可在部署目录里重设访问密码（请求从 `web` 容器内部带同源 `Origin` 发出，按局域网对待，重设后所有外网会话自动失效）：
+在主机部署目录运行随镜像提供的重置命令。它会生成并显示新密码，撤销所有浏览器会话，保留局域网验证设置。请妥善保存新密码。
 
 ```bash
-printf '新密码: '; stty -echo; IFS= read -r PW; stty echo; echo
-printf '%s' "$PW" | docker compose exec -T web node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",async()=>{const r=await fetch("http://127.0.0.1:3000/api/auth/password",{method:"POST",headers:{"content-type":"application/json","origin":"http://127.0.0.1:3000"},body:JSON.stringify({password:s})});console.log(r.status,await r.text());process.exit(r.ok?0:1)})'
-unset PW
+docker compose exec web node scripts/reset-password.mjs
 ```
 
 ## 国内构建加速(Docker Hub 常年不稳定)
@@ -340,6 +374,25 @@ docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 
 ## 升级
 
+### 预构建镜像的一键更新与回退
+
+在「设置 → 系统与更新」选择「立即更新」，或开启「每天自动更新」。更新助手先备份 PostgreSQL，再按发布标签拉取 Web 镜像。拉取期间旧版继续服务。助手会暂停新任务，等已有任务结束后才切换。无法确认空闲、备份失败或拉取失败时，旧容器保持运行。
+
+切换时助手会保留原容器，检查新容器的 `/app/data` 卷、`/app/BUILD_COMMIT` 和 `/api/health`。检查失败会直接重启原容器，无需重新下载。切换中断时，助手重启后会按 `updater-state` 卷内的记录恢复。通过检查后才删除原容器。**回退只恢复 Web 容器，不会覆盖数据库或数据卷。** 跨版本迁移前请另行备份。
+
+- 数据库备份位于 `updater-backups` 卷的 `/backups/pre-update-*.sql.gz`，保留最近 5 份。可用 `docker compose -f docker-compose.image.yml cp updater:/backups ./backups` 导出。备份含敏感凭据，请加密离机保存。
+- 更新期间不要同时在面板重建容器或清理卷。手动恢复时先在助手的 `/state/status.json` 核对原容器 ID、原名和备份名。确认替换容器已停止并释放原名，再将备份容器改回原名并启动。助手确认原镜像、数据卷和健康检查后即可再次更新。
+- 网页只替换 `web`，不会改面板中的 YAML。若要固定版本，请关闭自动更新并同步面板里的标签。手动重建时先确认所选标签，保留原项目名和命名卷。若发布说明要求升级助手，单独拉取并重建 `updater`。
+
+```bash
+docker compose -f docker-compose.image.yml pull updater
+docker compose -f docker-compose.image.yml up -d --no-deps updater
+```
+
+维护者可通过 [Docker 镜像发布工作流](../.github/workflows/docker-image.yml) 发布两个架构的镜像。推送有效日期标签会自动构建。手动运行时，填写现有标签可重建其精确提交，留空只发布 `sha-<完整提交号>`。仅最新有效发布标签可在两个镜像验证通过后更新 `latest`，手动运行可取消 `push_latest`。GHCR 使用内置 `GITHUB_TOKEN`。首次发布后请确认两个包允许公开拉取。仅同时设置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN` 时才同步发布到该 Docker Hub 账号。
+
+### 源码部署的命令行升级
+
 ```bash
 ./scripts/deploy.sh
 ```
@@ -360,7 +413,7 @@ docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 > docker compose exec web cat BUILD_COMMIT
 > ```
 
-### 在网页里一键更新
+### 源码部署的网页一键更新
 
 设置 → 系统与更新会列出新的发布版本，自托管实例上有「立即更新」。
 
@@ -381,6 +434,16 @@ docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 只有更新助手容器挂 Docker socket。它不映射任何端口，只接受「更新到这个发布标签」，令牌只有 web 容器能读。更新助手不会更新自己：一键更新只替换 web 容器。某个版本如果改了 `updater/`，发布说明会写明，那时在部署目录运行 `docker compose up -d --build updater`；运行 `./scripts/deploy.sh` 时它也会一并重建。
 
 ## 备份与恢复（pgdata）
+
+### 主库凭据和密钥
+
+新版首次启动时自动加密主库已有的网盘登录态、115 兼容副本和敏感设置，保留原登录状态。后续写入和后台续期都使用 AES-256-GCM。迁移完成后的 `pg_dump` 和更新助手备份只含这些字段的密文，仍有片库、账号、聊天等私密数据，请加密保管整份备份。**首次升级前生成的自动备份、旧快照和旧版数据库文件可能仍含明文**，升级不会改写这些文件。旧版程序无法读取新密文，回退时请配套恢复升级前的备份。
+
+- Docker / NAS 默认把主库密钥放在 `mediary-data` 卷的 `/app/data/.vault-keys/`，与 `pgdata` 和 `updater-backups` 分开。请单独加密备份整个密钥目录。恢复后保持 Web 进程的 UID 所有权、目录权限 `0700` 和文件权限 `0600`。使用模型中心或多端同步时还需保留 `.model-center-keys/` 和 `.sync-keys/`。
+- 桌面版使用 Electron 安全存储托管主库密钥。请保留应用数据目录中的 `.sync-keys/` 及对应的系统钥匙串或 Windows 用户凭据。单独复制 `mediary.db` 无法在另一台机器解密。
+- 如需将主库密钥放在所有数据卷之外，在**首次启动新版前**给 `web` 容器设置 `MEDIARY_MASTER_KEY_FILE`，指向单独只读挂载的密钥文件。也可只设置 `MEDIARY_MASTER_KEY`，但容器环境变量会向有权查看容器配置的人暴露。二者只设一个。密钥为随机 32 字节，文本格式支持 64 位十六进制、标准 Base64 或无填充 Base64URL。可用 `openssl rand -hex 32` 生成。多个 Web 实例连接同一主库时必须使用同一把密钥。
+
+在恢复数据库后、启动 Web 前，先恢复原来的密钥。密钥丢失或不匹配时程序会拒绝打开凭据。不要删除库中的密钥标记，也不要用新随机值替换旧密钥。若从默认文件迁移到外部托管，须将原密钥文件中的 **32 个二进制字节**转换为上述文本格式，验证可恢复后再移除原文件。
 
 ### 从 1.x 升级与回退
 

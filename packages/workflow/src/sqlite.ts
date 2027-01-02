@@ -4,9 +4,11 @@ import { siblingSchedule } from "./season-sync.js";
 import { normalizeGenreIds, withTitleGenres } from "./sync/genres.js";
 import { assertPatrolRevisionGuard, CUE_POSTER_PREVIEW_LIMIT, patrolRevisionKey, type SettingRevision } from "./repository.js";
 import {
+  distinctPlaybackEpisodes,
   evaluatePlaybackReportDecision,
   normalizePlaybackWriterKey,
   playbackReportSessionId,
+  type PlaybackEpisodeMark,
   type PlaybackReportResult,
   type PlaybackReportWriteInput,
   type PlaybackWriterRecord,
@@ -90,6 +92,7 @@ import {
   userMessageDrive,
 } from "./user-requests.js";
 import { MAGNET_DEAD_LINK_TTL_MS } from "./acquisition-v2/dead-links.js";
+import { LAN_AUTH_SETTING_KEY, type BrowserAccessChange } from "./account-credentials.js";
 import type {
   Account,
   ConnectedStorage,
@@ -116,6 +119,7 @@ import {
   MUSE_TOOL_CALL_SETTING_PREFIX,
   MUSE_VALID_SQL_PREDICATE,
   SYNC_LOCAL_PRESENCE_SQL,
+  credentialRowsSql, credentialUpdate, type CredentialRow,
   SYNC_PROJECTION_TABLES, syncProjectionColumns, type SyncProjectionTable, type SyncProjectionRow,
   readSyncProjectionSql, syncProjectionTables, syncProjectionStatements, SYNC_LOCAL_CONFIG_KEY, SYNC_DRIVE_ALIASES_KEY, SYNC_STATE_SELECT, syncStateWriteStatement, syncPortableDriveKey, type SyncStateResetGuard,
   type SyncProjection, type SyncProjectionCommit, type SyncStateKey, type SyncStateRow, type SyncStateWrite, type SyncStateReceipt,
@@ -148,6 +152,8 @@ import type {
   QueuedRunDriveFilter,
   ReserveWorkflowRunInput,
   SaveWorkflowRunSnapshotInput,
+  PlaybackSeason,
+  PlaybackSeasonScope,
   TrackedSeasonState,
   WorkflowRepository,
   WorkflowRunReservationResult,
@@ -175,6 +181,8 @@ export const SQLITE_SCHEMA = `
     payload text NOT NULL,
     PRIMARY KEY (id, connected_storage_id)
   );
+  CREATE INDEX IF NOT EXISTS media_titles_tmdb_type ON media_titles (json_extract(payload, '$.tmdbId'), json_extract(payload, '$.type'));
+  CREATE INDEX IF NOT EXISTS tracked_seasons_title_account ON tracked_seasons (media_title_id, account_id);
   CREATE TABLE IF NOT EXISTS workflow_runs (
     id text PRIMARY KEY,
     tracked_season_id text NOT NULL,
@@ -231,7 +239,8 @@ export const SQLITE_SCHEMA = `
     value text NOT NULL,
     PRIMARY KEY (account_id, key)
   );
-  CREATE INDEX IF NOT EXISTS account_settings_key_value ON account_settings (key, value);
+  CREATE INDEX IF NOT EXISTS account_settings_key_prefix ON account_settings (key, substr(value, 1, 64));
+  DROP INDEX IF EXISTS account_settings_key_value;
   CREATE TABLE IF NOT EXISTS dead_links (
     key text PRIMARY KEY,
     kind text NOT NULL,
@@ -491,6 +500,16 @@ export const SQLITE_SCHEMA = `
     ON CONFLICT (id) DO NOTHING;
 `;
 
+// Use the (season, drive) prefix of the episode primary key, including for
+// unbound drives. json() embeds objects instead of double-encoding each one.
+const SEASON_EPISODES_SQL = `(SELECT json_group_array(json(e.payload)) FROM episode_states e
+  WHERE e.tracked_season_id = s.id AND e.connected_storage_id = s.connected_storage_id)`;
+
+function parseSeasonEpisodes(payload: string): EpisodeState[] {
+  return (JSON.parse(payload) as EpisodeState[])
+    .sort((a, b) => episodeNumberFromCode(a.episodeCode) - episodeNumberFromCode(b.episodeCode));
+}
+
 // Lazy-load the native better-sqlite3 at CALL time (the desktop path), NOT at module
 // evaluation time. This keeps `import "@media-track/workflow"` (container, Vercel
 // serverless demo — Postgres-only) free of the native module, so those paths never pay
@@ -555,7 +574,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("synchronous = NORMAL");
     this.db.pragma("foreign_keys = ON");
+    // The retired full-value settings index can contain plaintext credentials.
+    const secureDelete = this.db.pragma("secure_delete", { simple: true });
+    this.db.pragma("secure_delete = ON");
     this.db.exec(SQLITE_SCHEMA);
+    this.db.pragma("secure_delete = " + secureDelete);
     this.ensureMigrations();
   }
 
@@ -571,7 +594,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           this.db.exec("ALTER TABLE sessions ADD COLUMN " + column + " TEXT");
         }
       }
-      this.db.exec("DELETE FROM sessions WHERE remote_entry IS NULL OR remote_origin IS NULL");
+      this.db.exec("DELETE FROM sessions WHERE remote_entry IS NULL OR remote_entry NOT IN ('opentunnel', 'proxy', 'lan') OR remote_origin IS NULL");
     }).immediate();
     const progressColumns = this.db.prepare("PRAGMA table_info(playback_progress)").all() as Array<{ name: string }>;
     if (!progressColumns.some(c => c.name === "reset_at")) this.db.exec("ALTER TABLE playback_progress ADD COLUMN reset_at TEXT");
@@ -1477,6 +1500,13 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     })();
   }
 
+  async confirmCompletedSeasonEnd({ season, accountId, connectedStorageId }: TrackedSeasonState): Promise<void> {
+    if (season.status !== "completed") return;
+    this.db.prepare(`UPDATE tracked_seasons SET payload = json_set(payload, '$.broadcastStatus', 'ended')
+      WHERE id = ? AND account_id = ? AND connected_storage_id = ? AND json(payload) = ?`)
+      .run(season.id, accountId, connectedStorageId ?? UNSCOPED_STORAGE, JSON.stringify(season));
+  }
+
   async getTrackedSeasonState(
     trackedSeasonId: string,
     scopeArg?: ScopeArg,
@@ -1492,12 +1522,66 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return state;
   }
 
+  async listPlaybackSeasons(scope: PlaybackSeasonScope): Promise<PlaybackSeason[]> {
+    const rows = this.db.prepare(`
+      SELECT s.payload, s.connected_storage_id, ${SEASON_EPISODES_SQL} AS episodes
+      FROM tracked_seasons s JOIN media_titles t ON t.id = s.media_title_id
+      WHERE s.account_id = ? AND json_extract(t.payload, '$.tmdbId') = ? AND json_extract(t.payload, '$.type') = ?
+        AND s.id NOT GLOB 'staging-janitor*'
+        AND (? IS NULL OR json_extract(s.payload, '$.seasonNumber') = ?)`)
+      .all(scope.accountId, scope.tmdbId, scope.mediaType, scope.seasonNumber ?? null, scope.seasonNumber ?? null) as
+      Array<{ payload: string; connected_storage_id: string; episodes: string }>;
+    return rows.map(row => ({
+      connectedStorageId: row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id,
+      season: JSON.parse(row.payload) as TrackedSeason,
+      episodes: parseSeasonEpisodes(row.episodes),
+    }));
+  }
+
+  async getTrackedArtwork(type: MediaType, tmdbId: number) {
+    const row = this.db.prepare(`
+      SELECT NULLIF(json_extract(t.payload, '$.posterPath'), '') AS posterPath,
+             NULLIF(json_extract(t.payload, '$.backdropPath'), '') AS backdropPath
+      FROM media_titles t
+      WHERE json_extract(t.payload, '$.type') = ? AND json_extract(t.payload, '$.tmdbId') = ?
+        AND EXISTS (
+          SELECT 1 FROM tracked_seasons s
+          WHERE s.media_title_id = t.id AND s.id NOT GLOB 'staging-janitor*'
+        )
+      ORDER BY posterPath IS NULL, backdropPath IS NULL, t.id
+      LIMIT 1`).get(type, tmdbId) as { posterPath: string | null; backdropPath: string | null } | undefined;
+    return row ?? null;
+  }
+
   async listTrackedSeasonStates(scopeArg?: ScopeArg): Promise<TrackedSeasonState[]> {
-    return this.trackedSeasonRows(normalizeScope(scopeArg)).map(row => this.readTrackedSeasonState(row)).sort(compareTrackedSeasonStates);
+    return this.selectTrackedSeasonStates(normalizeScope(scopeArg));
   }
 
   async listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]> {
-    return this.trackedSeasonRows().map(row => this.readTrackedSeasonState(row)).sort(compareTrackedSeasonStates);
+    return this.selectTrackedSeasonStates();
+  }
+
+  private selectTrackedSeasonStates(scope?: WorkflowScope): TrackedSeasonState[] {
+    const rows = this.db.prepare(`
+      SELECT s.account_id, s.connected_storage_id, t.payload AS title, s.payload AS season, ${SEASON_EPISODES_SQL} AS episodes
+      FROM tracked_seasons s LEFT JOIN media_titles t ON t.id = s.media_title_id
+      WHERE s.id NOT GLOB 'staging-janitor*'
+        ${scope ? "AND s.account_id = ? AND (? IS NULL OR s.connected_storage_id = ?)" : ""}`)
+      .all(...(scope ? [scope.accountId, scope.connectedStorageId, scope.connectedStorageId] : [])) as
+      Array<{ account_id: string; connected_storage_id: string; title: string | null; season: string; episodes: string }>;
+    return rows.map(row => {
+      const season = JSON.parse(row.season) as TrackedSeason;
+      if (row.title === null) {
+        throw new Error(`Missing media title ${season.mediaTitleId} for tracked season ${season.id}`);
+      }
+      return {
+        accountId: row.account_id,
+        connectedStorageId: row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id,
+        title: JSON.parse(row.title) as MediaTitle,
+        season,
+        episodes: parseSeasonEpisodes(row.episodes),
+      };
+    }).sort(compareTrackedSeasonStates);
   }
 
   async listEpisodeStates(trackedSeasonId: string, scopeArg?: ScopeArg): Promise<EpisodeState[]> {
@@ -1505,15 +1589,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return cloneWorkflowValue(rows.flatMap(row => this.selectEpisodeStates(trackedSeasonId, row.connectedStorageId ?? UNSCOPED_STORAGE)));
   }
 
-  private trackedSeasonRows(scope?: WorkflowScope, id?: string) {
-    const filters = [], values: string[] = [];
-    if (scope) { filters.push("s.account_id = ?"); values.push(scope.accountId); }
-    if (scope?.connectedStorageId != null) { filters.push("s.connected_storage_id = ?"); values.push(scope.connectedStorageId); }
-    if (id !== undefined) { filters.push("s.id = ?"); values.push(id); }
-    const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
-    const order = id === undefined ? "" : `ORDER BY CAST(json_extract(s.payload, '$.latestAiredEpisode') AS INTEGER) DESC, s.connected_storage_id ASC`;
+  private trackedSeasonRows(scope: WorkflowScope, id: string) {
     const rows = this.db.prepare(`SELECT id, account_id, connected_storage_id, json_extract(payload, '$.totalEpisodes') AS total
-      FROM tracked_seasons s ${where} ${order}`).all(...values) as
+      FROM tracked_seasons s WHERE s.id = ? AND s.account_id = ? AND (? IS NULL OR s.connected_storage_id = ?)
+      ORDER BY CAST(json_extract(s.payload, '$.latestAiredEpisode') AS INTEGER) DESC, s.connected_storage_id ASC`)
+      .all(id, scope.accountId, scope.connectedStorageId, scope.connectedStorageId) as
       Array<{ id: string; account_id: string; connected_storage_id: string; total: number }>;
     return rows.filter(row => !isStagingJanitorId(row.id)).map(row => ({ trackedSeasonId: row.id, accountId: row.account_id, totalEpisodes: row.total,
       connectedStorageId: row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id }));
@@ -1850,6 +1930,64 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     }
   }
 
+  async migrateCredentials(
+    names: readonly string[],
+    transform: (row: CredentialRow) => string | null,
+    options?: { dryRun?: boolean },
+  ) {
+    const walCleanedKey = "primary_vault:v1:wal_cleaned";
+    const rows = this.db.prepare(credentialRowsSql(names.length, true)).all(bindSync([...names])) as CredentialRow[];
+    const updates = rows.flatMap(row => {
+      const next = transform(row);
+      return next === null ? [] : [credentialUpdate(row, next, true)];
+    });
+    if (options?.dryRun) return;
+    const alreadyCleaned =
+      !updates.length &&
+      Boolean(this.db.prepare("SELECT 1 FROM app_settings WHERE key = ?").pluck().get(walCleanedKey));
+    if (alreadyCleaned) return;
+    // Wipe freed cells and retire pre-migration WAL frames on desktop, even when
+    // earlier plaintext rows were deleted before upgrade and only remain in WAL.
+    const previous = this.db.pragma("secure_delete", { simple: true });
+    this.db.pragma("secure_delete = ON");
+    try {
+      if (updates.length) {
+        this.db.transaction(() => {
+          for (const { sql, values } of updates) this.db.prepare(sql).run(...values);
+          this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(walCleanedKey);
+        }).immediate();
+      }
+      const runTruncateCheckpoint = () => {
+        const checkpoint = this.db.pragma("wal_checkpoint(TRUNCATE)") as Array<{
+          busy?: number;
+          log?: number;
+          checkpointed?: number;
+        }>;
+        const status = checkpoint[0];
+        if (
+          !status ||
+          Number(status.busy ?? 0) !== 0 ||
+          (Number(status.log ?? 0) > 0 && Number(status.checkpointed ?? 0) < Number(status.log ?? 0))
+        ) {
+          throw new Error("SQLite WAL checkpoint busy during credential migration");
+        }
+      };
+      runTruncateCheckpoint();
+      // Rebuild the main DB file once so pre-upgrade deleted/rotated plaintext
+      // remnants in cell slack or freelist pages (freed while secure_delete was
+      // off) are eliminated, and checkpoint those rebuilt pages into mediary.db
+      // BEFORE persisting the completion marker.
+      this.db.exec("VACUUM");
+      runTruncateCheckpoint();
+      this.db
+        .prepare("INSERT INTO app_settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = '1'")
+        .run(walCleanedKey);
+      this.db.pragma("wal_checkpoint(TRUNCATE)");
+    } finally {
+      this.db.pragma("secure_delete = " + previous);
+    }
+  }
+
   async getSetting(key: string): Promise<string | null> {
     const row = this.db.prepare("SELECT value FROM app_settings WHERE key = ?").get(key) as
       | { value: string }
@@ -2082,14 +2220,15 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     })();
   }
 
-  async findAccountBySetting(key: string, value: string): Promise<Account | null> {
+  async findAccountBySetting(key: string, value: string, blindIndex?: string): Promise<Account | null> {
     const rows = this.db
       .prepare(
         "SELECT a.id, a.username, a.password_hash, a.group_id, a.is_owner, a.created_at " +
           "FROM accounts a JOIN account_settings s ON s.account_id = a.id " +
-          "WHERE s.key = ? AND s.value = ? LIMIT 2",
+          "WHERE s.key = ? AND substr(s.value, 1, 64) IN (substr(?, 1, 64), ?) " +
+          "AND (s.value = ? OR substr(s.value, 1, 64) = ?) LIMIT 2",
       )
-      .all(key, value) as Array<{
+      .all(key, value, blindIndex ?? null, value, blindIndex ?? null) as Array<{
       id: string;
       username: string;
       password_hash: string;
@@ -2373,19 +2512,14 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async setInitialPassword(accountId: string, hash: string): Promise<boolean> {
-    return this.db.transaction(() => {
-      if (!hash || !this.db.prepare("UPDATE accounts SET password_hash = ? WHERE id = ? AND password_hash = ''")
-          .run(hash, accountId).changes) return false;
-      this.db.prepare("DELETE FROM sessions WHERE account_id = ?").run(accountId);
-      return true;
-    })();
+    return !!hash && this.updateBrowserAccess(accountId, { expectedHash: "", passwordHash: hash });
   }
 
   private sessionFromRow(row: Record<string, unknown>): Session {
     return {
       ...(row.remote_device ? { remoteDevice: String(row.remote_device) } : {}),
       ...(row.remote_origin ? { remoteOrigin: String(row.remote_origin) } : {}),
-      ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" ? { remoteEntry: row.remote_entry } : {}),
+      ...(row.remote_entry === "opentunnel" || row.remote_entry === "proxy" || row.remote_entry === "lan" ? { remoteEntry: row.remote_entry } : {}),
       id: String(row.id),
       accountId: String(row.account_id),
       expiresAt: String(row.expires_at),
@@ -2434,9 +2568,28 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   }
 
   async setAccountPassword(accountId: string, passwordHash: string): Promise<void> {
-    this.db.transaction(() => {
-      this.db.prepare("UPDATE accounts SET password_hash = ? WHERE id = ?").run(passwordHash, accountId);
-      this.db.prepare("DELETE FROM sessions WHERE account_id = ?").run(accountId);
+    await this.updateBrowserAccess(accountId, { passwordHash });
+  }
+
+  async updateBrowserAccess(accountId: string, change: BrowserAccessChange): Promise<boolean> {
+    const toggle = "requireLanAuth" in change;
+    if (toggle && (accountId !== DEFAULT_ACCOUNT_ID || !change.expectedHash)) return false;
+    return this.db.transaction(() => {
+      const updated = this.db.prepare(
+        "UPDATE accounts SET password_hash = COALESCE(?, password_hash) WHERE id = ? AND (? IS NULL OR password_hash = ?)",
+      ).run(toggle ? null : change.passwordHash, accountId, change.expectedHash ?? null, change.expectedHash ?? null);
+      if (!updated.changes) return false;
+      if (toggle && change.requireLanAuth) {
+        this.db.prepare("INSERT INTO app_settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = '1'").run(LAN_AUTH_SETTING_KEY);
+      } else if (accountId === DEFAULT_ACCOUNT_ID && (toggle || !change.passwordHash)) {
+        this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(LAN_AUTH_SETTING_KEY);
+      }
+      this.db.prepare("DELETE FROM sessions WHERE account_id = ? AND (? = 0 OR remote_entry = 'lan')").run(accountId, Number(toggle));
+      const s = change.replacement;
+      if (s) this.db.prepare(
+        "INSERT INTO sessions (id, account_id, expires_at, created_at, remote_device, remote_origin, remote_entry) VALUES (?,?,?,?,?,?,?)",
+      ).run(s.id, accountId, s.expiresAt, s.createdAt, s.remoteDevice ?? null, s.remoteOrigin ?? null, s.remoteEntry ?? null);
+      return true;
     })();
   }
 
@@ -2885,6 +3038,42 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         this.db.prepare(
           `UPDATE playback_writers SET session_id = '', generation = generation + 1, last_order = NULL, terminal = 1, resumed = 0, updated_at = ? WHERE ${whereSql}`,
         ).run(input.now, ...filterParams);
+      }
+    }).immediate();
+  }
+
+  async markPlaybackEpisodes(input: PlaybackEpisodeMark): Promise<void> {
+    input.signal?.throwIfAborted();
+    const targets = distinctPlaybackEpisodes(input.targets);
+    const { accountId, tmdbId, mediaType, source, now } = input;
+    this.db.transaction(() => {
+      const progress = this.db.prepare(input.played ? `
+        INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number,
+          position_ticks, duration_ticks, played, play_count, last_played_at)
+        VALUES (@accountId, @tmdbId, @mediaType, @seasonNumber, @episodeNumber, 0, 0, 1, 1, @now)
+        ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET
+          position_ticks = 0, played = 1, last_played_at = excluded.last_played_at,
+          play_count = playback_progress.play_count + CASE WHEN playback_progress.played THEN 0 ELSE 1 END` : `
+        UPDATE playback_progress SET position_ticks = 0, played = 0, last_played_at = @now
+        WHERE account_id = @accountId AND tmdb_id = @tmdbId AND media_type = @mediaType
+          AND season_number = @seasonNumber AND episode_number = @episodeNumber
+          AND (played OR position_ticks <> 0 OR last_played_at <> '')`);
+      const retire = this.db.prepare(`
+        UPDATE playback_writer_sessions SET retired = 1, updated_at = ?
+        WHERE account_id = ? AND media_namespace = 'tv' AND tmdb_id = ?
+          AND season_number = ? AND episode_number = ? AND retired = 0
+          AND (session_id <> '' OR generation = 0)`);
+      const writer = this.db.prepare(`
+        INSERT INTO playback_writers (account_id, media_namespace, tmdb_id, season_number, episode_number,
+          source, session_id, generation, terminal, resumed, updated_at)
+        VALUES (?, 'tv', ?, ?, ?, ?, '', 1, 1, 0, ?)
+        ON CONFLICT (account_id, media_namespace, tmdb_id, season_number, episode_number) DO UPDATE SET
+          source = excluded.source, session_id = '', generation = playback_writers.generation + 1, last_order = NULL,
+          terminal = 1, resumed = 0, last_receipt_json = NULL, updated_at = excluded.updated_at`);
+      for (const { seasonNumber, episodeNumber } of targets) {
+        progress.run({ accountId, tmdbId, mediaType, seasonNumber, episodeNumber, now });
+        retire.run(now, accountId, tmdbId, seasonNumber, episodeNumber);
+        writer.run(accountId, tmdbId, seasonNumber, episodeNumber, source, now);
       }
     }).immediate();
   }

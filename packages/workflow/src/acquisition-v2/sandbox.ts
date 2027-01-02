@@ -7,7 +7,7 @@ import {
 } from "../planning-search-gate.js";
 import type { AssrtCandidate, AssrtSubtitleFile, AssrtProviderPort } from "../subtitle-provider.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js";
-import type { WebResourceQuery } from "../ports.js";
+import { DirectoryCleanupUnavailableError, type WebResourceQuery } from "../ports.js";
 import type { SimTreeFile, StorageV2, TransferAttemptResult } from "./storage-115-simulator.js";
 import { isSystemicTransferBlockMessage } from "./transfer-block.js";
 import { animeSearchTabooWarnings, type SearchProfile } from "./search-profile.js";
@@ -327,11 +327,20 @@ export interface TaskSandboxOptions {
      *  throw refuses the whole rejection before the sandbox records any of it (the agent
      *  may call again). */
     onReject: (items: Array<{ episode: string; label: string; sizeBytes: number; reason: string; path: string; fileId: string; isVideo: boolean }>) => Promise<void>;
-    /** A recorded "replaced" also carries the agent-named fileIds it was verified by, and
-     *  the real total size of that episode's named video file(s), read from its target
-     *  dir when reporting (a pack's title would give the whole pack's size). */
+    /** A recorded "replaced" also carries the agent-named fileIds it was verified by,
+     *  the subset of verified non-empty videoFileIds, and the real total size of that
+     *  episode's named video file(s), read from its target dir when reporting (a pack's
+     *  title would give the whole pack's size). */
     onReport: (
-      results: Array<{ episode: string; outcome: "replaced" | "not_found"; candidateId?: string; fileIds?: string[]; sizeBytes?: number; note: string }>,
+      results: Array<{
+        episode: string;
+        outcome: "replaced" | "not_found";
+        candidateId?: string;
+        fileIds?: string[];
+        videoFileIds?: string[];
+        sizeBytes?: number;
+        note: string;
+      }>,
     ) => Promise<void>;
   };
   /** Whether a search candidate is a copy of a resource the user rejected for this
@@ -482,6 +491,8 @@ export class TaskSandbox {
    *  current copy — it must survive the run), keyed by id, with its dir label
    *  ("Season 01", or "" for the movie dir). Only these can be rejected. */
   private readonly protectedFiles = new Map<string, { file: SimTreeFile; dirLabel: string; season?: number }>();
+  /** Pre-existing subdirectories in the movie target dir when the run started (even empty ones). */
+  private readonly protectedSubdirIds = new Set<string>();
   /** Episodes already reported this run, with the outcome recorded. */
   private readonly reportedEpisodes = new Map<string, "replaced" | "not_found">();
   /** Episodes the agent rejected via rejectCurrentSource (in order). */
@@ -524,7 +535,7 @@ export class TaskSandbox {
   /** Target dir for an acknowledged move whose immediate read-back lagged; a later
    *  listing of that target dir confirms arrival and clears the cleanup hold. */
   private readonly pendingMoveTargetByFileId = new Map<string, string>();
-  /** Set only when discardStaging returns. A recovery finish is not permission
+  /** Set only when discardStaging succeeds. A recovery finish is not permission
    *  to delete the leftover; the harness coverage read of finish() is not either. */
   private leftoverDiscarded = false;
 
@@ -1108,7 +1119,7 @@ export class TaskSandbox {
     // point (staging / materializedFileIds), not the status flag.
     const nothingLanded = staging.length === 0 && attempt.materializedFileIds.length === 0;
     const systemicBlock =
-      attempt.status === "failed" && nothingLanded && isSystemicTransferBlockMessage(attempt.providerMessage)
+      attempt.status === "failed" && nothingLanded && isSystemicTransferBlockMessage(attempt.providerMessage, this.storage.hasMultipleDrives)
         ? { reason: attempt.providerMessage!.trim() }
         : undefined;
     return { attempt, staging, ...(systemicBlock ? { systemicBlock } : {}) };
@@ -1219,7 +1230,7 @@ export class TaskSandbox {
       // dead-link failures (过期/取消/错链) keep iterating to the next candidate.
       // Only a block if THIS attempt landed nothing — a provider can materialize
       // files yet mark the attempt failed (e.g. quark); trust the landing point.
-      if (attempt.materializedFileIds.length === 0 && isSystemicTransferBlockMessage(attempt.providerMessage)) {
+      if (attempt.materializedFileIds.length === 0 && isSystemicTransferBlockMessage(attempt.providerMessage, this.storage.hasMultipleDrives)) {
         systemicBlock = { reason: attempt.providerMessage!.trim() };
         break;
       }
@@ -1424,15 +1435,62 @@ export class TaskSandbox {
         const owners = this.boundFileOwners.get(fileId); owners?.delete(code); if (owners?.size === 0) this.boundFileOwners.delete(fileId);
         if (!files.some((file) => file.role === "video")) {
           this.episodeBindings.delete(code);
+          this.obtainedCodes.delete(code);
+          this.subtitlePending?.delete(code);
           for (const file of files) { const otherOwners = this.boundFileOwners.get(file.fileId); otherOwners?.delete(code); if (otherOwners?.size === 0) this.boundFileOwners.delete(file.fileId); }
-          this.auditEvents.push({ type: "episode_binding_pruned", message: `Deleted video files pruned the binding for ${code}; obtained mark retained`, data: { code, deletedFileId: fileId } });
+          this.auditEvents.push({ type: "episode_binding_pruned", message: `Deleted video files pruned the binding and revoked obtained mark for ${code}`, data: { code, deletedFileId: fileId } });
         } else this.episodeBindings.set(code, { ...binding, files });
       }
     }
-    return { deleted, directory: await this.listTreeOf(directoryId) };
+    const directory = await this.listTreeOf(directoryId);
+    const guarded = this.replaceGuardedEpisodes();
+    const hasUsableTargetVideoFor = (code: string): boolean =>
+      directory.some(
+        (file) =>
+          file.isVideo &&
+          file.sizeBytes > 0 &&
+          (!this.repairBlocked ||
+            (this.materializedBy.has(file.id) &&
+              !this.protectedFiles.has(file.id) &&
+              !this.repairBlocked.has(file.id))) &&
+          !(guarded.has(code) && this.protectedFiles.has(file.id)),
+      );
+    if (this.isMovieRun()) {
+      if (
+        directoryId === this.movieDir &&
+        this.obtainedCodes.has("MOVIE") &&
+        !this.episodeBindings.has("MOVIE") &&
+        !hasUsableTargetVideoFor("MOVIE")
+      ) {
+        this.obtainedCodes.delete("MOVIE");
+        this.subtitlePending?.delete("MOVIE");
+        this.auditEvents.push({
+          type: "episode_binding_pruned",
+          message: "Deleted last usable target video; revoked unbound obtained mark for MOVIE",
+          data: { code: "MOVIE", directoryId },
+        });
+      }
+    } else {
+      for (const [season, targetDirId] of this.seasonDirs) {
+        if (targetDirId !== directoryId) continue;
+        for (const code of [...this.obtainedCodes]) {
+          if (this.episodeBindings.has(code) || this.seasonOfEpisode(code) !== season) continue;
+          if (!hasUsableTargetVideoFor(code)) {
+            this.obtainedCodes.delete(code);
+            this.subtitlePending?.delete(code);
+            this.auditEvents.push({
+              type: "episode_binding_pruned",
+              message: `Deleted last usable target video; revoked unbound obtained mark for ${code}`,
+              data: { code, directoryId },
+            });
+          }
+        }
+      }
+    }
+    return { deleted, directory };
   }
 
-  /** The agent called discardStaging and it returned. */
+  /** The agent successfully discarded staging. */
   stagingDiscarded(): boolean {
     return this.leftoverDiscarded;
   }
@@ -1478,6 +1536,12 @@ export class TaskSandbox {
       }
     }
     if (new Set(episodeCodes).size !== episodeCodes.length) throw new Error("SANDBOX_BINDING_DUPLICATE_CODE: a code may appear only once per call");
+    for (const episode of episodes) {
+      const normalizedVideoIds = [...new Set(episode.videoFileIds.map((id) => id.trim()).filter(Boolean))];
+      if (normalizedVideoIds.length === 0) {
+        throw new Error(`SANDBOX_BINDING_VIDEO_REQUIRED: ${episode.code} must bind at least one videoFileId`);
+      }
+    }
     const guarded = this.replaceGuardedEpisodes();
     if (this.replace && this.succeededCandidates.size === 0) {
       const early = [...codes, ...episodeCodes].filter((code) => guarded.has(code));
@@ -1501,7 +1565,10 @@ export class TaskSandbox {
     for (const episode of episodes) {
       const season = movie ? null : this.seasonOfEpisode(episode.code)!;
       const scene = trees.get(season)!;
-      const videoIds = [...new Set(episode.videoFileIds)];
+      const videoIds = [...new Set(episode.videoFileIds.map((id) => id.trim()).filter(Boolean))];
+      if (videoIds.length === 0) {
+        throw new Error(`SANDBOX_BINDING_VIDEO_REQUIRED: ${episode.code} must bind at least one videoFileId`);
+      }
       const videos: SimTreeFile[] = [];
       for (const id of videoIds) {
         if (this.repairBlocked && (!this.materializedBy.has(id) || this.protectedFiles.has(id) || this.repairBlocked.has(id))) {
@@ -1555,6 +1622,45 @@ export class TaskSandbox {
       pending.set(episode.code, binding);
       for (const file of [...videos, ...subtitles]) { const owners = pendingOwners.get(file.id) ?? new Set<string>(); owners.add(episode.code); pendingOwners.set(file.id, owners); }
     }
+    if (this.storage) {
+      const hasUsableTargetVideo = (scene: Map<string, SimTreeFile>): boolean =>
+        [...scene.values()].some(
+          (file) =>
+            file.isVideo &&
+            file.sizeBytes > 0 &&
+            (!this.repairBlocked ||
+              (this.materializedBy.has(file.id) &&
+                !this.protectedFiles.has(file.id) &&
+                !this.repairBlocked.has(file.id))),
+        );
+      for (const code of codes) {
+        if (reboundCodes.has(code) || guarded.has(code)) continue;
+        if (movie) {
+          if (code !== "MOVIE" || !this.movieDir) continue;
+          if (!trees.has(null)) {
+            trees.set(null, new Map((await this.listTreeOf(this.movieDir)).map((file) => [file.id, file])));
+          }
+          if (!hasUsableTargetVideo(trees.get(null)!)) {
+            throw new Error(
+              `SANDBOX_MARK_NO_VIDEO_IN_TARGET: cannot mark ${code} obtained because the target directory contains no video files (if files are still in staging, call moveToSeason first; if nothing playable landed, keep searching or call reportNoCoverage)`,
+            );
+          }
+        } else {
+          const season = this.seasonOfEpisode(code);
+          if (season === undefined) continue;
+          const directoryId = this.seasonDirs.get(season);
+          if (!directoryId) continue;
+          if (!trees.has(season)) {
+            trees.set(season, new Map((await this.listTreeOf(directoryId)).map((file) => [file.id, file])));
+          }
+          if (!hasUsableTargetVideo(trees.get(season)!)) {
+            throw new Error(
+              `SANDBOX_MARK_NO_VIDEO_IN_TARGET: cannot mark ${code} obtained because the target directory contains no video files (if files are still in staging, call moveToSeason first; if nothing playable landed, keep searching or call reportNoCoverage)`,
+            );
+          }
+        }
+      }
+    }
     // Nothing mutates until all hard video checks succeed.
     for (const episode of episodes) for (const file of this.episodeBindings.get(episode.code)?.files ?? []) {
       const owners = this.boundFileOwners.get(file.fileId); owners?.delete(episode.code); if (owners?.size === 0) this.boundFileOwners.delete(file.fileId);
@@ -1588,7 +1694,7 @@ export class TaskSandbox {
    *  isolation (§1.6). Harnessed: the agent can ONLY delete its own staging, and
    *  NEVER when staging is also a target dir (the movie flatten-in-place case,
    *  where staging === the movie dir — refused so the film is never nuked). */
-  async discardStaging(): Promise<{ removed: string[] }> {
+  async discardStaging(): Promise<{ removed: string[]; notice?: string }> {
     if (!this.storage || !this.stagingDirectoryId) {
       throw new Error("SANDBOX: no storage/staging handle configured");
     }
@@ -1603,9 +1709,15 @@ export class TaskSandbox {
         `SANDBOX_STAGING_HOLDS_UNMOVED: ${ids.length} file(s) whose move failed are still in staging (${ids.join(", ")}) — move them into their season with moveToSeason, or deleteFiles them on purpose, before discarding staging`,
       );
     }
-    const removed = await this.storage.removeDirectory({ directoryId: this.stagingDirectoryId });
-    this.leftoverDiscarded = true;
-    return removed;
+    try {
+      const removed = await this.storage.removeDirectory({ directoryId: this.stagingDirectoryId });
+      this.leftoverDiscarded = true;
+      return removed;
+    } catch (error) {
+      // The harness still verifies staging and records any leak.
+      if (!(error instanceof DirectoryCleanupUnavailableError)) throw error;
+      return { removed: [], notice: error.message };
+    }
   }
 
   /** Movie-only automatic flatten: the film landed nested inside its resource
@@ -1614,7 +1726,7 @@ export class TaskSandbox {
    *  remove the now-residual wrapper subdirs (non-media like covers/nfo go with
    *  them). Fully automatic — no per-file selection (a movie is one film, take it
    *  all); the agent removes any extras (花絮) afterward with deleteFiles. */
-  async flattenMovie(): Promise<{ movie: SimTreeFile[] }> {
+  async flattenMovie(): Promise<{ movie: SimTreeFile[]; notice?: string }> {
     if (!this.storage || this.movieDir === undefined) {
       throw new Error("SANDBOX_NOT_A_MOVIE: flattenMovie is movie-only");
     }
@@ -1630,30 +1742,91 @@ export class TaskSandbox {
     const moved = nested.length === 0
       ? []
       : (await this.storage.moveFiles({ fileIds: nested.map((file) => file.id), targetDirectoryId: root })).moved;
-    const liftedIds = new Set(moved);
-    const unlifted = nested.filter((file) => !liftedIds.has(file.id));
-    const protectedPaths = tree.filter((file) => this.protectedFiles.has(file.id)).map((file) => file.path);
+    let postMoveTree: SimTreeFile[] | null = null;
+    let confirmedMoved: readonly string[] = moved;
+    if (this.storage.moveResultNeedsReadback && moved.length > 0) {
+      try {
+        postMoveTree = await this.listTreeOf(root);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `FLATTEN_NOT_DONE: post-move readback failed (${reason}) — wrappers were preserved; call flattenMovie again`,
+        );
+      }
+      const rootLevelIds = new Set(
+        postMoveTree.filter((file) => !file.path.includes("/")).map((file) => file.id),
+      );
+      confirmedMoved = moved.filter((id) => rootLevelIds.has(id));
+    }
+    const liftedIds = new Set(confirmedMoved);
+    const unliftedById = new Map(nested.filter((file) => !liftedIds.has(file.id)).map((file) => [file.id, file]));
+    if (postMoveTree) {
+      for (const file of postMoveTree) {
+        if ((file.isVideo || file.isSubtitle) && file.path.includes("/") && !this.protectedFiles.has(file.id)) {
+          if (!unliftedById.has(file.id)) unliftedById.set(file.id, file);
+        }
+      }
+    }
+    const unlifted = [...unliftedById.values()];
+    const protectedTreeFiles = tree.filter((file) => this.protectedFiles.has(file.id));
+    let removedAnyWrapper = false;
+    let notice: string | undefined;
     for (const wrapper of await this.storage.listSubdirectories({ directoryId: root })) {
       // 115 lists subdirectories recursively, parents before children. Removing a
       // wrapper deletes its subtree, so a nested path is already gone — removing it
       // next throws WRITE_SCOPE_VIOLATION on a movie dir that is already clean.
       if (wrapper.path.includes("/")) continue;
-      if (protectedPaths.some((path) => path.startsWith(`${wrapper.path}/`))) continue;
+      if (this.protectedSubdirIds.has(wrapper.id)) continue;
+      const wrapperDrive = this.storage.driveOfFile?.(wrapper.id);
+      const sameDrive = (id: string) =>
+        wrapperDrive === undefined || this.storage?.driveOfFile?.(id) === wrapperDrive;
       const prefix = `${wrapper.path}/`;
-      if (unlifted.some((file) => file.path.startsWith(prefix))) continue;
-      const removed = await this.storage.removeDirectory({ directoryId: wrapper.id });
+      if (protectedTreeFiles.some((file) => sameDrive(file.id) && file.path.startsWith(prefix))) continue;
+      if (unlifted.some((file) => sameDrive(file.id) && file.path.startsWith(prefix))) continue;
+      if (
+        postMoveTree?.some(
+          (file) =>
+            sameDrive(file.id) &&
+            file.path.startsWith(prefix) &&
+            (file.isVideo || file.isSubtitle || this.protectedFiles.has(file.id)),
+        )
+      ) {
+        continue;
+      }
+      try {
+        const { removed } = await this.storage.removeDirectory({ directoryId: wrapper.id });
+        if (removed.length === 0) continue;
+      } catch (error) {
+        if (!(error instanceof DirectoryCleanupUnavailableError)) throw error;
+        // Root-level files have already been verified. Keep the wrapper's
+        // contents in the evidence and never count them as discarded.
+        notice = error.message;
+        this.auditEvents.push({
+          type: "movie_wrapper_cleanup_failed",
+          message: notice,
+          data: { directoryId: wrapper.id },
+        });
+        continue;
+      }
       // Real drives return the directory id, not the file ids that went with it.
       // The pre-move tree already names them: everything still under this wrapper
       // (nested subdirs included) except the video/subtitle that actually moved.
-      if (removed.removed.length === 0) continue;
-      this.markThrown(tree.filter((file) => file.path.startsWith(prefix) && !liftedIds.has(file.id)).map((file) => file.id));
+      removedAnyWrapper = true;
+      this.markThrown(
+        tree
+          .filter((file) => sameDrive(file.id) && file.path.startsWith(prefix) && !liftedIds.has(file.id))
+          .map((file) => file.id),
+      );
     }
     if (unlifted.length > 0) {
       throw new Error(
         `FLATTEN_NOT_DONE: ${unlifted.length} file(s) did not move out of their wrapper (${unlifted.map((file) => file.id).join(",")}) — the wrapper holding them was kept; call flattenMovie again`,
       );
     }
-    return { movie: await this.listTreeOf(root) };
+    return {
+      movie: postMoveTree !== null && !removedAnyWrapper ? postMoveTree : await this.listTreeOf(root),
+      ...(notice && { notice }),
+    };
   }
 
   /** The agent's `finish` tool. On a replace run it is refused while an episode the
@@ -1834,6 +2007,9 @@ export class TaskSandbox {
     if (this.movieDir !== undefined) {
       for (const file of await this.listTreeOf(this.movieDir)) {
         this.protectedFiles.set(file.id, { file, dirLabel: "" });
+      }
+      for (const sub of await this.storage.listSubdirectories({ directoryId: this.movieDir })) {
+        this.protectedSubdirIds.add(sub.id);
       }
     }
     this.protectedCaptured = true;
@@ -2202,13 +2378,24 @@ export class TaskSandbox {
         });
         return { episode: r.episode, outcome: "not_found" as const, note: REPLACEMENT_NOT_IN_TARGET_NOTE };
       }
-      const videos = checked.filter((id) => live.get(id)?.isVideo);
+      const videos = [
+        ...new Set(
+          checked.filter((id) => {
+            const f = live.get(id);
+            return Boolean(f?.isVideo && f.sizeBytes > 0);
+          }),
+        ),
+      ];
       if (videos.length === 0) {
         throw new Error(`SANDBOX_REPLACEMENT_NO_VIDEO: ${r.episode} — name the new video file (subtitles alone don't count)`);
       }
       // What the episode was replaced with, as it lies in its dir: a pack's title would
       // carry the whole pack's size.
-      return { ...r, sizeBytes: videos.reduce((sum, id) => sum + live.get(id)!.sizeBytes, 0) };
+      return {
+        ...r,
+        videoFileIds: videos,
+        sizeBytes: videos.reduce((sum, id) => sum + live.get(id)!.sizeBytes, 0),
+      };
     });
     for (const r of recorded) {
       this.reportedEpisodes.set(r.episode, r.outcome);

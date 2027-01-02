@@ -46,7 +46,7 @@ const LOOP_GUIDANCE = `Your loop (you drive it; the system only orchestrates the
 4. Plan the FULL distribution FIRST (Evidence → Facts → Decision): for each still-missing episode decide its staging file id, that video's subtitle id(s), and its season — confirm the plan covers EXACTLY the missing episodes. THEN submit it as ONE call: moveToSeason({moves:[{season,fileIds}]}) — each move names its season, each video's subtitles ride in the SAME season's fileIds. A multi-season / complete-series pack is distributed in a single plan with one move per season; episodes a season ALREADY has are NOT recopied (check inspectTargetDir(season) first). THEN verify the returned {seasons,staging} and fix any misplacement with another call (moves are cheap, not transfer-budget).
 5. moveToSeason lands each file FLAT in its Season dir (extracted OUT of its resource wrapper) — media must NOT stay nested in its own wrapper directory, or scrapers read the nesting as different versions of the same episode. The wrappers and anything you didn't move stay in staging and get wiped wholesale in step 8 — you do NOT peel each wrapper.
 6. When overlapping ranges or a fuller pack create duplicate episodes, group by episode and keep ONE file — a USER SELECTION PREFERENCE below, when present, decides which of the duplicates to keep; otherwise keep the LARGER file (Life Tree: keep-big, judge by real size, never "newer wins" / "(1) suffix wins"). deleteFiles executes your grouping.
-7. markObtained({ episodes: [{ code: "S01E13", videoFileIds: ["<video id>"], subtitleFileIds: ["<subtitle id>"] }] }) — the LAST action before cleanup, ONLY after files are in place in their season directory: bind each episode to the exact IDs just returned by inspectTargetDir / moveToSeason. If moveToSeason fails, those files did NOT move — do not markObtained their episodes this run. discardStaging is refused while files whose move failed are still in staging. Legacy codes are accepted but can leave playback indexing missing.
+7. markObtained({ episodes: [{ code: "S01E13", videoFileIds: ["<video id>"], subtitleFileIds: ["<subtitle id>"] }] }) — the LAST action before cleanup, ONLY after files are in place in their season directory: bind each episode to the exact IDs just returned by inspectTargetDir / moveToSeason. If moveToSeason fails, those files did NOT move — do not markObtained their episodes this run. discardStaging is refused while files whose move failed are still in staging. Always submit episodes with non-empty target videoFileIds (never bare codes without verified target video files).
 8. discardStaging wipes the WHOLE staging directory in one shot — leftover episodes / duplicate packs / a bundled different work / wrappers / covers are discarded wholesale; keep ONLY what you moved into the seasons (do NOT isolate or hand-classify residue). Then finish() when the need is covered. If a real search shows nothing can cover it, reportNoCoverage(reason) honestly — never report no-coverage without having actually searched.
 
 Hard-won rules:
@@ -179,6 +179,9 @@ export function transferModelLine(options: TaskAgentPromptOptions): string {
   }
   if (options.storageProvider === "uc") {
     return `\nTRANSFER MODEL — UC网盘 (this drive): SAME protocol as 夸克. Every candidate is a UC分享链 (drive.uc.cn/s/<id>, 转存分享链). UC has NO usable magnet / offline-download API, so there are NO magnet candidates and a magnet would fail loud (UC_NO_MAGNET); ignore any 115/magnet wording — it does not apply here. A dead/expired share fails LOUD (分享地址已失效 / 好友已取消了分享 / 分享不存在 / 提取码错误) — switch to the next covering UC分享. IMPORTANT: UC dead links are the NORM, roughly half of any gathered list is already expired by the time you see it. A run of them is NOT "this title has no resources" — keep walking the ranked list. Read the "dead-links-black-box" skill section: on this drive it is the UC version.`;
+  }
+  if (options.storageProvider === "pikpak") {
+    return "\nTRANSFER MODEL — PikPak 网盘支持磁力和 HTTP(S) 直链云下载。当前应用没有分享转存权限。使用 transferCandidate，再用 inspectStaging 核实真实视频。视频已落盘且仅清理失败时，保留提示，继续核实并绑定，勿重复下载。遇到配额、授权异常或未落盘且任务清理失败时停止并说明原因。";
   }
   if (options.storageProvider === "guangya") {
     return `\nTRANSFER MODEL — 光鸭云盘 (this drive): DUAL path like 123. (1) 光鸭分享链 (guangyapan.com/s/<id>): a server-side 转存 (restore_share) into staging — the whole share root (folders included) lands in seconds. It FAILS LOUD when unusable: 分享已失效 / 分享链接错误 / 参数错误 (dead or malformed link), or GUANGYA_SHARE_EMPTY (the share opens but lists no files — a known search result failure; treat it as dead) — switch to the next covering candidate at once. GUANGYA_RESTORE_TIMEOUT is different: the 转存 is still running (no_target_change) — inspectStaging before trying anything else, or the film may land twice. Because it fails loud, a ranked list of 光鸭分享 for one film may go to transferUntilLanded. (2) 磁力/ed2k/BT: offline download (resolve_res → create_task → poll); a dead magnet does NOT error loudly — trust the staging reread, and on nothing-landed switch to the next covering candidate. Prefer a transparent 光鸭分享 when one covers the need (instant, no seeding). Another brand's share (夸克/115/123/天翼) cannot land here and fails loud (GUANGYA_UNSUPPORTED_LINK). Read the "dead-links-black-box" skill section: on this drive it is the 光鸭 version.`;
@@ -422,6 +425,7 @@ export function needForMovie(): string[] {
 
 export interface TvAnimeTarget {
   title: string;
+  originalTitle?: string;
   aliases: string[];
   /** First-air year (TMDB). Consumed only by the Jev prefilter's year rule; the
    *  prompt builders do not render it. */
@@ -437,6 +441,7 @@ export interface TvAnimeTarget {
 
 export interface MovieTarget {
   title: string;
+  originalTitle?: string;
   aliases: string[];
   year: number;
   qualityPreference: string;

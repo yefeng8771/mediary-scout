@@ -8,7 +8,7 @@ import {
 } from "../user-requests.js";
 import type { CandidateRegistry } from "./candidate-registry.js";
 import { deadLinkKey, type DeadLinkStore } from "./dead-links.js";
-import { brandOfUrl, candidateDriveLabel, resourceLinkKey } from "./resource-link.js";
+import { candidateDriveLabel, resourceLinkKey, transferChannel } from "./resource-link.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js";
 
 /**
@@ -32,6 +32,7 @@ export interface RealResourceProviderV2Options {
   workflowRunId: string;
   mediaContext?: VerifiedMediaContext;
   episode?: number;
+  originalTitle?: string;
   metadataProvider?: MetadataProvider;
   /** When set, candidates whose link is known-dead are dropped BEFORE the agent
    *  sees them (and never recorded/persisted), so it never re-transfers a dead
@@ -56,6 +57,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
   private readonly workflowRunId: string;
   private readonly mediaContext: VerifiedMediaContext | undefined;
   private readonly episode: number | undefined;
+  private readonly originalTitle: string | undefined;
   private readonly metadataProvider: MetadataProvider | undefined;
   private contextPromise?: Promise<VerifiedMediaContext | undefined>;
   private readonly deadLinkStore: DeadLinkStore | undefined;
@@ -73,6 +75,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     this.workflowRunId = options.workflowRunId;
     this.mediaContext = options.mediaContext;
     this.episode = options.episode;
+    this.originalTitle = options.originalTitle?.trim() || undefined;
     this.metadataProvider = options.metadataProvider;
     this.deadLinkStore = options.deadLinkStore;
     this.rejectedResources = options.rejectedResources;
@@ -105,8 +108,14 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
 
   async search(keyword: string, web?: WebResourceQuery): Promise<ResourceSnapshotV2> {
     const mediaContext = await this.getMediaContext();
-    const snapshot = await this.provider.search({ keyword, workflowRunId: this.workflowRunId, ...(web ? { web } : {}), ...(mediaContext ? { mediaContext } : {}),
-      ...(mediaContext && this.episode !== undefined ? { episode: this.episode } : {}) });
+    const snapshot = await this.provider.search({
+      keyword,
+      workflowRunId: this.workflowRunId,
+      ...(web ? { web } : {}),
+      ...(mediaContext ? { mediaContext } : {}),
+      ...(mediaContext && this.episode !== undefined ? { episode: this.episode } : {}),
+      ...(this.originalTitle ? { originalTitle: this.originalTitle } : {}),
+    });
     // A dead-link read error fails the search. Filtering nothing instead would show
     // every link already proven dead — and let the agent transfer it again. Only the
     // rejected list below fails open (best effort by design).
@@ -175,7 +184,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     // magnet needs a visible channel so the agent can pick the right tool.
     const resolvedBrands = kept.map((candidate) => {
       const rawUrl = candidate.providerPayload?.["url"];
-      return (typeof rawUrl === "string" ? brandOfUrl(rawUrl) : null) ?? (candidate.type !== "manual" ? candidate.type : null);
+      return (typeof rawUrl === "string" ? transferChannel(rawUrl, candidate.type) : null) ?? (candidate.type !== "manual" ? candidate.type : null);
     });
     const distinctBrandCount = new Set(resolvedBrands.filter((b): b is NonNullable<typeof b> => b !== null)).size;
     const includeDriveTags = distinctBrandCount > 1 || snapshot.provider === "exa";
